@@ -179,7 +179,7 @@ public enum Registry {
 
     static let connectivityAndStorage: [any HWTest] = [
         NetworkPathTest(), ReachabilityTest(), BluetoothTest(), USBStorageTest(), SequentialStorageTest(),
-        RandomStorageTest(), StorageIOTest(), WiFiLinkTest(),
+        RandomStorageTest(), StorageIOTest(), StorageMixedUITest(), WiFiLinkTest(),
     ]
 
     static let cpuAndSystem: [any HWTest] = [
@@ -187,8 +187,8 @@ public enum Registry {
         CPUAtomicsTest(),
         LocalAuthenticationTest(), IdentityTest(), PowerStateTest(), ThermalTest(), SocThermThrottleTest(),
         MemoryTest(), UnionDirectoryTest(), OverlayAppsTest(), OverlayAppRecordsTest(), IconCacheTest(),
-        IconCacheResetTest(), CPUClockTest(), CPUDfllLandingTest(), CPUSustainedTest(), CPUSchedTest(),
-        CPUIPIPingPongTest(), HogPacingTest(),
+        IconCacheResetTest(), IconBurstTest(), CPUClockTest(), CPUDfllLandingTest(), CPUSustainedTest(), CPUSchedTest(),
+        CPUIPIPingPongTest(), HogPacingTest(), OSPulseTest(),
         DispatchSyncTest(), DispatchSyncWorkloopTest(), WorkloopSyncTest(), WidgetsRenderTest(), IconRenderTest(),
         DispatchSyncHandoffTest(),
         SnapshotPurgeableTest(), RecorderHangDumpTest(), SharedCacheNestedTest(),
@@ -198,7 +198,10 @@ public enum Registry {
 
     static let compositor: [any HWTest] =
         UISceneTests.all + [VideoAlphaTest()] + PacingTests.all
-            + [ScalePacingTest(), TitleScrollTest(), AnimTimingTest()]
+            + [
+                ScalePacingTest(), TitleScrollTest(), AnimTimingTest(), GPUCompositorBreakdownTest(),
+                CCWidgetsPacingTest(), TouchScrollABTest(),
+            ]
 
     public static let all: [any HWTest] =
         [CPUAsyncTimersTest(), RegDumpQuietTest()] + gpuScenes + metal + gm20bRoutes + GPUPathTests.all
