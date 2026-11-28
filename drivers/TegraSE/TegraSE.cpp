@@ -599,7 +599,8 @@ void mapBounceSide(const Engine &e, uint32_t at, const void *va, size_t len, boo
         memcpy(bounce.va, va, len);
         switch_dcache_clean_lines(bounce.va, len);
     } else {
-        switch_dcache_clean_invalidate_lines(bounce.va, len);
+        const size_t aligned = (len + SWITCH_DCACHE_LINE - 1) & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
+        switch_dcache_invalidate_lines(bounce.va, aligned);
     }
     list[0] = 0;
     list[1] = bounce.pa;
@@ -654,7 +655,7 @@ bool mapSide(Engine &e, uint32_t at, const void *va, size_t len, bool output, Si
     }
     list[0] = n - 1;
     if (output)
-        switch_dcache_clean_invalidate_lines(va, len);
+        switch_dcache_invalidate_lines(va, len);
     else
         switch_dcache_clean_lines(va, len);
     // No barrier here: run()'s DSB before the start completes these with everything else the operation set up.
@@ -1550,7 +1551,7 @@ bool rng(Engine &e, uint8_t out[64])
     list[1] = dstPa;
     list[2] = 64;
     switch_dcache_clean_lines(list, 12);
-    switch_dcache_clean_invalidate_lines(dstVa, 64);
+    switch_dcache_invalidate_lines(dstVa, 64);
     wr(e, CONFIG, 2u << 12 | 1u << 24);  // RNG, KEY192, memory
     crypto(e, 1u << 3 | kCryptoEncrypt);
     wr(e, RNG_CONFIG, 1u << 2 | 2u);  // SRC_ENTROPY | FORCE_RESEED

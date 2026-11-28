@@ -80,7 +80,7 @@ bool SwitchAudio::waitMmio(const volatile uint8_t *base, uint32_t offset, uint32
         return false;
     uint64_t deadline = 0;
     clock_interval_to_deadline(timeoutUs - kFastSpinUs, NSEC_PER_USEC, &deadline);
-    const bool releaseGate = loop && gate && loop->inGate() && !loop->onThread();
+    const bool releaseGate = loop && gate && loop->inGate();
     while (mach_absolute_time() < deadline) {
         uint64_t next = 0;
         clock_interval_to_deadline(kSleepSliceUs, NSEC_PER_USEC, &next);
@@ -122,7 +122,7 @@ void SwitchAudio::startPlla()
         if (!locked) {
             uint64_t deadline = 0;
             clock_interval_to_deadline(600u - kFastSpinUs, NSEC_PER_USEC, &deadline);
-            const bool releaseGate = loop && gate && loop->inGate() && !loop->onThread();
+            const bool releaseGate = loop && gate && loop->inGate();
             while (mach_absolute_time() < deadline) {
                 uint64_t next = 0;
                 clock_interval_to_deadline(100u, NSEC_PER_USEC, &next);

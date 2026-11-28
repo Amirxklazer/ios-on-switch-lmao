@@ -338,8 +338,8 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     }
     unsigned char chaining[16];
     memcpy(chaining, iv->bytes, 16);
-    unsigned char block[16];
-    bool usedBlock = false;
+    unsigned char block[256];
+    size_t maxBlockUsed = 0;
     // Walk physical segments through the direct physical aperture instead of createMappingInTask(kernel_task):
     // avoids per-call kernel_pmap broadcast TLB shootdowns and guarantees identical physical addresses produce the
     // identical virtual address (never two aliased VAs for in-place CBC decrypt).
@@ -358,7 +358,8 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
             break;
         }
         const unsigned long long remain = bytes - done;
-        if (cacheableRam(inPa) && cacheableRam(outPa)) {
+        const bool bothCacheable = cacheableRam(inPa) && cacheableRam(outPa);
+        if (bothCacheable) {
             vm_size_t inVaLen = static_cast<vm_size_t>(inLen < remain ? inLen : remain);
             const vm_map_address_t inVa = phystokv_range(inPa, &inVaLen);
             vm_size_t outVaLen = inVaLen;
@@ -380,17 +381,22 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
                 continue;
             }
         }
-        usedBlock = true;
-        if (input->readBytes(inputOffset + done, block, 16) != 16 ||
-            cbcChunk(block, block, 16, chaining, prep, operation) != 0 ||
-            output->writeBytes(outputOffset + done, block, 16) != 16) {
+        // Step one block across a cacheable page-boundary straddle to resume zero-copy; batch non-cacheable or
+        // overlapping fallback runs up to sizeof(block).
+        const bool singleStraddle = bothCacheable && (inLen < 16 || outLen < 16);
+        const size_t step = singleStraddle ? 16 : static_cast<size_t>(remain < sizeof(block) ? remain : sizeof(block));
+        if (step > maxBlockUsed)
+            maxBlockUsed = step;
+        if (input->readBytes(inputOffset + done, block, step) != step ||
+            cbcChunk(block, block, step, chaining, prep, operation) != 0 ||
+            output->writeBytes(outputOffset + done, block, step) != step) {
             result = kIOReturnIOError;
             break;
         }
-        done += 16;
+        done += step;
     }
-    if (usedBlock)
-        cc_clear(sizeof(block), block);
+    if (maxBlockUsed)
+        cc_clear(maxBlockUsed, block);
     if (!result) {
         memcpy(iv->bytes, chaining, 16);
         __atomic_fetch_add(&native_aes_completed, 1, __ATOMIC_RELAXED);

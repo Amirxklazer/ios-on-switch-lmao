@@ -271,7 +271,7 @@ const char *switch_vic_engine_wedge()
     return "falcon did not answer";
 }
 
-bool switch_vic_semantics_start(uint32_t, void (*)(switch_gpu_event_waits *))
+bool switch_vic_semantics_start(uint32_t, void (*)(uint32_t, switch_gpu_event_waits *))
 {
     return true;
 }
@@ -281,7 +281,8 @@ bool switch_vic_semantics_pending()
     return false;
 }
 
-int switch_vic_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, SwitchVICSemantic **out)
+int switch_vic_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, uint32_t,
+                              SwitchVICSemantic **out)
 {
     *out = nullptr;
     return 0;

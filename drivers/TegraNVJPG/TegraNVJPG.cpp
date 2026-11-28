@@ -535,7 +535,7 @@ extern "C" uint64_t tegra_nvjpg_pages_map(uint32_t window, const uint64_t *pages
                 left -= chunk;
             }
         }
-        switch_smmu_publish(gDomain, kAsid, SWITCH_DCACHE_CLEAN);
+        switch_smmu_publish_fresh(gDomain, kAsid, SWITCH_DCACHE_CLEAN);
     }
     IOLockUnlock(gMapLock);
     return address;
@@ -547,7 +547,7 @@ extern "C" void tegra_nvjpg_pages_unmap(uint32_t window, uint64_t address, uint3
     const bool held = gSpaces[window].release(address, guardedBytes(mapped));
     if (held) {
         gDomain.unmap(address, mapped);
-        switch_smmu_publish(gDomain, kAsid, SWITCH_DCACHE_CLEAN);
+        switch_smmu_publish_granules(gDomain, kAsid, SWITCH_DCACHE_CLEAN);
     }
     IOLockUnlock(gMapLock);
     if (!held)

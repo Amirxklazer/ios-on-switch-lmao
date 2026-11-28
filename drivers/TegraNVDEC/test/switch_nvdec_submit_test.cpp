@@ -542,7 +542,7 @@ void switch_nvdec_power_hold_locked()
 void switch_nvdec_power_release()
 {}
 
-bool switch_nvdec_semantics_start(uint32_t, void (*)(switch_gpu_event_waits *))
+bool switch_nvdec_semantics_start(uint32_t, void (*)(uint32_t, switch_gpu_event_waits *))
 {
     return true;
 }
@@ -552,7 +552,8 @@ bool switch_nvdec_semantics_pending()
     return false;
 }
 
-int switch_nvdec_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, SwitchNVDECSemantic **out)
+int switch_nvdec_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, uint32_t,
+                                SwitchNVDECSemantic **out)
 {
     *out = nullptr;
     return 0;
@@ -760,11 +761,14 @@ protected:
     static void semantic(uint64_t sequence)
     {
         switch_gpu_event_waits *batch = nullptr;
-        for (const auto &job : gQueue.jobs)
-            if (job.sequence == sequence)
-                batch = job.semantics;
+        uint32_t slot = SwitchNVDECQueue::kSlots;
+        for (uint32_t i = 0; i < SwitchNVDECQueue::kSlots; ++i)
+            if (gQueue.jobs[i].sequence == sequence) {
+                batch = gQueue.jobs[i].semantics;
+                slot = i;
+            }
         ASSERT_NE(batch, nullptr);
-        semanticRetired(batch);
+        semanticRetired(slot, batch);
     }
 };
 
@@ -1649,7 +1653,7 @@ TEST_F(SwitchNVDECSubmitTest, RunPoolsSubmissionBatchesCleanLinesAndDoesZeroDcac
         const uint64_t seq = gQueue.submitted;
         interrupt(fences.size() - 1);
         semantic(seq);
-        EXPECT_EQ(switch_test_queue_locks - locksBefore, 2u);
+        EXPECT_EQ(switch_test_queue_locks - locksBefore, 1u);
     }
     EXPECT_EQ(gQueue.count, 0u);
     EXPECT_EQ(gSetupInUse, 0u);

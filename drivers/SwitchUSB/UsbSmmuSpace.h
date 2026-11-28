@@ -41,24 +41,31 @@ public:
         IOLockUnlock(lock_);
     }
 
+    // 64 KiB granules (16 PTEs = two 32-byte PTC atoms) so concurrent window mappings never share a PTC entry and
+    // fresh maps need no SMMU flush.
+    static constexpr uint32_t kGranulePages = 16;
+
     // `pages` window pages, the first `alignPages`-aligned, page i at the physical page fill's mapPage(i, pa) gives it,
-    // then one clean and one flush. The window index, or -1 (no room in the window, or fill refused: nothing kept).
+    // then one clean (no SMMU flush on fresh granules). The window index, or -1.
     template <class Fill> int64_t mapUnlocked(uint32_t pages, uint32_t alignPages, Fill fill)
     {
 #if SWITCH_STATS_IO
         const uint64_t entered = mach_absolute_time();
 #endif
-        int64_t index = window_.take(pages, alignPages);
+        const uint32_t align = alignPages < kGranulePages ? kGranulePages : alignPages;
+        const uint32_t reserved = (pages + kGranulePages - 1) & ~(kGranulePages - 1);
+        int64_t index = window_.take(reserved, align);
         if (index >= 0) {
             const uint64_t base = window_.iova(static_cast<uint32_t>(index));
             const bool ok = fill([this, base](uint32_t i, uint64_t pa) {
                 return domain_.map(base + static_cast<uint64_t>(i) * UsbIovaWindow::kPage, &pa, 1, true);
             });
             if (ok) {
-                publish();
+                publishFresh();
             } else {
                 domain_.unmap(base, pages);
-                window_.give(static_cast<uint32_t>(index), pages);
+                publishFresh();
+                window_.give(static_cast<uint32_t>(index), reserved);
                 index = -1;
             }
         }
@@ -132,7 +139,8 @@ public:
 #endif
 
 private:
-    void publish();
+    void publishFresh();
+    void publishUnmap();
 
     IOLock *lock_ = nullptr;
     xudc::DmaBuffer tables_;

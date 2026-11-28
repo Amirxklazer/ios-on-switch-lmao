@@ -125,7 +125,8 @@ TEST(SwitchUsbHostSource, SourcePowerIsReadyBeforeTheWaitSourceWindow)
     EXPECT_TRUE(promote.has("sendPrSwap()"));
     const auto rails = Block(source, "bool SwitchPD::setRails(");
     EXPECT_THAT(source, Not(HasSubstr("IOSleep")));
-    EXPECT_TRUE(rails.before("if (vbus && switch_pd_vbus_ours(state.status1))", "tegra_gpio_output(kSourceRailGpio, 1)"));
+    EXPECT_TRUE(
+        rails.before("if (vbus && switch_pd_vbus_ours(state.status1))", "tegra_gpio_output(kSourceRailGpio, 1)"));
     EXPECT_TRUE(rails.before("tegra_gpio_output(kSourceRailGpio, 1)", "railTimer->setTimeoutMS(kRailRampMS)"));
     const auto ramp = Block(source, "void SwitchPD::railRampFired(");
     EXPECT_TRUE(ramp.has("tegra_gpio_output(kVconnGpio, 1)"));
@@ -144,8 +145,8 @@ TEST(SwitchUsbHostSource, ProvisionalSourcePowerHasLifecycleCleanup)
     EXPECT_TRUE(leave.has("if (switch_pd_boost_on(phase))"));
     EXPECT_TRUE(leave.before("setSwitches(false);", "switch_battery_set_otg_boost(false, false)"));
     EXPECT_TRUE(leave.before("switch_battery_set_otg_boost(false, false)", "setRails(false, false)"));
-    EXPECT_TRUE(
-        leave.has("restoreField(CONFIG2, CONFIG2_PR_SWAP_MASK | CONFIG2_DR_SWAP_MASK | CONFIG2_VSRC_SWAP, found.config2)"));
+    EXPECT_TRUE(leave.has(
+        "restoreField(CONFIG2, CONFIG2_PR_SWAP_MASK | CONFIG2_DR_SWAP_MASK | CONFIG2_VSRC_SWAP, found.config2)"));
     const auto sleep = Block(source, "void SwitchPD::systemSleep(");
     EXPECT_TRUE(sleep.has("phase == SWITCH_PD_CLASSIFY || phase == SWITCH_PD_WAIT_SOURCE"));
     EXPECT_TRUE(sleep.before("window->cancelTimeout();", "enter(SWITCH_PD_EMPTY,"));
@@ -543,11 +544,9 @@ TEST(SwitchUsbHostSource, NoProbeReadBeforeTheUnmapMaintenance)
     const std::string unmap = Body(SourceText("../UsbDmaMapper.cpp"), "IOReturn SwitchDMAMapper::iovmUnmapMemory(");
     EXPECT_LT(at(unmap, "maintain(memory, translatedOffset, translatedLength, plan.atUnmap);"),
               at(unmap, "usb_dma_probe_unmap(memory, translatedOffset"));
-    EXPECT_LT(at(unmap, "switch_dcache_phys_lines(SWITCH_DCACHE_CLEAN_INVALIDATE, mapAddress, mapLength);"),
+    EXPECT_LT(at(unmap, "switch_dcache_phys_lines(SWITCH_DCACHE_INVALIDATE, mapAddress, mapLength);"),
               at(unmap, "usb_dma_probe_physical_after("));
-    EXPECT_THAT(
-        unmap,
-        HasSubstr("\"bounced\",\n                        poolVA + static_cast<uint64_t>(done.firstPage) * kPage"));
+    EXPECT_THAT(unmap, HasSubstr("\"bounced\", bounce, 0"));
     EXPECT_THAT(SourceText("../UsbDmaProbe.h"), Not(HasSubstr("usb_dma_probe_before")));
     const std::string held = SourceText("../UsbDmaProbeHeld.cpp");
     EXPECT_THAT(held, Not(HasSubstr("readCached")));
@@ -575,9 +574,11 @@ TEST(SwitchUsbHostSource, BouncedMappingOwnsACompleteSnapshotBeforePublication)
               at(bounce, "releasePages(static_cast<uint32_t>(first), pages);"));
     EXPECT_LT(at(bounce, "return kIOReturnUnderrun;"), at(bounce, "*mapAddress = address;"));
     EXPECT_THAT(bounce, Not(HasSubstr("bzero(bounce")));
+    EXPECT_THAT(bounce, Not(HasSubstr("dsb sy")));
     const std::string unmap = Body(mapper, "IOReturn SwitchDMAMapper::iovmUnmapMemory(");
     EXPECT_LT(at(unmap, "memory->writeBytes(done.offset"), at(unmap, "releasePages(done.firstPage, done.pages)"));
     EXPECT_LT(at(unmap, "releasePages(done.firstPage, done.pages)"), at(unmap, "return kIOReturnUnderrun;"));
+    EXPECT_THAT(unmap, Not(HasSubstr("dsb sy")));
 }
 
 // The mapper takes no reference on what it maps: IODMACommand holds the descriptor from prepare to complete, and Apple's

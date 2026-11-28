@@ -51,7 +51,7 @@ constexpr uint32_t kToggleUs = 5000, kDpdUs = 250, kSequenceStepUs = 10, kClampU
 constexpr uint32_t kSlowestSclkKHz = 38400;  // CLK_M: SCLK runs from it or from a faster source
 
 volatile uint8_t *gCar, *gPmc, *gApbMisc;
-IOLock *gLock, *gMapLock;
+IOLock *gLock, *gPowerGateLock, *gMapLock;
 
 IOLock *lockOnce(IOLock **slot)
 {
@@ -69,6 +69,11 @@ IOLock *lockOnce(IOLock **slot)
 IOLock *lock()
 {
     return lockOnce(&gLock);
+}
+
+IOLock *powerGateLock()
+{
+    return lockOnce(&gPowerGateLock);
 }
 
 template <typename Make> volatile uint8_t *mapOnce(volatile uint8_t **slot, Make make)
@@ -120,23 +125,22 @@ uint32_t bitOf(unsigned id)
     return 1u << (id % 32);
 }
 
-bool toggleLocked(unsigned partition, bool on)
-{
-    volatile uint8_t *p = pmc();
-    if ((((switch_mmio_read32(p, PWRGATE_STATUS) >> partition) & 1) != 0) == on)
-        return true;
-    if (!switch_mmio_wait32(p, PWRGATE_TOGGLE, kToggleStart, 0, kToggleUs))
-        return false;
-    switch_mmio_write32(p, PWRGATE_TOGGLE, partition | kToggleStart);
-    return switch_mmio_wait32(p, PWRGATE_STATUS, 1u << partition, on ? 1u << partition : 0, kToggleUs);
-}
-
 bool toggle(unsigned partition, bool on)
 {
-    IOLockLock(lock());
-    const bool done = toggleLocked(partition, on);
-    IOLockUnlock(lock());
-    return done;
+    volatile uint8_t *p = pmc();
+    IOLock *pgLock = powerGateLock();
+    IOLockLock(pgLock);
+    if ((((switch_mmio_read32(p, PWRGATE_STATUS) >> partition) & 1) != 0) == on) {
+        IOLockUnlock(pgLock);
+        return true;
+    }
+    if (!switch_mmio_wait32(p, PWRGATE_TOGGLE, kToggleStart, 0, kToggleUs)) {
+        IOLockUnlock(pgLock);
+        return false;
+    }
+    switch_mmio_write32(p, PWRGATE_TOGGLE, partition | kToggleStart);
+    IOLockUnlock(pgLock);
+    return switch_mmio_wait32(p, PWRGATE_STATUS, 1u << partition, on ? 1u << partition : 0, kToggleUs);
 }
 
 // REMOVE_CLAMPING_CMD numbers PCX bit 4, while PWRGATE_TOGGLE, PWRGATE_STATUS and CLAMP_STATUS number it 3 (Tegra X1

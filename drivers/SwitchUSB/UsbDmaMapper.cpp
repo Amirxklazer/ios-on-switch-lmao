@@ -45,6 +45,27 @@ void maintain(IOMemoryDescriptor *memory, uint64_t offset, uint64_t length, UsbD
         memory->performOperation(kIOMemoryIncoherentIOStore, offset, length);
     } else if (op == UsbDmaCacheOp::CleanAndInvalidate) {
         memory->performOperation(kIOMemoryIncoherentIOFlush, offset, length);
+    } else if (op == UsbDmaCacheOp::Invalidate) {
+        bool any = false;
+        for (uint64_t done = 0; done < length;) {
+            IOByteCount seg = 0;
+            const uint64_t pa = memory->getPhysicalSegment(offset + done, &seg, kIOMemoryMapperNone);
+            if (!pa || !seg) {
+                memory->performOperation(kIOMemoryIncoherentIOFlush, offset + done, length - done);
+                any = false;
+                break;
+            }
+            const uint64_t chunk = seg < length - done ? seg : length - done;
+            if (!switch_dma_pa_managed(pa) || !switch_dma_pa_managed(pa + chunk - 1)) {
+                memory->performOperation(kIOMemoryIncoherentIOFlush, offset + done, chunk);
+            } else {
+                switch_dcache_phys_lines(SWITCH_DCACHE_INVALIDATE, pa, chunk);
+                any = true;
+            }
+            done += chunk;
+        }
+        if (any)
+            switch_dcache_sync();
     }
 }
 
@@ -281,7 +302,12 @@ IOReturn SwitchDMAMapper::bounce(IOMemoryDescriptor *memory, uint64_t offset, ui
         IOLockUnlock(lock);
         return kIOReturnUnderrun;
     }
-    __asm__ volatile("dsb sy" ::: "memory");  // non-cacheable stores reach memory before the doorbell
+    if (writable) {
+        const size_t aligned = (length + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+        switch_dcache_clean_invalidate(bounce, aligned);
+    } else {
+        switch_dcache_clean(bounce, length);
+    }
     *mapAddress = address;
     *mapLength = length;
     return kIOReturnSuccess;
@@ -308,9 +334,9 @@ IOReturn SwitchDMAMapper::iovmUnmapMemory(IOMemoryDescriptor *memory, IODMAComma
     }
     if (mapLength && mapAddress - poolPA >= kPoolBytes && directAddress(mapAddress, mapLength) == mapAddress) {
         const UsbDmaPlan plan = planFor(memory, mapAddress, mapLength);
-        if (plan.atUnmap == UsbDmaCacheOp::CleanAndInvalidate && switch_dma_pa_managed(mapAddress) &&
+        if (plan.atUnmap == UsbDmaCacheOp::Invalidate && switch_dma_pa_managed(mapAddress) &&
             switch_dma_pa_managed(mapAddress + mapLength - 1)) {
-            switch_dcache_phys_lines(SWITCH_DCACHE_CLEAN_INVALIDATE, mapAddress, mapLength);
+            switch_dcache_phys_lines(SWITCH_DCACHE_INVALIDATE, mapAddress, mapLength);
             switch_dcache_sync();
         }
         usb_dma_probe_physical_after(memory, mapAddress, mapLength);
@@ -329,12 +355,13 @@ IOReturn SwitchDMAMapper::iovmUnmapMemory(IOMemoryDescriptor *memory, IODMAComma
     m->used = false;
     IOLockUnlock(lock);
 
-    __asm__ volatile("dsb sy" ::: "memory");
-    usb_dma_probe_unmap(memory, done.offset, done.length, done.address, 0, "bounced",
-                        poolVA + static_cast<uint64_t>(done.firstPage) * kPage, 0);
-    const bool copied =
-        !done.writable || memory->writeBytes(done.offset, poolVA + static_cast<uint64_t>(done.firstPage) * kPage,
-                                             done.length) == done.length;
+    uint8_t *bounce = poolVA + static_cast<uint64_t>(done.firstPage) * kPage;
+    if (done.writable) {
+        const size_t aligned = (done.length + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+        switch_dcache_invalidate(bounce, aligned);
+    }
+    usb_dma_probe_unmap(memory, done.offset, done.length, done.address, 0, "bounced", bounce, 0);
+    const bool copied = !done.writable || memory->writeBytes(done.offset, bounce, done.length) == done.length;
     IOLockLock(lock);
     releasePages(done.firstPage, done.pages);
     IOLockUnlock(lock);
@@ -351,8 +378,7 @@ int switch_usb_dma_reserve()
         return 0;
     IOBufferMemoryDescriptor *pool = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
-        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
-            static_cast<IOOptionBits>(kIOMapWriteCombineCache),
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
         kPoolBytes, 0x00000000fffff000ULL);
     const uint64_t physical = pool ? pool->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) : 0;
     if (!physical || physical + kPoolBytes > (1ULL << 32)) {

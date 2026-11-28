@@ -18,6 +18,7 @@ using event_t = void *;
 using wait_result_t = int;
 using thread_continue_t = void (*)(void *, wait_result_t);
 constexpr IOReturn kIOReturnSuccess = 0;
+constexpr IOOptionBits kIOMapWriteCombineCache = 0x400;
 constexpr int THREAD_UNINT = 0, THREAD_WAITING = -1, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1;
 constexpr thread_continue_t THREAD_CONTINUE_NULL = nullptr;
 constexpr uint32_t kMicrosecondScale = 1000, kMillisecondScale = 1000000;

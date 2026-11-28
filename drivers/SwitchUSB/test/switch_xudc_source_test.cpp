@@ -56,16 +56,12 @@ TEST(SwitchXudcSource, DriverUsesTheHeader)
     EXPECT_THAT(sync, Not(HasSubstr("performOperation")));
 }
 
-// The rings, the event ring and the contexts are write-combined, so XudcHardware.cpp maintains no cache line: a TRB's
-// cycle word is stored after a publish of its other words, an event's words are loaded after a consume behind its cycle
-// word, a context edit is published before the register write that has the controller read it, and the doorbell keeps
-// its barrier (the data buffers' cache maintenance completes before it). The buffers the CPU copies through stay
-// cacheable.
-TEST(SwitchXudcSource, RingsEventsAndContextsWriteCombined)
+// Data rings are write-combined (CPU writes TRBs only); control contexts and the event ring are write-back cached with
+// targeted cache maintenance so CPU event reads and context RMWs avoid uncached WC read stalls.
+TEST(SwitchXudcSource, RingsEventsAndContextsCachePolicy)
 {
     const std::string hardware = SourceText("../XudcHardware.cpp");
-    EXPECT_THAT(hardware, Not(HasSubstr("switch_dcache_")));
-    for (const char *needle : {"control.allocate(kControlBytes, true)", "events.allocate(kEventBytes, true)",
+    for (const char *needle : {"control.allocate(kControlBytes, false)", "events.allocate(kEventBytes, false)",
                                "ring.own.allocate(kDataRingTrbs * 16, true)"})
         EXPECT_THAT(hardware, HasSubstr(needle));
     const auto inOrder = [](const std::string &body, std::initializer_list<const char *> steps) {
@@ -79,21 +75,25 @@ TEST(SwitchXudcSource, RingsEventsAndContextsWriteCombined)
     inOrder(switch_ios::test::Body(hardware, "void Hardware::fillData("),
             {"t[2] = ", "switch_dma_publish();", "t[3] = flags | slot.cycle;"});
     inOrder(switch_ios::test::Body(hardware, "bool Hardware::nextEvent("),
-            {"const uint32_t d3 = e[3];", "return false;", "switch_dma_consume();", "event.d[0] = e[0];"});
+            {"switch_dcache_invalidate(", "const uint32_t d3 = e[3];", "return false;", "switch_dma_consume();",
+             "event.d[0] = e[0];"});
     inOrder(switch_ios::test::Body(hardware, "void Hardware::doorbell("), {"barrier();", "xw(DB, "});
     inOrder(switch_ios::test::Body(hardware, "void Hardware::resetEp0("),
-            {"c[1] = ", "switch_dma_publish();", "reload(0);"});
+            {"switch_dcache_invalidate(c, 64);", "c[1] = ", "switch_dcache_clean_invalidate(c, 64);", "reload(0);"});
     inOrder(switch_ios::test::Body(hardware, "void Hardware::disableEndpoint("),
-            {"toggleBit(EP_PAUSE, dci, true);", "c[0] &= ~7u;", "c[i] = 0;", "switch_dma_publish();",
-             "xw(EP_RELOAD, bit);", "settled(EP_STCHG, bit, bit);", "xw(EP_STCHG, bit);"});
+            {"toggleBit(EP_PAUSE, dci, true);", "switch_dcache_invalidate(c, 64);", "c[0] &= ~7u;", "c[i] = 0;",
+             "switch_dcache_clean_invalidate(c, 64);", "xw(EP_RELOAD, bit);", "settled(EP_STCHG, bit, bit);",
+             "xw(EP_STCHG, bit);"});
     inOrder(switch_ios::test::Body(hardware, "void Hardware::resetSequence("),
-            {"c[0] &= ~7u;", "switch_dma_publish();", "reload(dci);", "c[5] &= 0x00ffffffu;", "switch_dma_publish();",
-             "reloadEndpoint(dci);"});
+            {"switch_dcache_invalidate(c, 64);", "c[0] &= ~7u;", "switch_dcache_clean_invalidate(c, 64);",
+             "reload(dci);", "switch_dcache_invalidate(c, 64);", "c[5] &= 0x00ffffffu;",
+             "switch_dcache_clean_invalidate(c, 64);", "reloadEndpoint(dci);"});
     inOrder(switch_ios::test::Body(hardware, "void Hardware::dropQueued("),
-            {"c[5] &= 0xf8000000u;", "switch_dma_publish();", "reload(dci);"});
+            {"switch_dcache_invalidate(c, 64);", "c[5] &= 0xf8000000u;", "switch_dcache_clean_invalidate(c, 64);",
+             "reload(dci);"});
     inOrder(switch_ios::test::Body(hardware, "bool Hardware::reload("), {"xw(EP_RELOAD, 1u << dci);", "settled("});
     inOrder(switch_ios::test::Body(hardware, "bool Hardware::initEndpoint("),
-            {"resetRing(dci);", "c[11] = address;", "switch_dma_publish();"});
+            {"resetRing(dci);", "c[11] = address;", "switch_dcache_clean_invalidate(c, 64);"});
     const std::string driver = DriverText();
     for (const char *cacheable :
          {"ep0Buffer.allocate(kEp0Bytes)", "pool.allocate(kPoolBytes)", "ep.serial.allocate(kSerialBytes)"})
@@ -260,7 +260,7 @@ TEST(SwitchXudcSource, BehindTheSmmu)
     EXPECT_THAT(switch_ios::test::Body(mapper, "uint64_t SwitchDMAMapper::directAddress("),
                 HasSubstr("switch_usb_smmu_fixed(physical, length)"));
     const std::string unmap = switch_ios::test::Body(mapper, "IOReturn SwitchDMAMapper::iovmUnmapMemory(");
-    EXPECT_LT(unmap.find("switch_dcache_phys_lines(SWITCH_DCACHE_CLEAN_INVALIDATE, mapAddress, mapLength)"),
+    EXPECT_LT(unmap.find("switch_dcache_phys_lines(SWITCH_DCACHE_INVALIDATE, mapAddress, mapLength)"),
               unmap.find("IOLockLock"))
         << "nor to give it back";
     for (const char *function :

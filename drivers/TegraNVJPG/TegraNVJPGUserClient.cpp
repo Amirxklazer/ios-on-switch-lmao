@@ -108,9 +108,10 @@ const char *readSource(TegraVICSurface *src, uint64_t size, TegraNVJPGImage *img
     if (*ret)
         return "source not wired";
     const uint64_t initial = size < kHeaderChunk ? size : kHeaderChunk;
-    const uint64_t initialWant = size + 2 <= kHeaderChunk ? size + 2 : initial;
-    job->scan = takeScan(initialWant);
-    int fit = switch_nvjpg_scan_fit(job->scan, initialWant);
+    const uint64_t want = size + 2 <= kScanMax ? size + 2 : kHeaderMax;
+    if (!job->scan)
+        job->scan = takeScan(want);
+    int fit = switch_nvjpg_scan_fit(job->scan, want);
     if (fit) {
         tegra_vic_surface_complete(src);
         *ret = fit == -28 ? kIOReturnUnsupported : kIOReturnNoMemory;
@@ -277,25 +278,13 @@ IOReturn AppleJPEGDriverUserClient::decode(const void *in, uint32_t inSize, void
                                            RequestKind kind)
 {
     const uint64_t began = switch_now_us();
-    Job *job = allocJob();
-    if (!job)
-        return kIOReturnNoMemory;
     const auto *baseIn = static_cast<const TegraNVJPGDecodeRequest *>(in);
     const auto *extIn = static_cast<const TegraNVJPGDecodeRequestExt *>(in);
     const auto *v2024In = static_cast<const TegraNVJPGDecodeRequest2024 *>(in);
-    job->request.base = *baseIn;
-#if TEGRA_NVJPG_PROBES
-    if (kind == kSelector7 && v2024In->rsvdcac == kTileProbeMagic) {
-        job->tileProbe = true;
-        memcpy(&job->tileMode, v2024In->rsvd, sizeof(job->tileMode));
-        memcpy(&job->tileGob, v2024In->rsvd + 4, sizeof(job->tileGob));
-    }
-    job->guardProbe = kind == kSelector7 && v2024In->rsvdcac == kGuardProbeMagic;
-#endif
-    const TegraNVJPGDecodeRequest &r = job->request.base;
+    const TegraNVJPGDecodeRequest r = *baseIn;
     IOReturn ret = kIOReturnSuccess;
     const char *why = nullptr;
-    TegraVICSurface src = {};
+    TegraVICSurface src = {}, dst = {};
     TegraNVJPGImage img = {};
     if ((kind == kSelector5 && extIn->crop) || (kind == kSelector7 && v2024In->crop)) {
         ret = kIOReturnUnsupported;
@@ -307,24 +296,56 @@ IOReturn AppleJPEGDriverUserClient::decode(const void *in, uint32_t inSize, void
     }
     // Surfaces in the caller's task, as Apple's driver looks them up (not the task that opened the connection).
     if (!ret && (tegra_vic_surface_lookup(r.src_id, current_task(), &src) ||
-                 tegra_vic_surface_lookup(r.dst_id, current_task(), &job->dst))) {
+                 tegra_vic_surface_lookup(r.dst_id, current_task(), &dst))) {
         ret = kIOReturnBadArgument;
         why = "surface ID not found for this task";
     }
     if (!ret && tegra_gm20b_surface_engine_rows) {
         tegra_gm20b_surface_engine_rows(src.surface);
-        tegra_gm20b_surface_engine_rows(job->dst.surface);
+        tegra_gm20b_surface_engine_rows(dst.surface);
     }
     if (!ret && src.desc.protection) {
         ret = kIOReturnNotPermitted;  // Apple's 0xe00002e2 for a protected source
         why = "protected source";
     }
+    uint64_t size = 0;
     if (!ret) {
-        uint64_t size = r.src_size;
-        if (src.desc.length < size)
-            size = src.desc.length;
-        why = readSource(&src, size, &img, job, &ret);
+        size = r.src_size < src.desc.length ? r.src_size : src.desc.length;
+        if (size < 4 || size > src.desc.length) {
+            ret = kIOReturnBadArgument;
+            why = "source size";
+        }
     }
+    if (ret) {
+        tegra_vic_surface_release(&src);
+        if (why) {
+            uint32_t planes = 0;
+            refused(why, dst.surface ? tegra_nvjpg_format_of(dst.desc.fourcc, false, &planes) : TEGRA_NVJPG_OUT_COUNT);
+        }
+        tegra_vic_surface_release(&dst);
+#if TEGRA_NVJPG_STATS
+        tegra_nvjpg_stats_line();
+#endif
+        return ret;
+    }
+    const uint64_t scanWant = size + 2 <= kScanMax ? size + 2 : kHeaderMax;
+    Job *job = allocJob(scanWant);
+    if (!job) {
+        tegra_vic_surface_release(&src);
+        tegra_vic_surface_release(&dst);
+        return kIOReturnNoMemory;
+    }
+    job->request.base = r;
+    job->dst = dst;
+#if TEGRA_NVJPG_PROBES
+    if (kind == kSelector7 && v2024In->rsvdcac == kTileProbeMagic) {
+        job->tileProbe = true;
+        memcpy(&job->tileMode, v2024In->rsvd, sizeof(job->tileMode));
+        memcpy(&job->tileGob, v2024In->rsvd + 4, sizeof(job->tileGob));
+    }
+    job->guardProbe = kind == kSelector7 && v2024In->rsvdcac == kGuardProbeMagic;
+#endif
+    why = readSource(&src, size, &img, job, &ret);
     tegra_vic_surface_release(&src);
     if (!ret && job->dst.desc.length + kSinkBytes > kTegraNVJPGOutputBytes) {
         ret = kIOReturnUnsupported;

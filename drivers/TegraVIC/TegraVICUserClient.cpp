@@ -119,6 +119,9 @@ struct Conn {
     uint32_t pending;  // jobs queued or running
     uint32_t waiting;  // queued jobs whose events have not fired, under gQueueLock
     bool closing;
+#if TEGRA_VIC_STATS
+    bool isBackboardd;
+#endif
 };
 
 Conn gConns[kMaxConnections];
@@ -322,6 +325,7 @@ bool runJob(Job *job, IOReturn *status)
         *status = ioreturn(prepared);
         return true;
     }
+
     // Move to the stack before submission: finishJob may free `job` before the submit call returns.
     struct WriteReservationGuard {
         SwitchVICWriteReservation reservation;
@@ -592,7 +596,7 @@ IOReturn transform(Conn *conn, const void *in, uint32_t size)
     job->caller = proc_selfpid();
 #if TEGRA_VIC_STATS
     job->pid = proc_selfpid();
-    job->origin = switch_vic_turn_origin(job->pid);
+    job->origin = switch_vic_turn_origin_cached(conn->isBackboardd, job->pid);
 #endif
     // Surfaces in the caller's task, as Apple's driver looks them up (not the task that opened the connection).
     IOReturn ret = tegra_vic_surface_lookup(r.dst_id, current_task(), &job->dst);
@@ -861,9 +865,15 @@ IOReturn tegra_vic_new_user_client(IOService *self, task_t task, void *securityI
     }
     *reinterpret_cast<const uintptr_t **>(client) =
         &gClientVtable[2];  // Apple's client, our slots (see the top of this file)
+#if TEGRA_VIC_STATS
+    const bool isBackboardd = switch_vic_is_backboardd();
+#endif
     IOLockLock(gConnLock);
     conn->port = MACH_PORT_NULL;
     conn->pending = 0;
+#if TEGRA_VIC_STATS
+    conn->isBackboardd = isBackboardd;
+#endif
     __atomic_store_n(&conn->client, client, __ATOMIC_RELEASE);
     IOLockUnlock(gConnLock);
     if (!client->initWithTask(task, securityID, type, properties) || !client->attach(self)) {

@@ -759,9 +759,10 @@ TEST_F(NVJPGUserClient, AFirstUseDestinationMapsOnceAndSteadyStateDecodesMapNoth
     const size_t flushes = gSmmuRangeFlushes.size();
     const size_t streams = gEngine.streams.size();
     EXPECT_EQ(engineRuns(first), kIOReturnIOError) << "the model's engine writes no status";
-    EXPECT_EQ(gSmmuRangeFlushes.size(), flushes + 1) << "a first-use destination maps once";
+    EXPECT_EQ(gSmmuRangeFlushes.size(), flushes) << "fresh 64 KiB granule map skips SMMU flush";
     ASSERT_EQ(gEngine.streams.size(), streams + 1);
     ASSERT_NE(d.mapping(), nullptr);
+    EXPECT_EQ(gDomain.translate(d.mapping()->address), d.pages[0]);
     EXPECT_EQ(methodValue(gEngine.streams.back(), NVE7D0_SET_CUR_PIC), uint32_t(d.mapping()->address >> 8));
     EXPECT_EQ(methodValue(gEngine.streams.back(), NVE7D0_SET_BITSTREAM), uint32_t(scan >> 8));
 
@@ -774,6 +775,7 @@ TEST_F(NVJPGUserClient, AFirstUseDestinationMapsOnceAndSteadyStateDecodesMapNoth
     EXPECT_EQ(gMapsUnderTheJobLock, 0);
     EXPECT_EQ(d.backing.refs, 1);
     retire(&d.backing);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), flushes + 1) << "retirement flushes the unmapped granules";
 }
 
 // The GPU driver's one retirement worker, which every GPU, VIC and NVDEC backing free queues behind, unmaps another
@@ -829,7 +831,7 @@ TEST_F(NVJPGUserClient, ARepackMapsItsBufferOnceAndQueuesVICBehindTheDecode)
     Job *first = repackOf(64 << 10);
     const size_t flushes = gSmmuRangeFlushes.size();
     EXPECT_EQ(engineRuns(first), kIOReturnIOError) << "the model's engine writes no status";
-    EXPECT_EQ(gSmmuRangeFlushes.size(), flushes + 1);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), flushes);
     EXPECT_EQ(gVicAfter.syncpt, kSyncpt);
     EXPECT_EQ(gVicAfter.threshold, gEngine.syncpt) << "VIC waits for this decode's OP_DONE";
     Job *next = repackOf(32 << 10);

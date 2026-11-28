@@ -9,7 +9,7 @@
 
 #include "bazel/testing/source_text.h"
 
-TEST(TegraI2CSource, OnlyI2C3IsChained)
+TEST(TegraI2CSource, SingleMasterBusesAreChained)
 {
     const std::string table = switch_ios::test::Between(switch_ios::test::SourceText("../TegraI2C.cpp"),
                                                         "constexpr BusInfo kBus[kBuses] = {", "};");
@@ -23,7 +23,8 @@ TEST(TegraI2CSource, OnlyI2C3IsChained)
             chained.push_back((*it)[1]);
     }
     EXPECT_EQ(buses, 5u) << "the five Tegra210 I2C controllers";
-    EXPECT_EQ(chained, std::vector<std::string>{"0x0500"}) << "I2C3 alone is chained";
+    EXPECT_EQ(chained, (std::vector<std::string>{"0x0000", "0x0400", "0x0500", "0x0700"}))
+        << "I2C1-I2C4 are chained; multi-master I2C5 stays unchained";
 }
 
 // TRM 5.1.7 "To set up a non-boot device": reset asserted, clock enabled, divisor, 2 us, source, 2 us, reset released;

@@ -16,6 +16,7 @@
 using IOReturn = int;
 using IOOptionBits = uint32_t;
 constexpr IOReturn kIOReturnSuccess = 0;
+constexpr IOOptionBits kIOMapWriteCombineCache = 0x400;
 constexpr int THREAD_UNINT = 0, THREAD_TIMED_OUT = 1;
 constexpr uint32_t kMicrosecondScale = 1000, kMillisecondScale = 1000000;
 constexpr uint64_t NSEC_PER_USEC = 1000, NSEC_PER_MSEC = 1000000;

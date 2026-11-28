@@ -183,7 +183,8 @@ void SwitchXUDC::handleControlRequestStateChange(int, int newState)
     const DmaBuffer &buffer = ep0Buffer;
     if (newState == kStateOutData || newState == kStateOutDataLong) {
         ep0Length = request->setupLength() < buffer.size ? request->setupLength() : buffer.size;
-        switch_dcache_clean_invalidate(buffer.va, ep0Length ? ep0Length : 1);
+        const size_t aligned = ((ep0Length ? ep0Length : 1) + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+        switch_dcache_invalidate(buffer.va, aligned);
         stage = Stage::DataOut;
         ep0Trb = hw.push(0, buffer.pa, ep0Length, trbType(TRB_DATA) | TRB_ISP | TRB_IOC);
         hw.doorbell(0, sequence);
@@ -225,7 +226,8 @@ void SwitchXUDC::ep0Kick()
             finish(request, kIOReturnDMAError, 0);
             continue;
         } else {
-            switch_dcache_clean_invalidate(ep0Buffer.va, length ? length : 1);
+            if (length)
+                switch_dcache_clean(ep0Buffer.va, length);
             stage = Stage::DataIn;
             ep0Length = length;
             ep0Trb = hw.push(0, ep0Buffer.pa, length, trbType(TRB_DATA) | TRB_ISP | TRB_IOC | TRB_DIR_IN);
@@ -256,7 +258,10 @@ void SwitchXUDC::ep0Complete(const Event &e)
         break;  // -> state 1
     case Stage::DataOut:
         if (ok && control) {
-            switch_dcache_clean_invalidate(buffer.va, actual ? actual : 1);
+            if (actual) {
+                const size_t aligned = (actual + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+                switch_dcache_invalidate(buffer.va, aligned);
+            }
             control->inputDataPacket(buffer.va, actual);
         }
         break;

@@ -327,8 +327,13 @@ void SwitchAudio::playedPeriod()
     if (statsTimer)
         notePlayed(slot, done);
 #endif
-    bzero(slot, kOutPeriodBytes);
-    switch_dcache_clean(slot, kOutPeriodBytes);
+    // The HAL accumulates into gOut via switch_audio_ring_mix (+=), so every running or written period must be zeroed
+    // before the next lap; unwritten periods during post-stop drain are already clean zeros.
+    if ((control->state & SwitchAudioOutputRunning) != 0u ||
+        __atomic_load_n(&control->out_written, __ATOMIC_ACQUIRE) > n * kOutPeriodFrames) {
+        bzero(slot, kOutPeriodBytes);
+        switch_dcache_clean(slot, kOutPeriodBytes);
+    }
     control->out_frames = done;
     if (done > now + kOutPeriodFrames) {
         panic("SwitchAudio: ADMA ch0 runs fast: %llu frames played at clock frame %llu (I2S %#x CTRL %#x TIMING %#x)",

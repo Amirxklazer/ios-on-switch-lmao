@@ -16,6 +16,7 @@
 // and cleaned to the point of coherency before DMAPUT.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <stddef.h>
 #include <string.h>
 #include "SwitchHost1xArena.h"
 #include "SwitchHost1xChannels.h"
@@ -155,15 +156,11 @@ void reclaim(Channel &c)
 
 void roomSignaled(switch_host1x_fence *fence, int)
 {
-    for (Channel &c : gChannels) {
-        if (&c.room != fence)
-            continue;
-        IOLockLock(c.lock);
-        c.roomArmed = false;
-        wake(c);
-        IOLockUnlock(c.lock);
-        return;
-    }
+    auto *c = reinterpret_cast<Channel *>(reinterpret_cast<uint8_t *>(fence) - offsetof(Channel, room));
+    IOLockLock(c->lock);
+    c->roomArmed = false;
+    wake(*c);
+    IOLockUnlock(c->lock);
 }
 
 // Channel lock held. A fence its callback is already on the way for is left to it.
@@ -211,8 +208,9 @@ int gatherLocked(uint32_t channel, const uint32_t *first, uint32_t count, bool f
 #endif
     if (!streamCleaned)
         switch_dcache_clean_lines(first, count * 4);
-    const uint32_t slot = c.push.push(pushRing(c), count, static_cast<uint32_t>(c.arenaMemory.pa + at * 4));
-    switch_dcache_clean(pushRing(c) + slot / 4, 8);  // its DSB also completes the stream's clean
+    (void)c.push.push(pushRing(c), count, static_cast<uint32_t>(c.arenaMemory.pa + at * 4));
+    // One DSB OSH completes the cached arena stream clean and drains the WC push-ring stores before CH_DMAPUT.
+    switch_dcache_sync();
     switch_emc_gpu_submit();
     channelWrite(channel, CH_DMAPUT, c.push.put);
 #if SWITCH_HOST1X_STATS
@@ -325,7 +323,8 @@ bool allocChannelMemory(Channel &c)
 {
     if (!c.lock && !(c.lock = IOLockAlloc()))
         return false;
-    return (c.pushMemory.va || switch_dma_alloc(&c.pushMemory, SwitchHost1xPush::kBytes + 4)) &&
+    return (c.pushMemory.va || switch_dma_alloc(&c.pushMemory, SwitchHost1xPush::kBytes + 4, kSwitchDMABelow4G,
+                                                kIOMapWriteCombineCache)) &&
            (c.arenaMemory.va || switch_dma_alloc(&c.arenaMemory, SWITCH_HOST1X_ARENA_WORDS * 4));
 }
 
@@ -344,7 +343,7 @@ bool programChannel(uint32_t n)
     uint32_t *ring = pushRing(c);
     memset(ring, 0, SwitchHost1xPush::kBytes + 4);
     ring[SwitchHost1xPush::kBytes / 4] = SwitchHost1xPush::restart(0);
-    switch_dcache_clean(ring, SwitchHost1xPush::kBytes + 4);
+    switch_dcache_sync();
     syncStopModify(0, 1u << n);
     channelWrite(n, CH_DMACTRL, DMACTRL_STOP);
 #if SWITCH_HOST1X_STATS
@@ -532,13 +531,45 @@ extern "C" int switch_host1x_job_wait_room(uint32_t channel, uint32_t capacity)
 
 extern "C" int switch_host1x_job_begin(uint32_t channel, uint32_t capacity, uint32_t **words)
 {
-    for (;;) {
-        const int reserved = switch_host1x_job_reserve(channel, capacity, words);
-        if (reserved != TEGRA_HOST1X_EAGAIN)
-            return reserved;
-        if (const int waited = switch_host1x_job_wait_room(channel, capacity))
-            return waited;
+    if (!words || !capacity || capacity > SWITCH_HOST1X_ARENA_WORDS || channel >= TEGRA_HOST1X_CHANNELS)
+        return TEGRA_HOST1X_EINVAL;
+    if (!validChannel(channel))
+        return TEGRA_HOST1X_ENODEV;
+    Channel &c = gChannels[channel];
+    int ret = TEGRA_HOST1X_OK;
+    IOLockLock(c.lock);
+    while (!ret) {
+        if (!__atomic_load_n(&gRunning, __ATOMIC_ACQUIRE)) {
+            ret = TEGRA_HOST1X_ENODEV;
+            break;
+        }
+        reclaim(c);
+        const uint32_t at = c.arena.reserve(capacity);
+        if (at != SwitchHost1xArena::kNone) {
+            *words = arenaWords(c) + at;
+            break;
+        }
+        if (!c.arena.reserved() && !c.roomArmed) {
+            const SwitchHost1xArenaEntry *oldest = c.arena.oldestFenced();
+            if (!oldest) {
+                ret = TEGRA_HOST1X_ENOMEM;
+                break;
+            }
+            switch_host1x_fence_init(&c.room, oldest->syncpt, oldest->threshold, roomSignaled);
+            ret = switch_host1x_fence_add(&c.room, 0);
+            if (ret)
+                break;
+            c.roomArmed = true;
+        }
+#if SWITCH_HOST1X_STATS
+        gGatherStats.waited(channel);
+#endif
+        ++c.waiters;
+        IOLockSleep(c.lock, &c, THREAD_UNINT);
+        --c.waiters;
     }
+    IOLockUnlock(c.lock);
+    return ret;
 }
 
 extern "C" int switch_host1x_job_submit(uint32_t channel, const uint32_t *first, uint32_t count, uint32_t syncpt,

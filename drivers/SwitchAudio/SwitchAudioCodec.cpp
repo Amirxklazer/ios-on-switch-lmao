@@ -126,18 +126,9 @@ void SwitchAudio::codecPowerUp()
     codecOn = true;
     codecSeq.setTarget(true, true, want);
     codecSeq.reconcile();
-    if (!codecSeq.isRouteSettled()) {
-        uint64_t deadline = 0;
-        clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-        while (!codecOff && !codecQuiescing && !hardwareLost && SwitchRT5639::answering() && codecSeq.wantsCodecOn() &&
-               !codecSeq.isRouteSettled()) {
-            if (codecGate->commandSleep(&codecSeq, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
-                break;
-        }
-    }
     const rt5639::Route active = codecSeq.targetRoute() != rt5639::kRouteNone ? codecSeq.targetRoute() : want;
     __atomic_store_n(&control->active_route, routeToAbi(active), __ATOMIC_RELEASE);
-    if (routeChanged && lastAppliedOpeRoute != codec.route()) {
+    if (codecSeq.isRouteSettled() && routeChanged && lastAppliedOpeRoute != codec.route()) {
         lastAppliedOpeRoute = codec.route();
         reconfigureOpeForRoute();
         applyMvcLive(true);
@@ -158,7 +149,7 @@ void SwitchAudio::captureCodec(bool on)
     }
 }
 
-void SwitchAudio::codecPowerDown(bool wait, bool releaseWhenOff)
+void SwitchAudio::codecPowerDown(bool cancelHeadset, bool releaseWhenOff)
 {
     unmuteTimer->cancelTimeout();
     unmuteTimerArmed = false;
@@ -173,7 +164,7 @@ void SwitchAudio::codecPowerDown(bool wait, bool releaseWhenOff)
         if (gate)
             gate->runAction(&SwitchAudio::finishStopGated);
     }
-    if (wait) {
+    if (cancelHeadset) {
         headsetTimer->cancelTimeout();
         headsetDetectPending = false;
         headsetDetectActive = false;
@@ -187,15 +178,7 @@ void SwitchAudio::codecPowerDown(bool wait, bool releaseWhenOff)
         codecNowOff();
         return;
     }
-    if (!wait)
-        return;
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
-    while (!codecSeq.isOff() && !codecSeq.wantsBias() && SwitchRT5639::answering()) {
-        if (codecGate->commandSleep(&codecSeq, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
-            break;
-    }
-    if (!SwitchRT5639::answering() && !codecSeq.isOff()) {
+    if (!SwitchRT5639::answering()) {
         codecSeq.reset();
         codecNowOff();
     }

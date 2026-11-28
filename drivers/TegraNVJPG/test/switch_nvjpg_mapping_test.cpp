@@ -117,18 +117,18 @@ TEST_F(NVJPGGate, RepeatedDecodesUseTheBackingsMappingWithoutLocksOrTableWrites)
     EXPECT_EQ(gDomain.translate(mapping->address + 4096), pages[1]);
     EXPECT_EQ(gDomain.translate(mapping->address + 8192), gSink.pa);
     EXPECT_EQ(gDomain.translate(mapping->address + uint64_t(mapping->mapped) * 4096), UINT64_MAX);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 1u);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
     switch_test_lock_taken = +[](IOLock *) {
         ADD_FAILURE() << "retained mapping took a lock";
     };
     for (unsigned i = 0; i < 20; ++i)
         EXPECT_EQ(mapped(backing, 2, 2 * 4096 + 100 - i), mapping);
     switch_test_lock_taken = nullptr;
-    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
     const uint64_t address = mapping->address;
     backing.destroy(backing.context);
     EXPECT_EQ(gDomain.translate(address), UINT64_MAX);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 2u);
+    ASSERT_EQ(gSmmuRangeFlushes.size(), 1u);
 }
 
 TEST_F(NVJPGGate, ShorterAliasesPutMcuPaddingInTheSinkInsteadOfAdjacentBackingPages)
@@ -227,14 +227,14 @@ TEST_F(NVJPGGate, AScanSlotMapsOnceAndGrowsOnlyWithItsOldBufferUnmappedFirst)
     ASSERT_EQ(switch_nvjpg_scan_fit(&scan, 10000), 0);
     ASSERT_NE(scan.address, 0u);
     EXPECT_EQ(scan.buffer.size, TegraSMMUSpace::kGranule);
-    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
     EXPECT_EQ(gDomain.translate(scan.address), scan.buffer.pages[0]);
     EXPECT_EQ(gDomain.translate(scan.address + scan.buffer.size), gSink.pa);
     EXPECT_EQ(gDomain.translate(scan.address + scan.buffer.size + 4096), UINT64_MAX);
     EXPECT_EQ(*gDomain.pte(scan.address, false) & TegraSMMUDomain::kWrite, 0u);
     for (uint64_t bytes : {1ULL, 10000ULL, 65536ULL})
         EXPECT_EQ(switch_nvjpg_scan_fit(&scan, bytes), 0);
-    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u) << "a scan that fits maps nothing";
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u) << "a scan that fits maps nothing";
 
     gWatchedAddress = scan.address;
     gFreedWhileMapped = 0;
@@ -243,7 +243,7 @@ TEST_F(NVJPGGate, AScanSlotMapsOnceAndGrowsOnlyWithItsOldBufferUnmappedFirst)
     EXPECT_EQ(gFreedWhileMapped, 0) << "the old buffer's pages went back while NVJPG could still read them";
     EXPECT_EQ(scan.buffer.size, 4 * TegraSMMUSpace::kGranule);
     EXPECT_EQ(gDomain.translate(scan.address + 3 * TegraSMMUSpace::kGranule), scan.buffer.pages[48]);
-    EXPECT_EQ(gSmmuRangeFlushes.size(), 3u) << "the old mapping's unmap, then the new one's map";
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u) << "the old mapping's unmap flushes; the fresh map does not";
     tegra_nvjpg_pages_unmap(TEGRA_NVJPG_WINDOW_IN, scan.address, scan.buffer.count + 1);
     switch_dma_pages_free(&scan.buffer);
 }

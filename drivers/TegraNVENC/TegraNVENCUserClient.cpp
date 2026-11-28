@@ -437,6 +437,7 @@ IOReturn AppleAVE2UserClient::waitMethod(const void *in, uint32_t inSize, uint32
     IOLockLock(lock_);
     OutputRecord *rec = findOutputLocked(w->fence);
     bool statusCovered = false;
+    bool needSync = false;
     IOReturn result = kIOReturnSuccess;
     for (uint32_t i = 0; i < w->invalidate_count; i++) {
         const TegraNVENCRange *r = &w->invalidate[i];
@@ -445,10 +446,15 @@ IOReturn AppleAVE2UserClient::waitMethod(const void *in, uint32_t inSize, uint32
             result = kIOReturnBadArgument;
             break;
         }
-        switch_dcache_clean_invalidate(b->block.va + r->offset, r->length);
+        if (r->length) {
+            switch_dcache_invalidate_lines(b->block.va + r->offset, r->length);
+            needSync = true;
+        }
         if (rec && switch_nvenc_status_range_covered(&rec->spec, r->handle, r->offset, r->length))
             statusCovered = true;
     }
+    if (needSync)
+        switch_dcache_sync();
     if (!result && rec && !rec->invalidated) {
         if (switch_nvenc_invalidate_spec(&rec->spec, resolve, this, statusCovered, nullptr))
             rec->invalidated = true;

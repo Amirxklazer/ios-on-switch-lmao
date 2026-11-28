@@ -498,7 +498,7 @@ const char *switch_vic_engine_wedge()
     return "falcon did not answer";
 }
 
-bool switch_vic_semantics_start(uint32_t, void (*)(switch_gpu_event_waits *))
+bool switch_vic_semantics_start(uint32_t, void (*)(uint32_t, switch_gpu_event_waits *))
 {
     return true;
 }
@@ -508,7 +508,8 @@ bool switch_vic_semantics_pending()
     return false;
 }
 
-int switch_vic_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, SwitchVICSemantic **out)
+int switch_vic_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, uint32_t,
+                              SwitchVICSemantic **out)
 {
     *out = nullptr;
     return 0;
@@ -1228,10 +1229,11 @@ TEST_F(SwitchVICJobsTest, AJobWithASemanticBatchEndsOnItsSemanticCompletion)
     interrupt(0);
     EXPECT_EQ(gQueue.count, 1u);
     EXPECT_EQ(heard, 1);
-    semanticRetired(reinterpret_cast<switch_gpu_event_waits *>(uintptr_t(0x60)));
+    const uint32_t slot = gQueue.head;
+    semanticRetired(slot, reinterpret_cast<switch_gpu_event_waits *>(uintptr_t(0x60)));
     EXPECT_EQ(gQueue.count, 1u);
     semanticResult = -125;
-    semanticRetired(preparedBatch);
+    semanticRetired(slot, preparedBatch);
     EXPECT_EQ(gQueue.count, 0u);
     EXPECT_EQ(heard, -125);
     EXPECT_EQ(waitSequence(fence), -125);
@@ -1282,8 +1284,9 @@ TEST_F(SwitchVICJobsTest, TheFilterStatusIsCertainOnlyOnceTheSyncpointIsAtTheFen
     EXPECT_EQ(switch_vic_token_filter_status(&semantic), 0) << "its semantic wait still out";
     batchSettled = 1;
     EXPECT_EQ(switch_vic_token_filter_status(&semantic), 1);
+    const uint32_t slot = gQueue.head;
     interrupt(3);
-    semanticRetired(preparedBatch);
+    semanticRetired(slot, preparedBatch);
 }
 
 TEST_F(SwitchVICJobsTest, JobsRetireAndCompleteInSubmissionOrder)

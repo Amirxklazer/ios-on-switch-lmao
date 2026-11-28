@@ -267,7 +267,8 @@ extern "C" int tegra_nvjpg_finish(const TegraNVJPGJob *job, nvjpg_dec_status *st
         ret = cancelled(job, gFlight.threshold, switch_now_us() - gFlight.startUs);
     if (busyUs)
         *busyUs = switch_now_us() - gFlight.startUs;
-    switch_dcache_clean_invalidate(gStatus.va, sizeof(nvjpg_dec_status));
+    static_assert(sizeof(nvjpg_dec_status) <= SWITCH_DCACHE_LINE, "NVJPG status fits one cache line");
+    switch_dcache_invalidate(gStatus.va, SWITCH_DCACHE_LINE);
     memcpy(status, gStatus.va, sizeof(*status));
     gGate.done();
     return ret;

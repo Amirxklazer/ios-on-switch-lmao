@@ -64,7 +64,7 @@ extern IOLock *gQueueLock;
 // TEGRA_NVJPG_OUT_COUNT.
 void refused(const char *why, uint32_t format);
 TegraNVJPGSurface surfaceDesc(const TegraVICSurfaceDesc &v);
-Job *allocJob();
+Job *allocJob(uint64_t scanBytes = 0);
 // A free scan slot for a scan of `bytes`, waited for when every slot holds a queued decode
 SwitchNVJPGScan *takeScan(uint64_t bytes);
 void dropJob(Job *job);

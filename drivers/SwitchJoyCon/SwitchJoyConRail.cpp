@@ -807,8 +807,13 @@ bool SwitchJoyConRail::takeDma(Side &s)
         for (uint32_t done = 0; done < take.count;) {
             const uint32_t start = (take.from + done) % words;
             const uint32_t run = take.count - done < words - start ? take.count - done : words - start;
-            switch_dcache_clean_invalidate_lines(s.dmaRing.va + static_cast<size_t>(start) * 4,
-                                                 static_cast<size_t>(run) * 4);
+            const size_t startByte = static_cast<size_t>(start) * 4;
+            const size_t alignedStart = startByte & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
+            const size_t endByte = startByte + static_cast<size_t>(run) * 4;
+            const size_t alignedEnd =
+                (endByte + SWITCH_DCACHE_LINE - 1) & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
+            // dmaRing is DMA-RX-only; outward line alignment guarantees pure dc ivac with no dirty writeback.
+            switch_dcache_invalidate_lines(s.dmaRing.va + alignedStart, alignedEnd - alignedStart);
             done += run;
         }
         switch_dcache_sync();
@@ -907,7 +912,7 @@ void SwitchJoyConRail::startDma(Side &s)
     s.dmaTail = false;
     s.dmaWaited = false;
     s.dmaLapsAtStart = tegra_apbdma_interrupts(s.dma);
-    switch_dcache_clean_invalidate(s.dmaRing.va, s.dmaRing.size);
+    switch_dcache_invalidate(s.dmaRing.va, s.dmaRing.size);
     const unsigned request = s.cfg->uart == 'B' ? TEGRA_APBDMA_REQ_UARTB : TEGRA_APBDMA_REQ_UARTC;
     tegra_apbdma_start_rx_words_ring(s.dma, static_cast<uint32_t>(kUartPA + s.cfg->uartOffset + RBR_THR), request,
                                      s.dmaRing.pa, s.dmaRing.size);

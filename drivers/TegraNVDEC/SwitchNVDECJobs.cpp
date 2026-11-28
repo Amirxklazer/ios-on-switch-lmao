@@ -103,7 +103,7 @@ uint32_t acquireSetupSlot()
 void releaseSetupSlot(uint32_t slot)
 {
     if (slot < kMaxSetupSlots)
-        __atomic_fetch_and(&gSetupInUse, ~(1u << slot), __ATOMIC_SEQ_CST);
+        __atomic_fetch_and(&gSetupInUse, ~(1u << slot), __ATOMIC_RELEASE);
 }
 
 void releaseSetupSlotAndWake(uint32_t slot)
@@ -111,7 +111,9 @@ void releaseSetupSlotAndWake(uint32_t slot)
     if (slot >= kMaxSetupSlots)
         return;
     releaseSetupSlot(slot);
-    if (__atomic_load_n(&gQueueWaiters, __ATOMIC_SEQ_CST)) {
+    // Error-path only: fence pairs with QueueWaiterGuard so a sleeping waiter never misses a slot release.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gQueueWaiters, __ATOMIC_ACQUIRE) && gLock) {
         IOLockLock(gLock);
         if (__atomic_load_n(&gQueueWaiters, __ATOMIC_RELAXED))
             IOLockWakeup(gLock, &gQueue.count, false);
@@ -134,7 +136,8 @@ void writeSetupSlot(uint32_t slot, const TegraNVDECSubmit &submit, bool sync)
 struct QueueWaiterGuard {
     QueueWaiterGuard()
     {
-        __atomic_add_fetch(&gQueueWaiters, 1u, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&gQueueWaiters, 1u, __ATOMIC_ACQ_REL);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
 
     ~QueueWaiterGuard()
@@ -192,7 +195,7 @@ void renumberLocked()
     gRecovered = false;
     __atomic_store_n(&gCancelling, false, __ATOMIC_RELEASE);
     IOLockWakeup(gLock, &gCancelling, false);
-    if (__atomic_load_n(&gQueueWaiters, __ATOMIC_RELAXED))
+    if (gQueueWaiters)
         IOLockWakeup(gLock, &gQueue.count, false);
 }
 
@@ -233,9 +236,9 @@ struct Retirement {
                 result = semantic;
             switch_gpu_event_waits_release(&semantics);
         }
-        if (completion.done)
-            completion.done(completion.context, fence, result < 0 ? result : 0);
 
+        // Retire the queue slot before notifying userland so an immediate next submit does not race into room_waits,
+        // while keeping Results::complete after completion.done and waking blocked submitters only once both finish.
         IOLockLock(gLock);
         auto *outcome = job.outcome;
         job.outcome = nullptr;
@@ -253,28 +256,27 @@ struct Retirement {
             renumberLocked();
         const bool nowEmpty = !gQueue.count;
         __atomic_store_n(&gCompleted, gQueue.completed, __ATOMIC_RELEASE);
-        if (retiredAny && __atomic_load_n(&gQueueWaiters, __ATOMIC_RELAXED))
-            IOLockWakeup(gLock, &gQueue.count, false);
+        const bool wakeWaiters = retiredAny && gQueueWaiters != 0;
         IOLockUnlock(gLock);
 
+        if (completion.done)
+            completion.done(completion.context, fence, result < 0 ? result : 0);
         Results::complete(&outcome, result);
         if (nowEmpty)
             switch_nvdec_power_idle();
         switch_gpu_backing_completed();
+        if (wakeWaiters) {
+            IOLockLock(gLock);
+            if (gQueueWaiters)
+                IOLockWakeup(gLock, &gQueue.count, false);
+            IOLockUnlock(gLock);
+        }
     }
 };
 
-void semanticRetired(switch_gpu_event_waits *batch)
+void semanticRetired(uint32_t slot, switch_gpu_event_waits *batch)
 {
-    uint32_t slot = SwitchNVDECQueue::kSlots;
-    IOLockLock(gLock);
-    for (uint32_t i = 0; i < gQueue.count && slot == SwitchNVDECQueue::kSlots; ++i) {
-        const uint32_t at = (gQueue.head + i) % SwitchNVDECQueue::kSlots;
-        if (__atomic_load_n(&gQueue.jobs[at].semantics, __ATOMIC_ACQUIRE) == batch)
-            slot = at;
-    }
-    IOLockUnlock(gLock);
-    if (slot < SwitchNVDECQueue::kSlots)
+    if (slot < SwitchNVDECQueue::kSlots && __atomic_load_n(&gQueue.jobs[slot].semantics, __ATOMIC_ACQUIRE) == batch)
         Stages::semantic(slot);
 }
 
@@ -312,7 +314,15 @@ int prepare(const TegraNVDECSubmit &submit, TegraNVDECResolve resolve, void *con
     TegraNVDECBlock cleanBlocks[TEGRA_NVDEC_MAX_RANGES] = {};
     for (uint32_t i = 0; i < submit.clean_count; ++i) {
         const auto &range = submit.clean[i];
-        if (!resolve(context, range.handle, &cleanBlocks[i]) || !cleanBlocks[i].backing ||
+        bool found = false;
+        for (uint32_t k = 0; k < submit.entry_count; ++k) {
+            if (submit.entries[k].kind == TEGRA_NVDEC_ENTRY_RELOC && submit.entries[k].value == range.handle) {
+                cleanBlocks[i] = work.blocks[k];
+                found = true;
+                break;
+            }
+        }
+        if ((!found && !resolve(context, range.handle, &cleanBlocks[i])) || !cleanBlocks[i].backing ||
             static_cast<uint64_t>(range.offset) + range.length > cleanBlocks[i].size) {
             *why = "clean range";
             return -22;
@@ -580,8 +590,9 @@ int publish(const TegraNVDECSubmit &submit, Submission &work, const SwitchNVDECC
                 return waited;
             continue;
         }
+        const uint32_t queued = gQueue.tail();
         SwitchNVDECSemantic *semantic = nullptr;
-        error = switch_nvdec_semantics_bind(batch.value, &token, &semantic);
+        error = switch_nvdec_semantics_bind(batch.value, &token, queued, &semantic);
         if (error) {
             switch_host1x_job_cancel(TEGRA_HOST1X_CHANNEL_DEFAULT);
             switch_gpu_backing_abort(&transaction);
@@ -614,13 +625,13 @@ int publish(const TegraNVDECSubmit &submit, Submission &work, const SwitchNVDECC
         const uint64_t began = switch_now_us();
         error = switch_host1x_job_submit(TEGRA_HOST1X_CHANNEL_DEFAULT, work.words, n, gSyncpt,
                                          static_cast<uint32_t>(gQueue.next()));
-        const uint32_t queued = gQueue.tail();
         const uint32_t ahead = gQueue.count ? (queued + SwitchNVDECQueue::kSlots - 1) % SwitchNVDECQueue::kSlots
                                             : SwitchNVDECQueue::kSlots;
         const switch_gpu_bridge *bridge = nullptr;
         if (!error) {
             gSlotSetup[queued] = setupGuard.take();
             gQueue.publish(began, dependencies.takeBridge(), batch.value, outcome.take(), completion);
+            __atomic_store_n(&gQueue.jobs[queued].semantics, batch.value, __ATOMIC_RELEASE);
             if (batch.value)
                 switch_gpu_event_waits_retain(batch.value);
             switch_gpu_backing_commit(&transaction);

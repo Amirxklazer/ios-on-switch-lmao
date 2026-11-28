@@ -223,19 +223,35 @@ SwitchXUDC::Admit SwitchXUDC::admit(uint32_t dci, Request &r, HeldTrb *last)
         bounces += static_cast<uint32_t>(pieces[i].bounce);
     if (bounces > poolFree)
         return bounces > (pool.va ? kPoolPages : 0) ? Admit::Serial : Admit::Wait;
-    for (uint32_t i = 0; i < n; ++i) {
-        Piece &piece = pieces[i];
-        if (!piece.bounce)
-            continue;
-        const uint32_t page = static_cast<uint32_t>(poolTake());
-        uint8_t *va = pool.va + static_cast<size_t>(page) * kBouncePageBytes;
-        piece.pa = pool.pa + page * kBouncePageBytes;
-        if (!out)
-            requestRead(r, r.md, piece.offset, va, piece.length);
-        switch_dcache_clean_invalidate(va, piece.length ? piece.length : 1);
+    if (bounces) {
+        for (uint32_t i = 0; i < n; ++i) {
+            Piece &piece = pieces[i];
+            if (!piece.bounce)
+                continue;
+            const uint32_t page = static_cast<uint32_t>(poolTake());
+            uint8_t *va = pool.va + static_cast<size_t>(page) * kBouncePageBytes;
+            piece.pa = pool.pa + page * kBouncePageBytes;
+            if (!out) {
+                requestRead(r, r.md, piece.offset, va, piece.length);
+                switch_dcache_clean_lines(va, piece.length ? piece.length : 1);
+            } else {
+                const size_t aligned =
+                    ((piece.length ? piece.length : 1) + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+                switch_dcache_invalidate_lines(va, aligned);
+            }
+        }
+        switch_dcache_sync();
     }
-    if (r.length)
-        requestSync(r, r.md, 0, r.length, out);
+    if (r.length) {
+        if (!bounces) {
+            requestSync(r, r.md, 0, r.length, out);
+        } else if (bounces < n) {
+            for (uint32_t i = 0; i < n; ++i) {
+                if (!pieces[i].bounce && pieces[i].length)
+                    requestSync(r, r.md, pieces[i].offset, pieces[i].length, out);
+            }
+        }
+    }
     const uint32_t base = trbType(TRB_NORMAL) | (out ? TRB_ISP : 0);
     uint32_t first = 0;
     for (uint32_t i = 0; i < n; ++i) {
@@ -261,10 +277,47 @@ SwitchXUDC::Admit SwitchXUDC::admit(uint32_t dci, Request &r, HeldTrb *last)
 // data), then bounce pages copied out (OUT, up to `actual`) and freed. The TRB slots themselves are the TdRing's.
 void SwitchXUDC::releaseTrbs(uint32_t dci, const Tds::Td &td, Request &r, bool copyBack, uint32_t actual)
 {
-    if (copyBack && actual)
-        requestSync(r, r.md, 0, actual, true);
+    uint32_t bounced = 0;
+    bool needSync = false;
     uint32_t index = td.first;
     uint32_t offset = 0;
+    for (uint32_t i = 0; i < td.trbs; ++i, index = hw.nextIndex(dci, index)) {
+        const uint64_t pa = hw.trbBuffer(dci, index);
+        const uint32_t length = hw.trbLength(dci, index);
+        if (inPool(pa)) {
+            ++bounced;
+            if (copyBack && offset < actual) {
+                const uint32_t got = actual - offset < length ? actual - offset : length;
+                const size_t aligned = (got + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+                switch_dcache_invalidate_lines(pool.va + (pa - pool.pa), aligned);
+                needSync = true;
+            }
+        }
+        offset += length;
+    }
+    if (needSync)
+        switch_dcache_sync();
+    if (copyBack && actual) {
+        if (!bounced) {
+            requestSync(r, r.md, 0, actual, true);
+        } else if (bounced < td.trbs) {
+            index = td.first;
+            offset = 0;
+            for (uint32_t i = 0; i < td.trbs && offset < actual; ++i, index = hw.nextIndex(dci, index)) {
+                const uint64_t pa = hw.trbBuffer(dci, index);
+                const uint32_t length = hw.trbLength(dci, index);
+                if (!inPool(pa) && length) {
+                    const uint32_t got = actual - offset < length ? actual - offset : length;
+                    requestSync(r, r.md, offset, got, true);
+                }
+                offset += length;
+            }
+        }
+    }
+    if (!bounced)
+        return;
+    index = td.first;
+    offset = 0;
     for (uint32_t i = 0; i < td.trbs; ++i, index = hw.nextIndex(dci, index)) {
         const uint64_t pa = hw.trbBuffer(dci, index);
         const uint32_t length = hw.trbLength(dci, index);
@@ -272,7 +325,6 @@ void SwitchXUDC::releaseTrbs(uint32_t dci, const Tds::Td &td, Request &r, bool c
             uint8_t *va = pool.va + (pa - pool.pa);
             if (copyBack && offset < actual) {
                 const uint32_t got = actual - offset < length ? actual - offset : length;
-                switch_dcache_clean_invalidate(va, got);
                 requestWrite(r, r.md, offset, va, got);
             }
             poolGive(pa);
@@ -337,7 +389,13 @@ void SwitchXUDC::serialPiece(uint32_t dci)
         complete(dci, kIOReturnDMAError, 0, nullptr);
         return;
     }
-    switch_dcache_clean_invalidate(ep.serial.va, piece ? piece : 1);
+    if (ep.in) {
+        if (piece)
+            switch_dcache_clean(ep.serial.va, piece);
+    } else {
+        const size_t aligned = ((piece ? piece : 1) + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+        switch_dcache_invalidate(ep.serial.va, aligned);
+    }
     ep.serialLength = piece;
     const uint32_t index = hw.pushData(dci, ep.serial.pa, piece, 0, trbType(TRB_NORMAL) | TRB_ISP | TRB_IOC);
     ep.tds->push({static_cast<uint16_t>(index), 1, piece});
@@ -361,7 +419,8 @@ void SwitchXUDC::serialEvent(uint32_t dci, const Decision &d)
     const uint32_t actual = d.outcome == Outcome::Done && d.actual <= ep.serialLength ? d.actual : 0;
     IOReturn status = statusOf(d.outcome);
     if (status == kIOReturnSuccess && !ep.in && actual) {
-        switch_dcache_clean_invalidate(ep.serial.va, actual);
+        const size_t aligned = (actual + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+        switch_dcache_invalidate(ep.serial.va, aligned);
         if (r.md->writeBytes(r.done, ep.serial.va, actual) != actual)
             status = kIOReturnDMAError;
     }

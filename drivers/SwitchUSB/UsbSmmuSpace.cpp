@@ -59,9 +59,10 @@ bool UsbSmmuSpace::attach(uint32_t asidReg, uint32_t translationReg, uint32_t tr
 
 void UsbSmmuSpace::unmapUnlocked(uint32_t index, uint32_t pages)
 {
+    const uint32_t reserved = (pages + kGranulePages - 1) & ~(kGranulePages - 1);
     domain_.unmap(window_.iova(index), pages);
-    publish();
-    window_.give(index, pages);
+    publishUnmap();
+    window_.give(index, reserved);
 }
 
 void UsbSmmuSpace::unmap(uint32_t index, uint32_t pages)
@@ -81,12 +82,24 @@ uint64_t UsbSmmuSpace::translate(uint64_t address)
     return pa;
 }
 
-void UsbSmmuSpace::publish()
+void UsbSmmuSpace::publishFresh()
 {
 #if SWITCH_STATS_IO
     const uint64_t entered = mach_absolute_time();
 #endif
-    switch_smmu_publish(domain_, asid_, SWITCH_DCACHE_CLEAN_INVALIDATE);
+    switch_smmu_publish_fresh(domain_, asid_, SWITCH_DCACHE_CLEAN);
+#if SWITCH_STATS_IO
+    ++cost_.flushes;
+    cost_.flushTicks += mach_absolute_time() - entered;
+#endif
+}
+
+void UsbSmmuSpace::publishUnmap()
+{
+#if SWITCH_STATS_IO
+    const uint64_t entered = mach_absolute_time();
+#endif
+    switch_smmu_publish_granules(domain_, asid_, SWITCH_DCACHE_CLEAN);
 #if SWITCH_STATS_IO
     ++cost_.flushes;
     cost_.flushTicks += mach_absolute_time() - entered;

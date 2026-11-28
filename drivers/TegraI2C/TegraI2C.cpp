@@ -153,13 +153,13 @@ struct BusInfo {
 // (Atmosphere pinmux_initial_drive_pad_config.inc: Gen1/Gen2/Cam/Pwr I2C 0x1f, Gen3 0x07) and L4T's for the OLED
 // (tegra210b01-fric-pinmux.dtsi drive_default: the same pull-down strengths, pull-up 0); offsets from
 // pinmux_drive_pad_characters.inc and Linux pinctrl-tegra210.c.
-// Chained and DMA: I2C3 only (the touch panel); the other buses keep one packet per message.
+// Chained write-then-read on single-master buses (I2C1-I2C4); I2C5 stays unchained for BPMP/DFLL multi-master safety.
 constexpr BusInfo kBus[kBuses] = {
-    {0x0000, 0x300, 0x320, 0x124, 0x004, 0x010, 12, 4, 0xbc, 0xc0, 38, 0x9a8, 0x9ac, 0x1f, false, 0, 0},  // I2C1 (L)
-    {0x0400, 0x308, 0x328, 0x198, 0x008, 0x014, 22, 1, 0xc4, 0xc8, 84, 0x9b0, 0x9b4, 0x1f, false, 0, 0},  // I2C2 (H)
+    {0x0000, 0x300, 0x320, 0x124, 0x004, 0x010, 12, 4, 0xbc, 0xc0, 38, 0x9a8, 0x9ac, 0x1f, true, 0, 0},  // I2C1 (L)
+    {0x0400, 0x308, 0x328, 0x198, 0x008, 0x014, 22, 1, 0xc4, 0xc8, 84, 0x9b0, 0x9b4, 0x1f, true, 0, 0},  // I2C2 (H)
     {0x0500, 0x310, 0x330, 0x1b8, 0x00c, 0x018, 3, 1, 0xcc, 0xd0, 92, 0x9b8, 0x9bc, 0x07, true, TEGRA_APBDMA_REQ_I2C3,
      TEGRA_APBDMA_CH_I2C3_RX},  // I2C3 (U)
-    {0x0700, 0x430, 0x440, 0x3c4, 0x358, 0x360, 7, 4, 0xd4, 0xd8, 120, 0x934, 0x938, 0x1f, false, 0,
+    {0x0700, 0x430, 0x440, 0x3c4, 0x358, 0x360, 7, 4, 0xd4, 0xd8, 120, 0x934, 0x938, 0x1f, true, 0,
      0},  // I2C4 (V), CAM_I2C pads
     {0x1000, 0x308, 0x328, 0x128, 0x008, 0x014, 15, 1, 0xdc, 0xe0, 53, 0xa6c, 0xa70, 0x1f, false, 0,
      0},  // I2C5 (H), PWR_I2C pads
@@ -666,6 +666,7 @@ int bringUp(unsigned bus, Bus &b)
     const BusInfo &info = kBus[bus - 1];
     b.regs = gI2C + info.regs;
     b.multiMaster = multiMasterBus(bus);
+    b.chainOn = info.chained && bus != 3;
     if (bus == 5 && clockRunning(info)) {
         // PWR_I2C left clocked by U-Boot (PLLP, 400 kHz): adopt its clock and config, never reset or re-clock it.
         b.owned = false;
@@ -693,12 +694,13 @@ int bringUp(unsigned bus, Bus &b)
     return configure(bus, b);
 }
 
-// Avoids a FIFO_FLUSH + waitClear spin-poll between consecutive clean transfers when FIFO_CONTROL already holds
-// FIFO_TX_TRIG_8 and hardware reports both FIFOs empty (TX free == kFifoWords, RX full == 0). Caller holds b.lock.
+// Avoids FIFO_FLUSH + INT_STATUS MMIO polls between consecutive clean transfers: the previous transfer's ISR already
+// acked INT_STATUS and masked INT_MASK, and both FIFOs are empty. Caller holds b.lock.
 bool ensureFifosClean(Bus &b)
 {
-    if (b.fifoClean && r32(b.regs, FIFO_STATUS) == (kFifoWords << 4))
+    if (b.fifoClean)
         return true;
+    w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
     w32(b.regs, FIFO_CONTROL, FIFO_TX_TRIG_8 | FIFO_FLUSH);
     if (!waitClear(b, FIFO_CONTROL, FIFO_FLUSH, 2000)) {
         b.fifoClean = false;
@@ -711,7 +713,6 @@ bool ensureFifosClean(Bus &b)
 // Flush the FIFOs if needed, then queue one packet: header and, for a write, as much payload as fits.
 int startPacket(Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t len, bool repeatStart)
 {
-    w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
     if (!ensureFifosClean(b))
         return TEGRA_I2C_ETIMEDOUT;
     b.tx = out;
@@ -771,7 +772,6 @@ int chain(unsigned bus, Bus &b, uint8_t addr, const uint8_t *out, size_t outLen,
 {
     const BusInfo &info = kBus[bus - 1];
     const uint32_t words = static_cast<uint32_t>((inLen + 3) / 4);
-    w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
     int result = ensureFifosClean(b) ? TEGRA_I2C_OK : TEGRA_I2C_ETIMEDOUT;
     if (result == TEGRA_I2C_OK) {
         const bool drainAtEnd = !dma && words <= kFifoWords;

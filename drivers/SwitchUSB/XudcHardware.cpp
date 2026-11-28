@@ -3,6 +3,7 @@
 #include "XudcHardware.h"
 #include "XudcSettle.h"
 #include "UsbDmaCache.h"
+#include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../TegraSMMU/TegraSMMU.h"
@@ -248,11 +249,15 @@ bool Hardware::powerOn(char *why, size_t whySize)
                  asid);
         return false;
     }
-    if ((!control.va && !control.allocate(kControlBytes, true)) ||
-        (!events.va && !events.allocate(kEventBytes, true))) {
+    if ((!control.va && !control.allocate(kControlBytes, false)) ||
+        (!events.va && !events.allocate(kEventBytes, false))) {
         snprintf(why, whySize, "no DMA memory below 4 GiB");
         return false;
     }
+    bzero(control.va, kControlBytes);
+    switch_dcache_clean_invalidate(control.va, kControlBytes);
+    bzero(events.va, kEventBytes);
+    switch_dcache_clean_invalidate(events.va, kEventBytes);
     // EP0's ring in the control area; data endpoints get their own at their first initEndpoint.
     rings[0].trb = reinterpret_cast<volatile uint32_t *>(control.va + kRingOffset);
     rings[0].pa = control.pa + kRingOffset;
@@ -385,7 +390,9 @@ void Hardware::disconnect()
 
 bool Hardware::nextEvent(Event &event)
 {
-    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va) + static_cast<size_t>(eventIndex) * 4;
+    const size_t offset = static_cast<size_t>(eventIndex) * 16;
+    switch_dcache_invalidate(events.va + (offset & ~(SWITCH_DCACHE_LINE - 1)), SWITCH_DCACHE_LINE);
+    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va + offset);
     const uint32_t d3 = e[3];
     if ((d3 & TRB_CYCLE) != eventCycle)
         return false;
@@ -403,13 +410,17 @@ bool Hardware::nextEvent(Event &event)
 
 bool Hardware::eventPending() const
 {
-    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va) + static_cast<size_t>(eventIndex) * 4;
+    const size_t offset = static_cast<size_t>(eventIndex) * 16;
+    switch_dcache_invalidate(events.va + (offset & ~(SWITCH_DCACHE_LINE - 1)), SWITCH_DCACHE_LINE);
+    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va + offset);
     return (e[3] & TRB_CYCLE) == eventCycle;
 }
 
 bool Hardware::nextTransferEventReady(uint32_t blockedDcis) const
 {
-    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va) + static_cast<size_t>(eventIndex) * 4;
+    const size_t offset = static_cast<size_t>(eventIndex) * 16;
+    switch_dcache_invalidate(events.va + (offset & ~(SWITCH_DCACHE_LINE - 1)), SWITCH_DCACHE_LINE);
+    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va + offset);
     const uint32_t d3 = e[3];
     if ((d3 & TRB_CYCLE) != eventCycle)
         return true;
@@ -462,12 +473,13 @@ void Hardware::resetEp0()
 {
     const Ring &ring = rings[0];
     volatile uint32_t *c = context(0);
+    switch_dcache_invalidate(c, 64);
     c[2] = ((ring.pa + ring.enqueue * 16) & ~0xfu) | ring.cycle;
     c[3] = 0;
     c[5] &= 0x00ffffffu;  // rsvd, partial_td, splitxstate, seq_num
     c[11] &= ~0x7fu;      // device address
     c[1] = (c[1] & 0x0000ffffu) | ep0Packet(portSpeed(xr(PORTSC))) << 16;
-    switch_dma_publish();
+    switch_dcache_clean_invalidate(c, 64);
     xw(CTRL, xr(CTRL) & ~(0x7fu << 24));
     if (const uint32_t halted = xr(EP_HALT))  // Linux ep_unhalt_all
         (void)changeState(EP_HALT, halted, 0);
@@ -559,7 +571,10 @@ void Hardware::resetRing(uint32_t dci)
     link[3] = trbType(TRB_LINK) | TRB_TOGGLE;
     ring.enqueue = 0;
     ring.cycle = 1;
-    switch_dma_publish();
+    if (dci == 0)
+        switch_dcache_clean(ring.trb, static_cast<size_t>(ring.trbs) * 16);
+    else
+        switch_dma_publish();
 }
 
 // hekate xusb_ep_ctx_t / Linux tegra_xudc_ep_context_setup: state running, CErr/CEC 3, dequeue = ring start with
@@ -597,7 +612,7 @@ bool Hardware::initEndpoint(uint32_t dci, uint32_t type, uint32_t maxPacket, uin
     c[4] = average | esit << 16;
     c[6] = 3u << 18;
     c[11] = address;
-    switch_dma_publish();
+    switch_dcache_clean_invalidate(c, 64);
     return true;
 }
 
@@ -712,10 +727,11 @@ void Hardware::disableEndpoint(uint32_t dci)
     const uint32_t bit = 1u << dci;
     (void)toggleBit(EP_PAUSE, dci, true);
     volatile uint32_t *c = context(dci);
+    switch_dcache_invalidate(c, 64);
     c[0] &= ~7u;
     for (uint32_t i = 5; i < 16; ++i)
         c[i] = 0;
-    switch_dma_publish();
+    switch_dcache_clean_invalidate(c, 64);
     if ((xr(CTRL) & CTRL_RUN) != 0u) {
         xw(EP_STCHG, bit);
         xw(EP_RELOAD, bit);
@@ -733,12 +749,14 @@ void Hardware::disableEndpoint(uint32_t dci)
 void Hardware::resetSequence(uint32_t dci)
 {
     volatile uint32_t *c = context(dci);
+    switch_dcache_invalidate(c, 64);
     c[0] &= ~7u;
-    switch_dma_publish();
+    switch_dcache_clean_invalidate(c, 64);
     (void)reload(dci);
+    switch_dcache_invalidate(c, 64);
     c[0] = (c[0] & ~7u) | 1;
     c[5] &= 0x00ffffffu;  // rsvd, partial_td, splitxstate, seq_num
-    switch_dma_publish();
+    switch_dcache_clean_invalidate(c, 64);
     (void)reloadEndpoint(dci);
 }
 
@@ -750,10 +768,11 @@ void Hardware::dropQueued(uint32_t dci)
     (void)toggleBit(EP_PAUSE, dci, true);
     (void)settled(EP_THREAD_ACTIVE, 1u << dci, 0);
     volatile uint32_t *c = context(dci);
+    switch_dcache_invalidate(c, 64);
     c[2] = ((ring.pa + ring.enqueue * 16) & ~0xfu) | ring.cycle;
     c[3] = 0;
     c[5] &= 0xf8000000u;  // keep seq_num; clear edtla, rsvd, partial_td, splitxstate
-    switch_dma_publish();
+    switch_dcache_clean_invalidate(c, 64);
     (void)reload(dci);
     (void)toggleBit(EP_PAUSE, dci, false);
 }
@@ -780,6 +799,8 @@ Hardware::Slot Hardware::reserveData(uint32_t dci, uint32_t flags)
     if (++ring.enqueue == ring.trbs - 1) {
         volatile uint32_t *link = ring.trb + static_cast<size_t>(ring.enqueue) * 4;
         link[3] = linkControl(link[3], flags, ring.cycle);
+        if (dci == 0)
+            switch_dcache_clean(link, 16);
         ring.enqueue = 0;
         ring.cycle ^= 1;
     }
@@ -794,8 +815,14 @@ void Hardware::fillData(uint32_t dci, Slot slot, uint64_t bufferPA, uint32_t len
     t[0] = static_cast<uint32_t>(bufferPA);
     t[1] = static_cast<uint32_t>(bufferPA >> 32);
     t[2] = (length & 0x1ffff) | (tdSize > 31 ? 31 : tdSize) << 17;
-    switch_dma_publish();
-    t[3] = flags | slot.cycle;
+    if (dci == 0) {
+        switch_dcache_clean(t, 12);
+        t[3] = flags | slot.cycle;
+        switch_dcache_clean(t, 16);
+    } else {
+        switch_dma_publish();
+        t[3] = flags | slot.cycle;
+    }
     if (ring.written)
         ring.written[slot.index] = {bufferPA, length & 0x1ffff};
 }
@@ -820,8 +847,9 @@ void Hardware::setAddress(uint32_t address)
 {
     xw(CTRL, (xr(CTRL) & ~(0x7fu << 24)) | (address & 0x7f) << 24);
     volatile uint32_t *c = context(0);
+    switch_dcache_invalidate(c, 64);
     c[11] = (c[11] & ~0x7fu) | (address & 0x7f);
-    switch_dma_publish();
+    switch_dcache_clean_invalidate(c, 64);
 }
 
 // After a babble (the host sent more than a data packet's length): the controller stops the endpoint; once it reports

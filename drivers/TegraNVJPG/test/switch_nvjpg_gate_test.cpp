@@ -375,30 +375,29 @@ TEST_F(NVJPGGate, AllocationsKeepDisjointMappingsUntilTheirOwnRelease)
     for (uint32_t i = 0; i < 300; ++i)
         ASSERT_EQ(gDomain.translate(first + i * 4096ULL), pages[i]) << "page " << i;
     EXPECT_EQ(gDomain.translate(first + 300 * 4096ULL), UINT64_MAX);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 1u);
-    SmmuRangeFlush f = gSmmuRangeFlushes.back();
-    EXPECT_EQ(f.asid, uint32_t(TEGRA_SMMU_ASID_NVJPG));
-    EXPECT_EQ(f.tablesPa, tablesPa);
-    EXPECT_EQ(f.tableBytes, 300u * 4);
-    EXPECT_EQ(f.iova, first);
-    EXPECT_EQ(f.iovaBytes, 300u * 4096);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
 
     const uint64_t second = tegra_nvjpg_pages_map(kWindow, pages.data(), 100, 0, false);
     ASSERT_EQ(second, first + TegraSMMUSpace::round(300u * 4096) + TegraSMMUSpace::kGranule);
     EXPECT_EQ(gDomain.translate(first + 299 * 4096ULL), pages[299]);
     EXPECT_EQ(gDomain.translate(second + 99 * 4096ULL), pages[99]);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 2u);
-    EXPECT_EQ(gSmmuRangeFlushes.back().iova, second);
-    EXPECT_EQ(gSmmuRangeFlushes.back().iovaBytes, 100u * 4096);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
 
     tegra_nvjpg_pages_unmap(kWindow, first, 300);
     EXPECT_EQ(gDomain.translate(first), UINT64_MAX);
     EXPECT_EQ(gDomain.translate(second), pages[0]);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 3u);
-    EXPECT_EQ(gSmmuRangeFlushes.back().iovaBytes, 300u * 4096);
+    ASSERT_EQ(gSmmuRangeFlushes.size(), 1u);
+    const SmmuRangeFlush f = gSmmuRangeFlushes.back();
+    EXPECT_EQ(f.asid, uint32_t(TEGRA_SMMU_ASID_NVJPG));
+    EXPECT_EQ(f.tablesPa, tablesPa);
+    EXPECT_EQ(f.tableBytes, ((300u * 4 + 63u) & ~63u));
+    EXPECT_EQ(f.iova, first);
+    EXPECT_EQ(f.iovaBytes, 300u * 4096);
     EXPECT_EQ(tegra_nvjpg_pages_map(kWindow, pages.data(), 300, 0, true), first);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u);
     tegra_nvjpg_pages_unmap(kWindow, first, 300);
     tegra_nvjpg_pages_unmap(kWindow, second, 100);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 3u);
     EXPECT_EQ(gSmmuFlushAlls, 0u);
 }
 

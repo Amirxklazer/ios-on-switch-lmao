@@ -177,7 +177,7 @@ bool SwitchHDA::waitCoreBit(uint32_t offset, uint32_t mask, uint32_t value, uint
         clock_interval_to_deadline(kSleepSliceUs, NSEC_PER_USEC, &next);
         if (next > deadline)
             next = deadline;
-        if (gate && (!workLoop || !workLoop->onThread()))
+        if (gate && (!workLoop || workLoop->inGate()))
             gate->commandSleep(&waitToken, next, THREAD_UNINT);
         else
             delay_for_interval(kSleepSliceUs, NSEC_PER_USEC);
@@ -196,7 +196,7 @@ bool SwitchHDA::sleepOnGateUs(uint32_t us, uint32_t gen)
     while (mach_absolute_time() < deadline) {
         if (!powered || stateGen != gen)
             return false;
-        if (gate && (!workLoop || !workLoop->onThread()))
+        if (gate && (!workLoop || workLoop->inGate()))
             gate->commandSleep(&waitToken, deadline, THREAD_UNINT);
         else
             delay_for_interval(us, NSEC_PER_USEC);
@@ -409,10 +409,12 @@ void SwitchHDA::interrupt()
     for (uint32_t n = 0; n < done; ++n) {
         uint8_t *period = samples + lastPeriod * periodBytes;
         bzero(period, periodBytes);
-        switch_dcache_clean(period, periodBytes);
+        switch_dcache_clean_lines(period, periodBytes);
         lastPeriod = (lastPeriod + 1) & (kPeriods - 1);
         control->out_frames += SWITCH_HDA_PERIOD_FRAMES;
     }
+    if (done)
+        switch_dcache_sync();
 }
 
 bool SwitchHDA::stop()

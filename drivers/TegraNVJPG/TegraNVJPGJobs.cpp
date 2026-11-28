@@ -78,20 +78,81 @@ void refused(const char *why, uint32_t format)
 
 Job *gHead, *gTail;
 
-Job *allocJob()
+Job *allocJob(uint64_t scanBytes)
 {
+    SwitchNVJPGScan *scan = nullptr;
+    Job *job = nullptr;
     IOLockLock(gQueueLock);
+    if (scanBytes) {
+        if (!gScansFree) {
+            ++gScanWaiters;
+            while (!gScansFree)
+                IOLockSleep(gQueueLock, &gScansFree, THREAD_UNINT);
+            --gScanWaiters;
+        }
+        const uint32_t scanSlot = switch_nvjpg_scan_pick(gScans, gScansFree, scanBytes);
+        gScansFree &= ~(1u << scanSlot);
+        scan = &gScans[scanSlot];
+    }
     if (gJobsFree) {
         const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(gJobsFree));
         gJobsFree &= ~(1u << slot);
-        IOLockUnlock(gQueueLock);
-        Job *job = &gJobPool[slot];
-        bzero(job, sizeof(*job));
-        job->pooled = true;
-        return job;
+        job = &gJobPool[slot];
     }
     IOLockUnlock(gQueueLock);
-    return IONewZero(Job, 1);
+    if (job) {
+        job->next = nullptr;
+        job->client = nullptr;
+        job->dst = {};
+        job->backing = nullptr;
+        job->scan = scan;
+        job->cpuUs = 0;
+        job->async = false;
+        job->context = 0;
+        job->status = kIOReturnSuccess;
+        job->bytesUsed = 0;
+        job->cycles = 0;
+        job->engineUs = 0;
+        job->pid = 0;
+        job->done = false;
+        job->pooled = true;
+        job->directSync = false;
+        job->phase = Job::Phase::OnEngine;
+        job->woken = false;
+        job->engineEnded = false;
+        job->repacked = false;
+        job->hold = nullptr;
+        job->mapping = nullptr;
+        job->repack = {};
+        job->engineResult = 0;
+        job->engineStatus = {};
+        job->engineBusy = 0;
+        job->plan.repack = 0;
+        job->plan.repackBytes = 0;
+        job->plan.target.format = TEGRA_NVJPG_OUT_COUNT;
+        job->engine.setup.bitstream_size = 0;
+#if TEGRA_NVJPG_PROBES
+        job->tileProbe = false;
+        job->guardProbe = false;
+        job->tileMode = 0;
+        job->tileGob = 0;
+        job->cancelsBefore = 0;
+#endif
+        return job;
+    }
+    job = IONewZero(Job, 1);
+    if (job) {
+        job->scan = scan;
+        return job;
+    }
+    if (scan) {
+        IOLockLock(gQueueLock);
+        gScansFree |= 1u << (scan - gScans);
+        if (gScanWaiters)
+            IOLockWakeup(gQueueLock, &gScansFree, false);
+        IOLockUnlock(gQueueLock);
+    }
+    return nullptr;
 }
 
 SwitchNVJPGScan *takeScan(uint64_t bytes)

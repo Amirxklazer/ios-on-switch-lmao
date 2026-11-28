@@ -617,7 +617,7 @@ extern "C" bool tegra_nvenc_wedged(void)
 
 namespace {
 int check(const TegraNVENCSubmit *s, TegraNVENCResolve resolve, void *context, TegraNVENCBlock *blocks,
-          const char **why)
+          TegraNVENCBlock *cleanBlocks, const char **why)
 {
     *why = nullptr;
     if (s->entry_count > TEGRA_NVENC_MAX_ENTRIES || s->clean_count > TEGRA_NVENC_MAX_RANGES ||
@@ -645,8 +645,9 @@ int check(const TegraNVENCSubmit *s, TegraNVENCResolve resolve, void *context, T
         return -22;
     for (uint32_t i = 0; i < s->clean_count; i++) {
         const TegraNVENCRange *r = &s->clean[i];
-        TegraNVENCBlock b;
-        if (!resolve(context, r->handle, &b) || static_cast<uint64_t>(r->offset) + r->length > b.size) {
+        TegraNVENCBlock tmp;
+        TegraNVENCBlock *dst = cleanBlocks ? &cleanBlocks[i] : &tmp;
+        if (!resolve(context, r->handle, dst) || static_cast<uint64_t>(r->offset) + r->length > dst->size) {
             *why = "clean range";
             return -22;
         }
@@ -661,16 +662,12 @@ int run(const TegraNVENCSubmit *s, TegraNVENCResolve resolve, void *context, con
     if (!gUp)
         return -19;
     TegraNVENCBlock blocks[TEGRA_NVENC_MAX_ENTRIES];
-    if (const int error = check(s, resolve, context, blocks, why))
+    TegraNVENCBlock cleanBlocks[TEGRA_NVENC_MAX_RANGES];
+    if (const int error = check(s, resolve, context, blocks, cleanBlocks, why))
         return error;
     for (uint32_t i = 0; i < s->clean_count; i++) {
         const TegraNVENCRange *r = &s->clean[i];
-        TegraNVENCBlock b;
-        if (!resolve(context, r->handle, &b) || static_cast<uint64_t>(r->offset) + r->length > b.size) {
-            *why = "clean range";
-            return -22;
-        }
-        switch_dcache_clean(b.va + r->offset, r->length);
+        switch_dcache_clean_lines(cleanBlocks[i].va + r->offset, r->length);
     }
 
     // SETCLASS; the submit's methods, SET_APPLICATION_ID first (the checker requires it: the OS selects the app before
@@ -724,7 +721,7 @@ int run(const TegraNVENCSubmit *s, TegraNVENCResolve resolve, void *context, con
     gJobCodec[slot] = static_cast<uint8_t>(s->codec);
     uint8_t *setup = gSetup.va + static_cast<size_t>(slot) * kSetupSlotBytes;
     memcpy(setup, s->setup, s->setup_bytes);
-    switch_dcache_clean(setup, s->setup_bytes);
+    switch_dcache_clean_lines(setup, s->setup_bytes);
     for (uint32_t i = 0; i < s->entry_count; i++) {
         const TegraNVENCEntry *e = &s->entries[i];
         if (i == s->entry_count - 1) {  // EXECUTE, last by the check
@@ -802,7 +799,7 @@ extern "C" int tegra_nvenc_check_submit(const TegraNVENCSubmit *s, TegraNVENCRes
                                         const char **why)
 {
     TegraNVENCBlock blocks[TEGRA_NVENC_MAX_ENTRIES];
-    return check(s, resolve, context, blocks, why);
+    return check(s, resolve, context, blocks, nullptr, why);
 }
 
 extern "C" int tegra_nvenc_run(const TegraNVENCSubmit *s, TegraNVENCResolve resolve, void *context,

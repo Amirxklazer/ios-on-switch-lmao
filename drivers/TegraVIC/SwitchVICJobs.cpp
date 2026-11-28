@@ -52,8 +52,8 @@ void releaseConfigMaskLocked(uint32_t mask)
 {
     if (!mask)
         return;
-    __atomic_fetch_and(&gConfigBusy, ~mask, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&gConfigWaiters, __ATOMIC_ACQUIRE))
+    __atomic_fetch_and(&gConfigBusy, ~mask, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gConfigWaiters, __ATOMIC_RELAXED))
         IOLockWakeup(gLock, &gConfigBusy, false);
 }
 
@@ -61,10 +61,12 @@ void releaseConfigMask(uint32_t mask)
 {
     if (!mask)
         return;
-    __atomic_fetch_and(&gConfigBusy, ~mask, __ATOMIC_SEQ_CST);
+    __atomic_fetch_and(&gConfigBusy, ~mask, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&gConfigWaiters, __ATOMIC_ACQUIRE) && gLock) {
         IOLockLock(gLock);
-        IOLockWakeup(gLock, &gConfigBusy, false);
+        if (__atomic_load_n(&gConfigWaiters, __ATOMIC_RELAXED))
+            IOLockWakeup(gLock, &gConfigBusy, false);
         IOLockUnlock(gLock);
     }
 }
@@ -208,17 +210,9 @@ struct Retirement {
     }
 };
 
-void semanticRetired(switch_gpu_event_waits *batch)
+void semanticRetired(uint32_t slot, switch_gpu_event_waits *batch)
 {
-    uint32_t slot = SwitchVICQueue::kSlots;
-    IOLockLock(gLock);
-    for (uint32_t i = 0; i < gQueue.count && slot == SwitchVICQueue::kSlots; ++i) {
-        const uint32_t at = (gQueue.head + i) % SwitchVICQueue::kSlots;
-        if (gQueue.jobs[at].semantics == batch)
-            slot = at;
-    }
-    IOLockUnlock(gLock);
-    if (slot < SwitchVICQueue::kSlots)
+    if (slot < SwitchVICQueue::kSlots && __atomic_load_n(&gQueue.jobs[slot].semantics, __ATOMIC_ACQUIRE) == batch)
         Stages::semantic(slot);
 }
 }  // namespace
@@ -396,7 +390,8 @@ retry:
     if (!configSlots.count) {
         uint8_t *vas[kBatchMax] = {};
         while (!switch_vic_config_reserve(count, configSlots.slots, vas)) {
-            __atomic_fetch_add(&gConfigWaiters, 1u, __ATOMIC_SEQ_CST);
+            __atomic_fetch_add(&gConfigWaiters, 1u, __ATOMIC_ACQ_REL);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             if (switch_vic_config_reserve(count, configSlots.slots, vas)) {
                 __atomic_fetch_sub(&gConfigWaiters, 1u, __ATOMIC_RELAXED);
                 break;
@@ -570,8 +565,9 @@ retry:
         }
         goto retry;
     }
+    const uint32_t endSlot = (gQueue.head + gQueue.count + count - 1) % SwitchVICQueue::kSlots;
     SwitchVICSemantic *semantic = nullptr;
-    error = switch_vic_semantics_bind(batch.value, &token, &semantic);
+    error = switch_vic_semantics_bind(batch.value, &token, endSlot, &semantic);
     if (!error)
         error = switch_vic_events_bind(events, &token);
     if (error) {
@@ -624,8 +620,10 @@ retry:
                             count - 1 - j});
         }
         configSlots.commit();
-        if (batch.value)
+        if (batch.value) {
+            __atomic_store_n(&gQueue.jobs[gQueue.last()].semantics, batch.value, __ATOMIC_RELEASE);
             switch_gpu_event_waits_retain(batch.value);
+        }
         if (useCount)
             switch_gpu_backing_commit(&transaction);
         switch_vic_semantics_commit(semantic);

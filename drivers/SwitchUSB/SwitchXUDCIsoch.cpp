@@ -103,19 +103,34 @@ SwitchXUDC::Admit SwitchXUDC::admitIsoc(uint32_t dci, Request &r, HeldTrb *last)
     }
     if (bounces > poolFree)
         return bounces > (pool.va ? kPoolPages : 0) ? Admit::Failed : Admit::Wait;
-    for (uint32_t i = 0; i < count; ++i) {
-        Piece &piece = pieces[i];
-        if (!piece.bounce)
-            continue;
-        const uint32_t page = static_cast<uint32_t>(poolTake());
-        uint8_t *va = pool.va + static_cast<size_t>(page) * kBouncePageBytes;
-        piece.pa = pool.pa + page * kBouncePageBytes;
-        if (!out)
-            requestRead(r, r.md, piece.offset, va, piece.length);
-        switch_dcache_clean_invalidate(va, piece.length);
+    if (bounces) {
+        for (uint32_t i = 0; i < count; ++i) {
+            Piece &piece = pieces[i];
+            if (!piece.bounce)
+                continue;
+            const uint32_t page = static_cast<uint32_t>(poolTake());
+            uint8_t *va = pool.va + static_cast<size_t>(page) * kBouncePageBytes;
+            piece.pa = pool.pa + page * kBouncePageBytes;
+            if (!out) {
+                requestRead(r, r.md, piece.offset, va, piece.length);
+                switch_dcache_clean_lines(va, piece.length);
+            } else {
+                const size_t aligned = (piece.length + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+                switch_dcache_invalidate_lines(va, aligned);
+            }
+        }
+        switch_dcache_sync();
     }
-    if (r.length)
-        requestSync(r, r.md, 0, r.length, out);
+    if (r.length) {
+        if (!bounces) {
+            requestSync(r, r.md, 0, r.length, out);
+        } else if (bounces < count) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!pieces[i].bounce && pieces[i].length)
+                    requestSync(r, r.md, pieces[i].offset, pieces[i].length, out);
+            }
+        }
+    }
     uint32_t first = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const bool lastFrame = i + 1 == count;
@@ -170,8 +185,34 @@ void SwitchXUDC::completeIsoc(uint32_t dci, uint64_t now)
     Request r = ep.queue[ep.head];
     IsocFrame *frames = get<IsocFrame *>(r.tag, kReqFrames);
     const IsocTds::Request &q = ep.iso->request(0);
-    if (!ep.in && r.length)
-        requestSync(r, r.md, 0, r.length, true);
+    uint32_t bounced = 0;
+    bool needSync = false;
+    for (uint32_t i = 0; i < q.frames; ++i) {
+        const IsocTds::Frame &f = q.frame[i];
+        const uint64_t pa = hw.trbBuffer(dci, (q.first + i) % (kDataRingTrbs - 1));
+        if (f.length && inPool(pa)) {
+            ++bounced;
+            if (!ep.in && f.actual) {
+                const size_t aligned = (f.actual + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+                switch_dcache_invalidate_lines(pool.va + (pa - pool.pa), aligned);
+                needSync = true;
+            }
+        }
+    }
+    if (needSync)
+        switch_dcache_sync();
+    if (!ep.in && r.length) {
+        if (!bounced) {
+            requestSync(r, r.md, 0, r.length, true);
+        } else if (bounced < q.frames) {
+            for (uint32_t i = 0, offset = 0; i < q.frames; offset += q.frame[i++].length) {
+                const IsocTds::Frame &f = q.frame[i];
+                const uint64_t pa = hw.trbBuffer(dci, (q.first + i) % (kDataRingTrbs - 1));
+                if (f.actual && !inPool(pa))
+                    requestSync(r, r.md, offset, f.actual, true);
+            }
+        }
+    }
     IOReturn status = kIOReturnSuccess;
     uint32_t moved = 0;
     for (uint32_t i = 0, offset = 0; i < q.frames; offset += q.frame[i++].length) {
@@ -179,10 +220,8 @@ void SwitchXUDC::completeIsoc(uint32_t dci, uint64_t now)
         const uint64_t pa = hw.trbBuffer(dci, (q.first + i) % (kDataRingTrbs - 1));
         if (f.length && inPool(pa)) {
             uint8_t *va = pool.va + (pa - pool.pa);
-            if (!ep.in && f.actual) {
-                switch_dcache_clean_invalidate(va, f.actual);
+            if (!ep.in && f.actual)
                 requestWrite(r, r.md, offset, va, f.actual);
-            }
             poolGive(pa);
         }
         const bool done = f.state == IsocTds::kDone;
