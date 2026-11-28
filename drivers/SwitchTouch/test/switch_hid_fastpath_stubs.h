@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 
 using IOReturn = int;
@@ -15,7 +16,7 @@ using IOOptionBits = uint32_t;
 constexpr IOReturn kIOReturnSuccess = 0;
 
 struct IOLock {
-    int locked = 0;
+    std::mutex mu;
 };
 
 inline IOLock *IOLockAlloc()
@@ -28,14 +29,14 @@ inline void IOLockFree(IOLock *l)
     delete l;
 }
 
-inline void IOLockLock(IOLock *l)
+inline void IOLockLock(IOLock *l) __attribute__((no_thread_safety_analysis))
 {
-    ++l->locked;
+    l->mu.lock();
 }
 
-inline void IOLockUnlock(IOLock *l)
+inline void IOLockUnlock(IOLock *l) __attribute__((no_thread_safety_analysis))
 {
-    --l->locked;
+    l->mu.unlock();
 }
 
 inline void *IOMalloc(size_t size)

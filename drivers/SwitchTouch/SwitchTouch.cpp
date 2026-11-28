@@ -124,9 +124,9 @@ constexpr unsigned kEdgeBand = 40;
 constexpr uint32_t kWatchdogMS = 10000;  // with as much leeway (switch_check_after_ms): no wakeup of its own
 #endif
 constexpr unsigned kEmptyLimit = 64;  // interrupts in a row that found the FIFO empty: INT is stuck low
-// Active motion delivers every 200 Hz (5 ms) FTM4 scan 1:1 without jitter-induced drops. Stationary holds pace to
-// 16000 us (50 Hz at 5 ms scans, 60 Hz at 8.33 ms) so SpringBoard's 42 ms pause-averaging window always receives 2-3
-// stationary samples while cutting AttentionAwareness XPC load 4x.
+// Coalesce active 200 Hz (5 ms) FTM4 scans to 100 Hz (8000 us minimum interval) so AttentionAwareness XPC stays bounded
+// while keeping 120 Hz (8.33 ms) scans 1:1. Stationary holds pace to 16000 us (50-60 Hz inside SpringBoard's 42 ms window).
+constexpr uint32_t kActiveReportIntervalUs = kSwitchTouchReportIntervalUs;
 constexpr uint32_t kStationaryReportIntervalUs = 16000;
 
 // The touch-down drift is only measured: the largest raw distance from the first point over the first kDriftMs.
@@ -1208,10 +1208,11 @@ void SwitchTouch::flush(bool force, uint64_t overrideStamp, bool live)
 #else
     uint64_t stamp = overrideStamp ? overrideStamp : (reportStamp ? reportStamp : mach_absolute_time());
 #endif
-    const bool immediate = force || changed != 0 || lastPostedStamp == 0 || moved || lastReportMoved;
+    const bool immediate = force || changed != 0 || lastPostedStamp == 0;
     if (!immediate && stamp > lastPostedStamp) {
         const uint64_t elapsedUs = ticksToUs(stamp - lastPostedStamp);
-        if (elapsedUs < kStationaryReportIntervalUs)
+        const uint32_t intervalUs = (moved || lastReportMoved) ? kActiveReportIntervalUs : kStationaryReportIntervalUs;
+        if (elapsedUs < intervalUs)
             return;
     }
     if (stamp <= lastStamp)

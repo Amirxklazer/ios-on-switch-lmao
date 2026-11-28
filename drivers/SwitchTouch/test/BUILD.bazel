@@ -101,6 +101,7 @@ host_test(
     data = [
         "//drivers/SwitchTouch:SwitchHID.h",
         "//drivers/SwitchTouch:SwitchHIDDevice.cpp",
+        "//drivers/SwitchTouch:SwitchHIDFastPath.cpp",
         "//drivers/SwitchTouch:SwitchHIDTouchEvent.cpp",
         "//drivers/SwitchTouch:SwitchTouch.cpp",
         "//kits/SwitchABI:interface/IOHIDDevice.json",

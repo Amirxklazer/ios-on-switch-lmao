@@ -71,17 +71,8 @@ uintptr_t *table;
 uintptr_t originalDispatch;
 uintptr_t originalCopyProperty;
 
-// Two-slot lock-free latest-event handoff: readers increment the published slot's reader count via CAS while holding
-// bit 0 (published), call retain(), and decrement via CAS. Writers publish the inactive slot, flip activeSlot, clear
-// bit 0 on the previous slot, and wait for its in-flight retain() readers to drain before releasing the replaced event.
-struct Slot {
-    OSObject *obj = nullptr;
-    uint32_t meta = 0;  // bit 0: published; bits 31:1: active retain() readers
-};
-
-Slot slots[2];
-uint32_t activeSlot = 0;
-uint32_t writerBusy = 0;
+IOLock *latestLock;
+OSObject *latest;
 #if DEVELOPMENT || DEBUG
 uint64_t copies;
 #endif
@@ -93,30 +84,16 @@ template <typename R, typename... A> R call(void *object, unsigned slot, A... ar
 
 void keep(OSObject *event)
 {
+    if (!latestLock)
+        return;
+    if (!event && !__atomic_load_n(&latest, __ATOMIC_ACQUIRE))
+        return;
     if (event)
         event->retain();
-    uint32_t expected = 0;
-    while (!__atomic_compare_exchange_n(&writerBusy, &expected, 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        expected = 0;
-    const uint32_t oldIdx = __atomic_load_n(&activeSlot, __ATOMIC_RELAXED) & 1u;
-    const uint32_t nextIdx = oldIdx ^ 1u;
-    while ((__atomic_load_n(&slots[nextIdx].meta, __ATOMIC_ACQUIRE) >> 1) != 0) {
-    }
-    __atomic_store_n(&slots[nextIdx].obj, event, __ATOMIC_RELAXED);
-    if (event)
-        __atomic_store_n(&slots[nextIdx].meta, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&activeSlot, nextIdx, __ATOMIC_RELEASE);
-    uint32_t oldMeta = __atomic_load_n(&slots[oldIdx].meta, __ATOMIC_RELAXED);
-    while (oldMeta & 1u) {
-        if (__atomic_compare_exchange_n(&slots[oldIdx].meta, &oldMeta, oldMeta & ~1u, true, __ATOMIC_ACQ_REL,
-                                        __ATOMIC_RELAXED))
-            break;
-    }
-    while ((__atomic_load_n(&slots[oldIdx].meta, __ATOMIC_ACQUIRE) >> 1) != 0) {
-    }
-    const OSObject *replaced = slots[oldIdx].obj;
-    __atomic_store_n(&slots[oldIdx].obj, nullptr, __ATOMIC_RELAXED);
-    __atomic_store_n(&writerBusy, 0u, __ATOMIC_RELEASE);
+    IOLockLock(latestLock);
+    const OSObject *replaced = latest;
+    __atomic_store_n(&latest, event, __ATOMIC_RELEASE);
+    IOLockUnlock(latestLock);
     OSSafeReleaseNULL(replaced);
 }
 
@@ -129,31 +106,18 @@ void dispatch(IOService *driver, OSObject *event, IOOptionBits options)
 
 OSObject *copyEventForClient(IOService *, OSObject *, IOOptionBits, void *)
 {
-    for (;;) {
-        const uint32_t idx = __atomic_load_n(&activeSlot, __ATOMIC_ACQUIRE) & 1u;
-        uint32_t m = __atomic_load_n(&slots[idx].meta, __ATOMIC_ACQUIRE);
-        if (!(m & 1u)) {
-            if ((__atomic_load_n(&activeSlot, __ATOMIC_ACQUIRE) & 1u) != idx)
-                continue;
-            return nullptr;
-        }
-        if (!__atomic_compare_exchange_n(&slots[idx].meta, &m, m + 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            continue;
-        OSObject *event = __atomic_load_n(&slots[idx].obj, __ATOMIC_RELAXED);
-        if (event) {
-            event->retain();
+    if (!latestLock || !__atomic_load_n(&latest, __ATOMIC_ACQUIRE))
+        return nullptr;
+    IOLockLock(latestLock);
+    OSObject *event = latest;
+    if (event)
+        event->retain();
+    IOLockUnlock(latestLock);
 #if DEVELOPMENT || DEBUG
-            uint64_t c = __atomic_load_n(&copies, __ATOMIC_RELAXED);
-            while (!__atomic_compare_exchange_n(&copies, &c, c + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            }
+    if (event)
+        __atomic_fetch_add(&copies, 1, __ATOMIC_RELAXED);
 #endif
-        }
-        uint32_t cur = __atomic_load_n(&slots[idx].meta, __ATOMIC_RELAXED);
-        while (
-            !__atomic_compare_exchange_n(&slots[idx].meta, &cur, cur - 2u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-        }
-        return event;
-    }
+    return event;
 }
 
 OSObject *copyPropertyForClient(const IOService *driver, const char *key, void *context)
@@ -192,6 +156,13 @@ void publishPlugIn(IOService *driver)
 // The vtable copy, once a boot: the copy outlives every driver that uses it.
 bool makeTable(uintptr_t *vtable)
 {
+    if (!latestLock) {
+        latestLock = IOLockAlloc();
+        if (!latestLock) {
+            IOLog("SwitchHID: device motion fast path off: no memory\n");
+            return false;
+        }
+    }
     auto *copy = static_cast<uintptr_t *>(IOMalloc(kSlots * sizeof(uintptr_t)));
     if (!copy) {
         IOLog("SwitchHID: device motion fast path off: no memory\n");

@@ -1655,17 +1655,9 @@ static void scenarioCadence200Hz()
     gRunUntil(start + (s + 4) * k5ms);
 
     const size_t totalReports = gReports.size() - before;
-    // Scan 1 at 5 ms is held inside SwitchTouchFilter's still radius, then remaining 18 moving scans report 1:1 at
-    // 200 Hz (19), plus ~5 stationary heartbeats + flick + lift = 25..28 reports.
-    check(totalReports >= 24 && totalReports <= 29,
-          format("200 Hz drag+hold+flick emitted %zu reports (expected 24..29 from 38 scans)", totalReports));
-    // Verify active moving scans (after escaping touch-down still radius) stay at full 200 Hz (5 ms gaps), while
-    // stationary holds pace to 16..20 ms (50-60 Hz inside SpringBoard's 42 ms window).
-    uint64_t maxMoveGapNs = 0;
-    for (size_t i = before + 2; i < before + 19 && i < gReports.size(); ++i)
-        maxMoveGapNs = std::max(maxMoveGapNs, gReports[i].stamp - gReports[i - 1].stamp);
-    check(maxMoveGapNs <= 5500000ULL,
-          format("200 Hz active drag gap %" PRIu64 " us keeps full 200 Hz cadence", maxMoveGapNs / 1000));
+    // 38 scans at 200 Hz coalesce to ~15..22 reports (down + ~100 Hz moving + ~50 Hz stationary + pre-lift + lift).
+    check(totalReports >= 15 && totalReports <= 22,
+          format("200 Hz drag+hold+flick coalesced to %zu reports (expected 15..22 from 38 scans)", totalReports));
     uint64_t maxGapNs = 0;
     for (size_t i = before + 1; i < gReports.size(); ++i) {
         check(gReports[i].stamp > gReports[i - 1].stamp, "200 Hz stamps strictly increasing");

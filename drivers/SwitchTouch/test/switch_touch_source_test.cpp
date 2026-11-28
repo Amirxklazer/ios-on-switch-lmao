@@ -193,5 +193,13 @@ TEST(SwitchTouchSource, TouchHidDeviceUsesOwnWorkLoopAndPrimaryDisplayBinding)
     const std::string hidStart = Between(hid, "    bool start(IOService *provider) override", "\n    }\n");
     ASSERT_FALSE(hidStart.empty());
     EXPECT_THAT(hidStart, Not(HasSubstr("DisplayUUID")));
-    EXPECT_THAT(SourceText("../SwitchHID.h"), HasSubstr("kSwitchTouchReportIntervalUs = 5000;"));
+    EXPECT_THAT(SourceText("../SwitchHID.h"), HasSubstr("kSwitchTouchReportIntervalUs = 8000;"));
+}
+
+TEST(SwitchTouchSource, FastPathUsesLockWithoutBusySpinLoops)
+{
+    const std::string fp = SourceText("../SwitchHIDFastPath.cpp");
+    EXPECT_THAT(fp, HasSubstr("IOLockLock(latestLock)"));
+    EXPECT_THAT(fp, Not(HasSubstr("while (")));
+    EXPECT_THAT(fp, Not(HasSubstr("for (;;)")));
 }
