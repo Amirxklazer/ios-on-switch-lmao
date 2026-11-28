@@ -32,6 +32,12 @@
  *   without a Home button smaller than 768x1024 points then falls through SBDisplayMetrics' sizes to 0x68 (iPad
  *   mini's row) at every scale. Every iPad type's row has the same 5x6 / 6x5 grid and 4x6 for pages with widgets,
  *   so no answer from the ADT or MobileGestalt gives another grid. Applied at every scale, as 21H461's grid is.
+ * - SpringBoardHome (.17), -[SBFolderView maximumPrefetchedCellCount]: returns 2 * _SBHIconGridSizeGetArea(listGridSize)
+ *   (60 cells on stock 5x6, 30 on our 3x5 grid). On a 4-page 3x5 home screen, +[SBFolderView
+ *   updateVisibleCellsPrefetchingNextIconIfPossible:defaultContentVisibility:prefetchingContext:] spends all 30 cells
+ *   in the primary swipe direction and evicts page 0's widget stack view controllers on a single-page swipe, recreating
+ *   them mid-scroll on reversal. lsl w20, w0, #1 becomes lsl w20, w0, #2 (4 * area = 60 cells), restoring stock's
+ *   budget at every scale the 3x5 grid applies.
  * - SpringBoard (.36), -[SBGridLayoutSwitcherModifier scale]: 21H461's switcher card scale. The iPad switcher still
  *   has two rows of gridSwitcherPageScale (0.3) cards 63 points apart, too tall for 16:9 in landscape. Across a
  *   wider-than-tall container the scale is the scale's grid_num / grid_den; portrait keeps 0.3. The width is fabs'd
@@ -181,6 +187,20 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x03, 0x05 } },
 		},
 		"SpringBoardHome", "home screen grid 3x5", true,
+	},
+	{   /* .17 */
+		{ 0x4a, 0x4b, 0x97, 0x5a, 0xb4, 0x57, 0x33, 0x56, 0x93, 0xa8, 0x4f, 0x80, 0xc9, 0x09, 0x55, 0x7d },
+		0x1c5e58000ULL, 0x5a58000ULL, 0x2000ULL, 1, 1,
+		{
+			/* 0x1c5e5a8bc, -[SBFolderView maximumPrefetchedCellCount] + 0x18: mov x19, x0; bl listGridSize;
+			 * mov w0, w0; bl _SBHIconGridSizeGetArea; lsl w20, w0, #1; bl objc_release; mov x0, x20
+			 * -> lsl w20, w0, #2 (60 cells on 3x5, matching stock 5x6's 60) */
+			{ 0x5a5a8bcULL, 28, 16, 4, SWITCH_US_FIXED,
+			  { 0xf3, 0x03, 0x00, 0xaa, 0xc4, 0x1a, 0x8a, 0x94, 0xe0, 0x03, 0x00, 0x2a, 0x07, 0x00, 0x00, 0x94,
+			    0x14, 0x78, 0x1f, 0x53, 0x50, 0xfc, 0x8a, 0x94, 0xe0, 0x03, 0x14, 0xaa },
+			  { 0x14, 0x74, 0x1e, 0x53 } },
+		},
+		"SpringBoardHome", "folder prefetch budget for the 3x5 grid", true,
 	},
 	{   /* dyld_shared_cache_arm64e.36 of 24B119 (text 0x220400000, file 0) */
 		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },

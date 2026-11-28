@@ -332,6 +332,92 @@ TEST(XnuUiScaleSites24B119, HomeGridIsTheRowOfTheScreenTypeThisScreenGets)
     EXPECT_TRUE(site->every_scale);  // as 21H461's grid, which its own pager maps at every scale
 }
 
+namespace {
+// Greedy primary-then-secondary direction prefetch allocation from +[SBFolderView
+// updateVisibleCellsPrefetchingNextIconIfPossible:defaultContentVisibility:prefetchingContext:]: returns how many
+// cells of `target_page` stay prefetched when `current_page` is visible and swiping in `swipe_dir` (+1 right, -1 left).
+unsigned PrefetchedCellsOnPage(unsigned pages, unsigned cells_per_page, unsigned current_page, int swipe_dir,
+                               unsigned budget, unsigned target_page)
+{
+    if (target_page == current_page) {
+        return cells_per_page;
+    }
+    unsigned remaining = budget;
+    auto allocate_dir = [&](int dir) -> unsigned {
+        unsigned allocated_for_target = 0;
+        for (int p = static_cast<int>(current_page) + dir; p >= 0 && p < static_cast<int>(pages); p += dir) {
+            const unsigned take = remaining < cells_per_page ? remaining : cells_per_page;
+            remaining -= take;
+            if (static_cast<unsigned>(p) == target_page) {
+                allocated_for_target = take;
+            }
+        }
+        return allocated_for_target;
+    };
+    const unsigned primary = allocate_dir(swipe_dir);
+    const unsigned secondary = allocate_dir(-swipe_dir);
+    return primary + secondary;
+}
+
+unsigned UbfmLsl32Shift(uint32_t insn)
+{
+    const unsigned immr = (insn >> 16) & 0x3fu;
+    return (32u - immr) & 0x1fu;
+}
+}  // namespace
+
+TEST(XnuUiScaleSites24B119, FolderPrefetchBudgetMatchesStockCellCountOnThreeByFiveGrid)
+{
+    const switch_us_site *grid = Named("SpringBoardHome home screen grid 3x5");
+    const switch_us_site *site = Named("SpringBoardHome folder prefetch budget for the 3x5 grid");
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    EXPECT_EQ(site->slot, 1u);
+    ASSERT_EQ(site->edits, 1u);
+
+    const switch_us_edit &edit = site->edit[0];
+    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, edit, 0), 0x1c5e5a8bcu);  // -[SBFolderView maximumPrefetchedCellCount] + 0x18
+    ASSERT_EQ(edit.length, 28u);
+    ASSERT_EQ(edit.at, 16u);
+    ASSERT_EQ(edit.size, 4u);
+    EXPECT_EQ(Word(edit.stock), 0xaa0003f3u);      // mov x19, x0
+    EXPECT_EQ(Word(edit.stock + 4) >> 26, 0x25u);  // bl objc_msgSend$listGridSize
+    EXPECT_EQ(Word(edit.stock + 8), 0x2a0003e0u);  // mov w0, w0
+    EXPECT_EQ(Word(edit.stock + 12) >> 26, 0x25u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 12), Word(edit.stock + 12)), 0x1c5e5a8e4u);  // _SBHIconGridSizeGetArea
+    EXPECT_EQ(Word(edit.stock + 16), 0x531f7814u);                                             // lsl w20, w0, #1
+    EXPECT_EQ(Word(edit.stock + 20) >> 26, 0x25u);                                             // bl objc_release
+    EXPECT_EQ(Word(edit.stock + 24), 0xaa1403e0u);                                             // mov x0, x20
+    EXPECT_EQ(Word(edit.patched), 0x531e7414u);                                                // lsl w20, w0, #2
+
+    const unsigned stock_area = static_cast<unsigned>(grid->edit[0].stock[0]) * grid->edit[0].stock[1];
+    const unsigned patched_area = static_cast<unsigned>(grid->edit[0].patched[0]) * grid->edit[0].patched[1];
+    const unsigned stock_shift = UbfmLsl32Shift(Word(edit.stock + 16));
+    const unsigned patched_shift = UbfmLsl32Shift(Word(edit.patched));
+    EXPECT_EQ(stock_shift, 1u);
+    EXPECT_EQ(patched_shift, 2u);
+    const unsigned stock_ipad_budget = stock_area << stock_shift;
+    const unsigned broken_budget = patched_area << stock_shift;
+    const unsigned restored_budget = patched_area << patched_shift;
+    EXPECT_EQ(stock_ipad_budget, 60u);
+    EXPECT_EQ(broken_budget, 30u);
+    EXPECT_EQ(restored_budget, stock_ipad_budget);
+
+    // On a 4-page 3x5 home screen, swiping page 0 -> page 1 with the halved 30-cell budget exhausts primaryDirection
+    // on pages 2..3 and evicts page 0; restoring 60 cells keeps page 0 prefetched on 4- and 5-page home screens.
+    EXPECT_EQ(PrefetchedCellsOnPage(4, patched_area, 1, +1, broken_budget, 0), 0u);
+    for (unsigned pages : {4u, 5u}) {
+        for (unsigned current = 0; current < pages; current++) {
+            for (int dir : {-1, +1}) {
+                EXPECT_EQ(PrefetchedCellsOnPage(pages, patched_area, current, dir, restored_budget, 0), patched_area)
+                    << "pages=" << pages << " current=" << current << " dir=" << dir;
+            }
+        }
+    }
+}
+
 TEST(XnuUiScaleSites24B119, SwitcherPageScaleKeepsTheShippedCallsAndExit)
 {
     const switch_us_site *site = Named("SpringBoard app switcher landscape card scale");
@@ -565,6 +651,7 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
     for (size_t i = 0; i < kCache.count; i++) {
         const std::string name = switch_ui_scale_sites::NameOf(kCache.sites[i]);
         const bool every_scale = name == "SpringBoardHome home screen grid 3x5" ||
+                                 name == "SpringBoardHome folder prefetch budget for the 3x5 grid" ||
                                  name == "MobileGestalt main-screen-scale and screen class" ||
                                  name == "WidgetKit placeholder batch deadline (n + 10) x 5 s" ||
                                  name == "WidgetKit archived image limit of a 2x screen" ||
