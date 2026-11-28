@@ -66,6 +66,9 @@
 #include "SwitchSBIM.h"
 #include "SwitchSwapZeroLayer.h"
 #include "SwitchTimedPresent.h"
+#if SWITCH_IPSW_KIND_24B119
+#include "SwitchRelbufInfo.h"
+#endif
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "../TegraVIC/TegraVICConfig.h"
 #include "../TegraVIC/TegraVICSurface.h"
@@ -3739,6 +3742,9 @@ public:
     {
         if (transferred || !logicalPM || !bootMapping || !primary)
             return;
+#if SWITCH_IPSW_KIND_24B119
+        relbufShownAt = 0;
+#endif
         // Retiring at the latch, the head may be a swap already on screen or asked for: the next one not yet taken goes.
         const OriginalLegacySwapRequest *request =
             consoleReleasedFrame(latchRetire ? firstUntaken() : pendingSwapRequest());
@@ -4696,12 +4702,21 @@ public:
     {
         if (!activateOnlyPendingSwap(request))
             return false;
+#if SWITCH_IPSW_KIND_24B119
+        uint32_t retiredId = 0;
+        if (primary && request)
+            memcpy(&retiredId, reinterpret_cast<const unsigned char *>(request) + swapId, sizeof(retiredId));
+#endif
         scanReturnRetired(request);
         untake(request);
         const uint64_t submitted = stats ? submittedAt(request) : 0;
         removeValidated(request);
         IOMobileFramebufferLegacy::completeCurrentSwap();
         native_legacy_retirement_observed(this);
+#if SWITCH_IPSW_KIND_24B119
+        if (primary && retiredId)
+            notifyRelbufInfo(retiredId, relbufShownAt ? relbufShownAt : mach_absolute_time());
+#endif
         if (stats) {
             const uint64_t now = mach_absolute_time();
             if (submitted && now > submitted)
@@ -4798,6 +4813,9 @@ public:
     // taken as seq, on screen from shownAt (mach_absolute_time).
     void frameShown(uint64_t seq, uint64_t shownAt)
     {
+#if SWITCH_IPSW_KIND_24B119
+        relbufShownAt = shownAt;
+#endif
         const uint64_t nowAbsolute = mach_absolute_time();
         const uint64_t nowContinuous = mach_continuous_time();
         const uint64_t continuous = switch_frame_info::continuousTime(shownAt, nowAbsolute, nowContinuous);
@@ -5349,8 +5367,13 @@ public:
         native_legacy_client_observed(status, status == kIOReturnSuccess && client ? *client : nullptr);
         if (status == kIOReturnSuccess && client && *client && primary)
             resetSwapZeroLayer();
+#if SWITCH_IPSW_KIND_24B119
+        if (status == kIOReturnSuccess && client && *client && primary)
+            hookPrimaryClient(*client, task);
+#else
         if (status == kIOReturnSuccess && client && *client && primary && displaySleepEnabled())
             answerPowerRequests(*client);
+#endif
         return status;
     }
 
@@ -5366,12 +5389,118 @@ public:
     typedef IOReturn (*ExternalMethod)(IOUserClient *, uint32_t, IOExternalMethodArguments *,
                                        IOExternalMethodDispatch *, OSObject *, void *);
 
+#if SWITCH_IPSW_KIND_24B119
+    struct RelbufClientAccess : IOUserClient {
+        using IOUserClient::releaseNotificationPort;
+        using IOUserClient::sendAsyncResult64;
+        using IOUserClient::setAsyncReference64;
+    };
+
+    static inline IOLock *relbufLock = nullptr;
+    static inline switch_relbuf_info::Table<IOUserClient *, mach_port_t, task_t> relbufClients = {};
+    static inline uint64_t relbufShownAt = 0;
+
+    static constexpr unsigned kFreeSlot = 14, kRegisterPort64Slot = 169, kClientCloseSlot = 172,
+                              kRegisterPort32Slot = 175;
+    static constexpr unsigned kOrigExternal = kClientSlots, kOrigRegisterPort64 = kClientSlots + 1,
+                              kOrigClientClose = kClientSlots + 2, kOrigFree = kClientSlots + 3,
+                              kOrigRegisterPort32 = kClientSlots + 4, kClientTableWords = kClientSlots + 5;
+    typedef IOReturn (*RegisterPort64)(IOUserClient *, mach_port_t, UInt32, io_user_reference_t);
+    typedef IOReturn (*RegisterPort32)(IOUserClient *, mach_port_t, UInt32, UInt32);
+    typedef IOReturn (*ClientClose)(IOUserClient *);
+    typedef void (*ClientFree)(IOUserClient *);
+
+    static IOReturn relbufRegisterPort(IOUserClient *client, mach_port_t port)
+    {
+        if (!relbufLock)
+            return kIOReturnNotReady;
+        mach_port_t replaced = MACH_PORT_NULL;
+        IOLockLock(relbufLock);
+        const bool ok = relbufClients.registerPort(client, port, replaced);
+        IOLockUnlock(relbufLock);
+        if (!ok)
+            return kIOReturnNoResources;
+        if (replaced != MACH_PORT_NULL)
+            RelbufClientAccess::releaseNotificationPort(replaced);
+        return kIOReturnSuccess;
+    }
+
+    static IOReturn relbufRegisterPort64(IOUserClient *client, mach_port_t port, UInt32 type,
+                                         io_user_reference_t refCon)
+    {
+        if (type == switch_relbuf_info::kNotificationType)
+            return relbufRegisterPort(client, port);
+        const uintptr_t original = (*reinterpret_cast<uintptr_t *const *>(client))[kOrigRegisterPort64];
+        return reinterpret_cast<RegisterPort64>(original)(client, port, type, refCon);
+    }
+
+    static IOReturn relbufRegisterPort32(IOUserClient *client, mach_port_t port, UInt32 type, UInt32 refCon)
+    {
+        if (type == switch_relbuf_info::kNotificationType)
+            return relbufRegisterPort(client, port);
+        const uintptr_t original = (*reinterpret_cast<uintptr_t *const *>(client))[kOrigRegisterPort32];
+        return reinterpret_cast<RegisterPort32>(original)(client, port, type, refCon);
+    }
+
+    static void relbufDetach(IOUserClient *client)
+    {
+        if (!relbufLock)
+            return;
+        mach_port_t owned = MACH_PORT_NULL;
+        IOLockLock(relbufLock);
+        relbufClients.detach(client, owned);
+        IOLockUnlock(relbufLock);
+        if (owned != MACH_PORT_NULL)
+            RelbufClientAccess::releaseNotificationPort(owned);
+    }
+
+    static IOReturn relbufClientClose(IOUserClient *client)
+    {
+        relbufDetach(client);
+        const uintptr_t original = (*reinterpret_cast<uintptr_t *const *>(client))[kOrigClientClose];
+        return reinterpret_cast<ClientClose>(original)(client);
+    }
+
+    static void relbufClientFree(IOUserClient *client)
+    {
+        relbufDetach(client);
+        const uintptr_t original = (*reinterpret_cast<uintptr_t *const *>(client))[kOrigFree];
+        reinterpret_cast<ClientFree>(original)(client);
+    }
+
+    static void notifyRelbufInfo(uint32_t retiredId, uint64_t shownAt)
+    {
+        if (!relbufLock || !retiredId)
+            return;
+        io_user_reference_t payload[switch_relbuf_info::kPayloadWords];
+        switch_relbuf_info::packPayload(retiredId, shownAt, shownAt, payload);
+        IOLockLock(relbufLock);
+        relbufClients.forEachReady([&](mach_port_t port, uint64_t callback, uint64_t refCon, task_t task) {
+            OSAsyncReference64 asyncRef = {};
+            RelbufClientAccess::setAsyncReference64(asyncRef, port, callback, refCon, task);
+            (void)RelbufClientAccess::sendAsyncResult64(asyncRef, kIOReturnSuccess, payload,
+                                                        switch_relbuf_info::kPayloadWords);
+        });
+        IOLockUnlock(relbufLock);
+    }
+#endif
+
     static IOReturn powerExternal(IOUserClient *client, uint32_t selector, IOExternalMethodArguments *args,
                                   IOExternalMethodDispatch *dispatch, OSObject *target, void *ref)
     {
-        if (selector == kRequestPowerChange && args && args->scalarInput && args->scalarInputCount == 1 &&
-            switch_display_power_request(args->scalarInput[0] != 0))
+        if (selector == kRequestPowerChange && displaySleepEnabled() && args && args->scalarInput &&
+            args->scalarInputCount == 1 && switch_display_power_request(args->scalarInput[0] != 0))
             return kIOReturnSuccess;
+#if SWITCH_IPSW_KIND_24B119
+        if (args && switch_relbuf_info::isNotificationCall(selector, args->scalarInput, args->scalarInputCount)) {
+            if (!relbufLock)
+                return kIOReturnNotReady;
+            IOLockLock(relbufLock);
+            const bool ok = relbufClients.setEnabled(client, args->scalarInput[0], args->scalarInput[1]);
+            IOLockUnlock(relbufLock);
+            return ok ? kIOReturnSuccess : kIOReturnNoResources;
+        }
+#endif
         const uintptr_t original = (*reinterpret_cast<uintptr_t *const *>(client))[kClientSlots];
         return reinterpret_cast<ExternalMethod>(original)(client, selector, args, dispatch, target, ref);
     }
@@ -5385,6 +5514,33 @@ public:
         return off == 0;
     }
 
+#if SWITCH_IPSW_KIND_24B119
+    static void hookPrimaryClient(IOUserClient *client, task_t task)
+    {
+        const uintptr_t *table = *reinterpret_cast<uintptr_t *const *>(client);
+        uintptr_t *copy = static_cast<uintptr_t *>(IOMalloc(kClientTableWords * sizeof(uintptr_t)));
+        if (!copy)
+            return;
+        if (relbufLock) {
+            IOLockLock(relbufLock);
+            (void)relbufClients.attach(client, task);
+            IOLockUnlock(relbufLock);
+        }
+        memcpy(copy, table, kClientSlots * sizeof(uintptr_t));
+        copy[kOrigExternal] = copy[kExternalMethodSlot];
+        copy[kOrigRegisterPort64] = copy[kRegisterPort64Slot];
+        copy[kOrigClientClose] = copy[kClientCloseSlot];
+        copy[kOrigFree] = copy[kFreeSlot];
+        copy[kOrigRegisterPort32] = copy[kRegisterPort32Slot];
+        copy[kExternalMethodSlot] = reinterpret_cast<uintptr_t>(&powerExternal);
+        copy[kRegisterPort64Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort64);
+        copy[kClientCloseSlot] = reinterpret_cast<uintptr_t>(&relbufClientClose);
+        copy[kFreeSlot] = reinterpret_cast<uintptr_t>(&relbufClientFree);
+        copy[kRegisterPort32Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort32);
+        __asm__ volatile("dmb ish" ::: "memory");
+        *reinterpret_cast<uintptr_t **>(client) = copy;
+    }
+#else
     static void answerPowerRequests(IOUserClient *client)
     {
         const uintptr_t *table = *reinterpret_cast<uintptr_t *const *>(client);
@@ -5397,6 +5553,7 @@ public:
         __asm__ volatile("dmb ish" ::: "memory");
         *reinterpret_cast<uintptr_t **>(client) = copy;
     }
+#endif
 
     bool startHardware() override
     {
@@ -5427,6 +5584,14 @@ public:
                     publishStrideRequirements();
                 if (valid)
                     publishRefreshProperties();
+#if SWITCH_IPSW_KIND_24B119
+                if (valid) {
+                    if (!relbufLock)
+                        relbufLock = IOLockAlloc();
+                    if (relbufLock)
+                        setProperty("SupportRelbufInfoCb", 1ULL, 32);
+                }
+#endif
             }
         }
         OSSafeReleaseNULL(mapping);

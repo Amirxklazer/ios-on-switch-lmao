@@ -67,6 +67,13 @@ inline Decision decide(uint64_t requestedContinuous, const Clock &c)
     const uint64_t nextFrameEnd = phase > c.nowAbsolute ? phase : phase + c.period;
     if (requested <= nextFrameEnd + c.period / 2)
         return Decision::Due;
+    // 24B119 IOMFBDisplay::finish_update adds presentation_latency (1*P) to (frame_time - 0.125*P) when free_pages == 1,
+    // stamping F(k+2) - 0.125*P (nextFrameEnd + 0.875*P). Holding that stamp keeps two pages occupied so free_pages
+    // stays 1 indefinitely (2-frame / 32.8 ms latch-up). Explicit presentAtTime:/CAMetalDisplayLink targets clamp to
+    // >= F(k+2) + 100 us (at or past nextFrameEnd + P).
+    if (!c.phasedOrdinary && requested > nextFrameEnd + (c.period * 3) / 4 &&
+        requested < nextFrameEnd + c.period - c.period / 16)
+        return Decision::Due;
     return ordinary && c.phasedOrdinary ? Decision::Ordinary : Decision::Early;
 }
 

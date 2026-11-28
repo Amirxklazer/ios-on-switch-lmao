@@ -142,6 +142,15 @@ host_test(
 )
 
 host_test(
+    name = "switch_relbuf_info_test",
+    srcs = [
+        "switch_relbuf_info_test.cpp",
+        "//drivers/NativeMobileDisplay:SwitchRelbufInfo.h",
+    ],
+    data = ["//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp"],
+)
+
+host_test(
     name = "switch_frame_info_test",
     srcs = [
         "switch_frame_info_test.cpp",

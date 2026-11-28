@@ -159,6 +159,28 @@ TEST(TimedPresent, ConsecutiveFramesLatchOnePeriodApartAtEitherLead)
     }
 }
 
+// 24B119 IOMFBDisplay::finish_update stamps F(k+2) - 0.125*P when free_pages == 1 (presentation_latency == 1*P).
+// Flipping those stamps at F(k+1) breaks the 2-frame latch-up without disturbing explicit F(k+2)+ targets or 21H461.
+TEST(TimedPresent, PresentationLatencyLeadTwoStampFlipsAtNextFrameEnd)
+{
+    const uint64_t accepts[] = {2500, 9500, 3000, 12000, 4000, 15000, 8500, 6800};
+    for (unsigned k = 0; k < sizeof(accepts) / sizeof(accepts[0]); ++k) {
+        const uint64_t frameEnd = kFrameEnd + k * kPeriod;
+        const uint64_t now = frameEnd + accepts[k];
+        const uint64_t latencyStamp = frameEnd + 2 * kPeriod - kPeriod / 8;
+        EXPECT_EQ(decide(latencyStamp, at(now, 0, frameEnd, now - 200, false)), Decision::Due) << k;
+        // Explicit CAMetalDisplayLink / presentAtTime: targets clamp to >= F(k+2) + 100 us and stay Early.
+        const uint64_t explicitLead2 = frameEnd + 2 * kPeriod + 100;
+        EXPECT_EQ(decide(explicitLead2, at(now, 0, frameEnd, now - 200, false)), Decision::Early) << k;
+        const uint64_t explicitLead3 = frameEnd + 3 * kPeriod;
+        EXPECT_EQ(decide(explicitLead3, at(now, 0, frameEnd, now - 200, false)), Decision::Early) << k;
+    }
+    // 21H461 (phasedOrdinary = true) keeps its acceptance-based Ordinary/Early behavior unchanged.
+    const uint64_t earlyNow = kFrameEnd + 2000;
+    const uint64_t latencyStamp = kFrameEnd + 2 * kPeriod - kPeriod / 8;
+    EXPECT_EQ(decide(latencyStamp, at(earlyNow, 0, kFrameEnd, earlyNow - 200, true)), Decision::Early);
+}
+
 // The display counts a swap the unphased clause let go once (debug kernels), when the kick takes it: a kick that
 // defers it for another reason asks the gate again, which must not count it twice.
 // The gate's answer is what kickAtIdleFrameEnd reads (headHeldForTime), set from the decision before the due return,
