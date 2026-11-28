@@ -80,13 +80,14 @@ TEST(SdCardSource, Cmd23FramingIsGated)
                 HasSubstr("autoCmd23 = switchSdPath(r32(CAPABILITIES), r16(HOST_CONTROL2), haveScr ? &scr : nullptr)"));
 }
 
-// Volatile write cache: enabled only with Power Off Notification support, FUA advertised and enforced via async CMD49
-// flush when cache is on, doSynchronize flushes, suspend/shutdown flush before PON, and resume re-enables cache.
+// Volatile write cache: enabled only with Power Off Notification support, FUA advertised only when cache is off
+// (async CMD49 FUA flush remains as fallback), doSynchronize flushes, suspend/shutdown flush before PON, and resume
+// re-enables cache.
 TEST(SdCardSource, WriteCacheContract)
 {
     const std::string configure = body("bool NativeSwitchBlockDevice::configure(");
+    EXPECT_THAT(configure, HasSubstr("if (!provider->writeCacheEnabled())"));
     EXPECT_THAT(configure, HasSubstr("features->setObject(kIOStorageFeatureForceUnitAccess, kOSBooleanTrue);"));
-    EXPECT_THAT(configure, Not(HasSubstr("if (!provider->writeCacheEnabled())")));
     const std::string io = body("IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(");
     EXPECT_THAT(io, HasSubstr("kIOStorageOptionForceUnitAccess"));
     const std::string complete = body("void NativeSwitchBlock::completeSlot(");

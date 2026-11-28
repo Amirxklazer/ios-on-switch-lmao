@@ -1032,12 +1032,15 @@ bool NativeSwitchBlockDevice::configure(NativeSwitchBlock *provider, const Switc
         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
         device->release();
     }
-    // Force Unit Access is always advertised: when the card's volatile write cache is on, FUA writes wait for an async
-    // CMD49 Flush Cache before completing so APFS avoids bar2 double-barriers while preserving durability. Unmap: SD
-    // discard or idle erase. Priority: the queue orders by tier (SwitchSdPick.h) and doSetPriority raises queued
-    // requests, which makes XNU's mounts on it IOSCHED_SUPPORTED (vfs_init_io_attributes).
+    // SD 6.00 has no per-command FUA bit, so advertising FUA while the volatile write cache is enabled turns every
+    // FUA write into a full-card CMD49 Flush Cache without preventing APFS bar2 barriers. Advertise FUA only when the
+    // write cache is disabled (writes already commit directly to flash); the async CMD49 FUA path stays as a fallback
+    // if a caller still passes kIOStorageOptionForceUnitAccess. Unmap: SD discard or idle erase. Priority: the queue
+    // orders by tier (SwitchSdPick.h) and doSetPriority raises queued requests, which makes XNU's mounts on it
+    // IOSCHED_SUPPORTED (vfs_init_io_attributes).
     if (OSDictionary *features = OSDictionary::withCapacity(3)) {
-        features->setObject(kIOStorageFeatureForceUnitAccess, kOSBooleanTrue);
+        if (!provider->writeCacheEnabled())
+            features->setObject(kIOStorageFeatureForceUnitAccess, kOSBooleanTrue);
         if (!shared && provider->canUnmap())
             features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue);
         features->setObject(kIOStorageFeaturePriority, kOSBooleanTrue);
