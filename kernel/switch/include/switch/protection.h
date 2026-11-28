@@ -43,8 +43,48 @@ int switch_protection_setattr_end(struct vnode *vp, int32_t pclass, struct vfs_c
 void switch_protection_getattr(struct mount *mp, struct vnode *vp, uint32_t commonattr, struct vnode_attr *vap,
                                struct vfs_context *ctx);
 
-/* getattrlistbulk asking the Data volume for classes packs each entry through getattrlist, where labels are read. */
-bool switch_protection_bulk_by_entry(struct vnode *dvp, uint32_t commonattr);
+#define SWITCH_PROTECTION_BULK_INLINE 16u
+
+struct switch_protection_bulk_fixup {
+    uint64_t fileid;
+    uint32_t offset;
+    uint8_t isdir;
+    uint8_t provisional;
+};
+
+struct switch_protection_bulk_pending {
+    uint64_t fileid;
+    uint32_t dp_offset;
+    uint8_t isdir;
+    uint8_t provisional;
+    uint8_t state;
+};
+
+struct switch_protection_bulk_state {
+    struct uio *auio;
+    size_t initial_resid;
+    size_t packed_bytes;
+    struct switch_protection_bulk_fixup *overflow;
+    uint32_t overflow_cap;
+    uint32_t count;
+    int slot;
+    bool need_fallback;
+    bool saw_indirect_uio;
+    struct switch_protection_bulk_fixup inline_fixups[SWITCH_PROTECTION_BULK_INLINE];
+};
+
+/*
+ * Native VNOP_GETATTRLISTBULK support for ATTR_CMN_DATA_PROTECT_FLAGS on Data: resolves unlabelled entries via
+ * EF_NO_XATTRS and the inode class cache in-place, and patches uncached xattr-bearing entries post-VNOP.
+ */
+int switch_protection_bulk_begin(struct vnode *dvp, uint32_t commonattr, struct vnode_attr *vap, struct uio *auio,
+                                 struct switch_protection_bulk_state *state);
+void switch_protection_getattr_bulk(struct mount *mp, struct vnode *vp, int vtype, uint32_t commonattr,
+                                    struct vnode_attr *vap, struct switch_protection_bulk_pending *pending);
+void switch_protection_bulk_packed(struct uio *auio, size_t resid_before, size_t copy_size,
+                                   const struct switch_protection_bulk_pending *pending);
+int switch_protection_bulk_end(struct switch_protection_bulk_state *state, struct vnode *dvp, struct uio *auio,
+                               uint64_t user_buf, size_t buffer_size, int error, int count, struct vfs_context *ctx);
 
 /* vn_create: take the class a create asks for off vap before the filesystem sees it, then label the new vnode. */
 int switch_protection_create_begin(struct vnode *dvp, struct vnode_attr *vap, int32_t *pclass);

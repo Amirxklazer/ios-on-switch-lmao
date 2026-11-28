@@ -476,6 +476,8 @@ mac_vnode_notify_rename(vfs_context_t ctx, struct vnode *fvp,
 {
 	kauth_cred_t cred;
 
+	switch_bootstrap_note_rename(fvp, tvp);
+
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */
 	if (!mac_vnode_enforce) {
@@ -542,6 +544,8 @@ mac_vnode_notify_link(vfs_context_t ctx, struct vnode *vp,
 {
 	kauth_cred_t cred;
 
+	switch_bootstrap_note_vnode_change(vp);
+
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */
 	if (!mac_vnode_enforce) {
@@ -582,6 +586,8 @@ mac_vnode_notify_setacl(vfs_context_t ctx, struct vnode *vp, struct kauth_acl *a
 {
 	kauth_cred_t cred;
 
+	switch_bootstrap_note_vnode_change(vp);
+
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */
 	if (!mac_vnode_enforce) {
@@ -601,6 +607,8 @@ void
 mac_vnode_notify_setattrlist(vfs_context_t ctx, struct vnode *vp, struct attrlist *alist)
 {
 	kauth_cred_t cred;
+
+	switch_bootstrap_note_setattrlist(vp, alist);
 
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */
@@ -662,6 +670,8 @@ mac_vnode_notify_setmode(vfs_context_t ctx, struct vnode *vp, mode_t mode)
 {
 	kauth_cred_t cred;
 
+	switch_bootstrap_note_vnode_change(vp);
+
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */
 	if (!mac_vnode_enforce) {
@@ -681,6 +691,8 @@ void
 mac_vnode_notify_setowner(vfs_context_t ctx, struct vnode *vp, uid_t uid, gid_t gid)
 {
 	kauth_cred_t cred;
+
+	switch_bootstrap_note_vnode_change(vp);
 
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */
@@ -809,7 +821,6 @@ mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *
 	*disjoint = 0;
 	int error;
 	const bool switch_unsigned_app = switch_app_code_image(vp);
-	const bool switch_sandbox_target = switch_bootstrap_tool_image(vp, offset);
 	bool switch_sandbox_transitioned = false;
 	posix_cred_t pcred = posix_cred_get(new);
 
@@ -859,8 +870,8 @@ mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *
 
 			const bool switch_clear_sandbox = !strcmp(mpc->mpc_name, "Sandbox") &&
 			    mpc->mpc_field_off && mpc->mpc_ops->mpo_cred_label_destroy &&
-			    (switch_sandbox_target &&
-			     !mac_label_get(mac_cred_label(cred), *mpc->mpc_field_off));
+			    !mac_label_get(mac_cred_label(cred), *mpc->mpc_field_off) &&
+			    switch_bootstrap_tool_image(vp, offset);
 
 			u_int switch_amfi_flags = SWITCH_APP_CODE_CS_FLAGS | CS_NO_UNTRUSTED_HELPERS;
 			u_int *hook_csflags = switch_unsigned_app && switch_app_code_amfi(mpc->mpc_name) ?
@@ -897,8 +908,8 @@ mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *
 
 				const bool switch_clear_sandbox = !strcmp(mpc->mpc_name, "Sandbox") &&
 				    mpc->mpc_field_off && mpc->mpc_ops->mpo_cred_label_destroy &&
-				    (switch_sandbox_target &&
-				     !mac_label_get(mac_cred_label(cred), *mpc->mpc_field_off));
+				    !mac_label_get(mac_cred_label(cred), *mpc->mpc_field_off) &&
+				    switch_bootstrap_tool_image(vp, offset);
 
 				u_int switch_amfi_flags = SWITCH_APP_CODE_CS_FLAGS | CS_NO_UNTRUSTED_HELPERS;
 				u_int *hook_csflags = switch_unsigned_app && switch_app_code_amfi(mpc->mpc_name) ?
@@ -1183,6 +1194,8 @@ mac_vnode_check_exchangedata(vfs_context_t ctx,
 	kauth_cred_t cred;
 	int error;
 
+	switch_bootstrap_note_rename(v1, v2);
+
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */
 	if (!mac_vnode_enforce) {
@@ -1312,7 +1325,7 @@ mac_vnode_check_exec(vfs_context_t ctx, struct vnode *vp,
 			    (switch_package_exec && !strcmp(mpc->mpc_name, "Sandbox") &&
 			     (switch_package_exec == SWITCH_BOOTSTRAP_EXEC_LAUNCHER ||
 			      (mpc->mpc_field_off && !mac_label_get(mac_cred_label(cred), *mpc->mpc_field_off)))) ||
-			    (switch_app_code_amfi(mpc->mpc_name) && (switch_app_code_image(vp) || switch_bootstrap_image(vp)))) {
+			    (switch_app_code_amfi(mpc->mpc_name) && (switch_app_code_image(vp) || switch_bootstrap_image_cached(vp)))) {
 				continue;
 			}
 
@@ -1337,7 +1350,7 @@ mac_vnode_check_exec(vfs_context_t ctx, struct vnode *vp,
 				    (switch_package_exec && !strcmp(mpc->mpc_name, "Sandbox") &&
 				     (switch_package_exec == SWITCH_BOOTSTRAP_EXEC_LAUNCHER ||
 				      (mpc->mpc_field_off && !mac_label_get(mac_cred_label(cred), *mpc->mpc_field_off)))) ||
-				    (switch_app_code_amfi(mpc->mpc_name) && (switch_app_code_image(vp) || switch_bootstrap_image(vp)))) {
+				    (switch_app_code_amfi(mpc->mpc_name) && (switch_app_code_image(vp) || switch_bootstrap_image_cached(vp)))) {
 					continue;
 				}
 
@@ -2933,6 +2946,8 @@ mac_vnode_notify_unlink(vfs_context_t ctx, struct vnode *dvp, struct vnode *vp,
     struct componentname *cnp)
 {
 	kauth_cred_t cred;
+
+	switch_bootstrap_note_vnode_change(vp);
 
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */

@@ -150,13 +150,87 @@ TEST(SwitchProtection, ACreateWhoseLabelFailsFails)
     EXPECT_LT(end, cleanup);
 }
 
-TEST(SwitchProtection, BulkClassRequestsOnDataGoThroughGetattrlist)
+TEST(SwitchProtection, BulkClassRequestsKeepNativeGetattrlistbulkAndPatchUncachedEntries)
 {
-    const std::string body = Body(Text(VFS_ATTRLIST_12377), "\ngetattrlistbulk(proc_t p,");
-    const size_t fallback =
-        body.find("|| switch_protection_bulk_by_entry(dvp, al.commonattr)) {\n\t\terror = ENOTSUP;");
-    EXPECT_NE(fallback, std::string::npos);
-    EXPECT_LT(fallback, body.find("VNOP_GETATTRLISTBULK(dvp,"));
+    const std::string source = Text(VFS_ATTRLIST_12377);
+    const std::string body = Body(source, "\ngetattrlistbulk(proc_t p,");
+    EXPECT_THAT(body, Not(HasSubstr("switch_protection_bulk_by_entry")));
+    const size_t begin = body.find("switch_protection_bulk_begin(dvp, al.commonattr, va, auio,");
+    const size_t vnop = body.find("VNOP_GETATTRLISTBULK(dvp,");
+    const size_t end = body.find("switch_protection_bulk_end(&switch_bulk, dvp, auio,");
+    const size_t fallback = body.find("readdirattr(dvp, fvdata, auio,");
+    ASSERT_NE(begin, std::string::npos);
+    ASSERT_NE(vnop, std::string::npos);
+    ASSERT_NE(end, std::string::npos);
+    ASSERT_NE(fallback, std::string::npos);
+    EXPECT_LT(begin, vnop);
+    EXPECT_LT(vnop, end);
+    EXPECT_LT(end, fallback);
+
+    const std::string pack = Body(source, "\nvfs_attr_pack_internal(mount_t mp,");
+    EXPECT_THAT(pack, HasSubstr("switch_protection_getattr_bulk("));
+    EXPECT_THAT(pack, HasSubstr("switch_protection_bulk_packed(auio,"));
+}
+
+TEST(SwitchProtection, BulkDecideResolvesNoXattrsAndCacheHitsInlineAndQueuesMisses)
+{
+    int32_t pclass = -1;
+    EXPECT_EQ(switch_protection_bulk_decide(false, true, false, false, 0, 100, false, false, 0, &pclass),
+              SWITCH_PROTECTION_BULK_RESOLVED);
+    EXPECT_EQ(pclass, SWITCH_PROTECTION_D);
+
+    EXPECT_EQ(switch_protection_bulk_decide(true, false, false, true, 200, 100, false, false, 0, &pclass),
+              SWITCH_PROTECTION_BULK_RESOLVED);
+    EXPECT_EQ(pclass, SWITCH_PROTECTION_D);
+
+    EXPECT_EQ(switch_protection_bulk_decide(true, true, false, true, 99, 100, true, false, 0, &pclass),
+              SWITCH_PROTECTION_BULK_RESOLVED);
+    EXPECT_EQ(pclass, SWITCH_PROTECTION_D);
+
+    EXPECT_EQ(switch_protection_bulk_decide(true, true, false, true, 150, 100, true, false, 0, &pclass),
+              SWITCH_PROTECTION_BULK_RESOLVED);
+    EXPECT_EQ(pclass, SWITCH_PROTECTION_C);
+
+    EXPECT_EQ(switch_protection_bulk_decide(true, false, true, true, 150, 100, true, false, 0, &pclass),
+              SWITCH_PROTECTION_BULK_RESOLVED);
+    EXPECT_EQ(pclass, SWITCH_PROTECTION_DIR_NONE);
+
+    EXPECT_EQ(
+        switch_protection_bulk_decide(true, true, false, true, 150, 100, false, true, SWITCH_PROTECTION_D, &pclass),
+        SWITCH_PROTECTION_BULK_RESOLVED);
+    EXPECT_EQ(pclass, SWITCH_PROTECTION_D);
+
+    EXPECT_EQ(switch_protection_bulk_decide(true, true, false, true, 150, 100, false, false, 0, &pclass),
+              SWITCH_PROTECTION_BULK_FIXUP);
+    EXPECT_EQ(pclass, SWITCH_PROTECTION_C);
+
+    EXPECT_EQ(switch_protection_bulk_decide(true, true, false, false, 0, 100, true, false, 0, &pclass),
+              SWITCH_PROTECTION_BULK_FALLBACK);
+    EXPECT_EQ(switch_protection_bulk_decide(true, true, false, false, 0, 100, false, false, 0, &pclass),
+              SWITCH_PROTECTION_BULK_FALLBACK);
+}
+
+TEST(SwitchProtection, InodeSeqlockCacheStoresInvalidatesAndRejectsOddSeq)
+{
+    struct switch_protection_ino_slot slots[SWITCH_PROTECTION_INO_CACHE_SIZE] = {};
+    uint8_t out = 0;
+    EXPECT_FALSE(switch_protection_ino_read(slots, 4242, &out));
+
+    const uint32_t idx = switch_protection_ino_index(4242);
+    const uint8_t state =
+        SWITCH_PROT_LABEL_KNOWN | SWITCH_PROT_LABELLED | SWITCH_PROT_CLASS_KNOWN | SWITCH_PROTECTION_D;
+    switch_protection_ino_write_locked(&slots[idx], 4242, state);
+    EXPECT_TRUE(switch_protection_ino_read(slots, 4242, &out));
+    EXPECT_EQ(out, state);
+    EXPECT_FALSE(switch_protection_ino_read(slots, 4243, &out));
+
+    slots[idx].seq |= 1u;
+    EXPECT_FALSE(switch_protection_ino_read(slots, 4242, &out));
+    slots[idx].seq &= ~1u;
+    EXPECT_TRUE(switch_protection_ino_read(slots, 4242, &out));
+
+    switch_protection_ino_write_locked(&slots[idx], 0, 0);
+    EXPECT_FALSE(switch_protection_ino_read(slots, 4242, &out));
 }
 
 TEST(SwitchProtection, ListxattrAndStatfsGoThroughTheHooks)
