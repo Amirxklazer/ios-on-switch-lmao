@@ -451,10 +451,25 @@ struct SwitchSdFlush {
     uint8_t flushCache;
 };
 
+template <typename Bus> inline SwitchSdFlush switchSdFlushPoll(const SwitchSdExtFunction &perfFunc, Bus &bus)
+{
+    const uint32_t flushAddress = switchSdPerfWriteAddress(perfFunc, kSdPerfFlushControl, kSdFlushCache);
+    if (!flushAddress || !switchSdExtRange(flushAddress, 1))
+        return {SwitchSdFlushStep::kBadAddress, 0, 0, 0};
+    uint8_t status = 0;
+    uint32_t r1 = 0;
+    if (const int err = bus.readBytes(perfFunc.fno, flushAddress, 1, &status, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdFlushStep::kReadBackFailed, err, r1, 0};
+    if (!(status & kSdFlushCache))
+        return {SwitchSdFlushStep::kDone, 0, 0, status};
+    return {SwitchSdFlushStep::kStillPending, 0, 0, status};
+}
+
 // SD 6.00 4.17 / 5.7.2.2 / Table 5-30: set Flush Cache (byte 261 bit 0 = 1), wait for CMD49 DAT0 busy end, then
-// confirm bit 0 cleared via CMD48 (required by spec: cards may release DAT0 before flushing asynchronously).
+// check bit 0 once via CMD48. Returns kDone immediately on cards that clear bit 0 before releasing DAT0, or
+// kStillPending when the card flushes asynchronously.
 template <typename Bus>
-inline SwitchSdFlush switchSdFlushCache(bool havePerf, const SwitchSdExtFunction &perfFunc, Bus &bus)
+inline SwitchSdFlush switchSdFlushStart(bool havePerf, const SwitchSdExtFunction &perfFunc, Bus &bus)
 {
     if (!havePerf)
         return {SwitchSdFlushStep::kSkipped, 0, 0, 0};
@@ -464,21 +479,27 @@ inline SwitchSdFlush switchSdFlushCache(bool havePerf, const SwitchSdExtFunction
     uint32_t r1 = 0;
     if (const int err = bus.writeByte(perfFunc.fno, flushAddress, kSdFlushCache, &r1); err || (r1 & kSdR1Errors))
         return {SwitchSdFlushStep::kFlushFailed, err, r1, 0};
+    return switchSdFlushPoll(perfFunc, bus);
+}
+
+template <typename Bus>
+inline SwitchSdFlush switchSdFlushCache(bool havePerf, const SwitchSdExtFunction &perfFunc, Bus &bus)
+{
+    SwitchSdFlush flush = switchSdFlushStart(havePerf, perfFunc, bus);
+    if (flush.step != SwitchSdFlushStep::kStillPending)
+        return flush;
     const uint64_t busyEndedNs = bus.nowNs();
     uint32_t waitMs = kSdFlushCacheSleepMs;
     for (;;) {
-        uint8_t status = 0;
-        r1 = 0;
-        if (const int err = bus.readBytes(perfFunc.fno, flushAddress, 1, &status, &r1); err || (r1 & kSdR1Errors))
-            return {SwitchSdFlushStep::kReadBackFailed, err, r1, 0};
-        if (!(status & kSdFlushCache))
-            return {SwitchSdFlushStep::kDone, 0, 0, status};
         const uint64_t now = bus.nowNs();
         if (now >= busyEndedNs && now - busyEndedNs >= kSdFlushCacheLimitNs)
-            return {SwitchSdFlushStep::kStillPending, 0, 0, status};
+            return flush;
         bus.sleepMs(waitMs);
         if (waitMs < 16u)
             waitMs *= 2u;
+        flush = switchSdFlushPoll(perfFunc, bus);
+        if (flush.step != SwitchSdFlushStep::kStillPending)
+            return flush;
     }
 }
 

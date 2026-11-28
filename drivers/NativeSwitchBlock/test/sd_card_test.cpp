@@ -938,6 +938,19 @@ TEST(SdCard, EnableAndFlushCache)
         crosses.address = 3 * 512 + 250;
         EXPECT_EQ(switchSdFlushCache(true, crosses, bus).step, SwitchSdFlushStep::kBadAddress);
     }
+
+    // Split async flush primitives (switchSdFlushStart + switchSdFlushPoll) return kStillPending without sleeping.
+    {
+        FakeCacheBus bus;
+        bus.clearAfterSleeps = 2;
+        const SwitchSdFlush started = switchSdFlushStart(true, perfFunc, bus);
+        EXPECT_EQ(started.step, SwitchSdFlushStep::kStillPending);
+        EXPECT_EQ(bus.sleeps, 0u);
+        EXPECT_EQ(switchSdFlushPoll(perfFunc, bus).step, SwitchSdFlushStep::kStillPending);
+        bus.flushByte = 0;
+        EXPECT_EQ(switchSdFlushPoll(perfFunc, bus).step, SwitchSdFlushStep::kDone);
+        EXPECT_EQ(bus.sleeps, 0u);
+    }
 }
 
 TEST(SdCard, ManualTapWindow)

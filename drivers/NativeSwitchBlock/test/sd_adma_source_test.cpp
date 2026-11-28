@@ -61,10 +61,13 @@ TEST(SdAdmaSource, DriverGuards)
     EXPECT_THAT(complete, HasSubstr("INT_TRANSFER | (descriptors ? 0 : INT_DMA) | ERROR_SIGNALS"));
     EXPECT_THAT(complete, HasSubstr("if (!descriptors && (s & INT_DMA))"));
     EXPECT_LT(Index(complete, "return kStepAdmaError"), Index(complete, "resume += kSdmaBoundary"));
-    // The data path selects SDMA or ADMA2 for every command, and the bring-up's SDMA read selects SDMA.
-    EXPECT_THAT(issue, HasSubstr("(r8(HOST_CONTROL) & ~DMA_SELECT) | (descriptors ? DMA_ADMA2 : 0)"));
-    EXPECT_THAT(body("int NativeSwitchBlock::cardCommand("),
-                HasSubstr("w8(HOST_CONTROL, r8(HOST_CONTROL) & ~DMA_SELECT)"));
+    // The data path selects SDMA or ADMA2 through the shadow hostControl register (no per-command r8(HOST_CONTROL)).
+    EXPECT_THAT(issue, HasSubstr("selectDma(descriptors != 0);"));
+    EXPECT_THAT(issue, Not(HasSubstr("r8(HOST_CONTROL)")));
+    EXPECT_THAT(emit, HasSubstr("selectDma(true);"));
+    EXPECT_THAT(emit, Not(HasSubstr("r8(HOST_CONTROL)")));
+    EXPECT_THAT(body("int NativeSwitchBlock::cardCommand("), HasSubstr("selectDma(false);"));
+    EXPECT_THAT(body("int NativeSwitchBlock::controlCommand("), HasSubstr("selectDma(false);"));
     // ADMA2 commands up to 1 MiB both ways; the bounce path's SDMA commands stay at 256 KiB (never past a boundary).
     EXPECT_THAT(source, HasSubstr("constexpr uint32_t kDirectWriteSectors = kBounceSectors;"));
     EXPECT_THAT(body("Request *NativeSwitchBlock::pickLocked("),
@@ -82,7 +85,8 @@ TEST(SdAdmaSource, PipelinedWorker)
     const std::string worker = body("void NativeSwitchBlock::worker(");
     EXPECT_LT(Index(worker, "pipe.takeDone()"), Index(worker, "finishSlowActive("));
     EXPECT_LT(Index(worker, "finishSlowActive("), Index(worker, "if (self->pipe.stashed)"));
-    EXPECT_LT(Index(worker, "pickLocked("), Index(worker, "prepareAndPublishSlot("));
+    EXPECT_LT(Index(worker, "pickReadLocked("), Index(worker, "prepareAndPublishSlot("));
+    EXPECT_LT(Index(worker, "pickLocked("), RIndex(worker, "prepareAndPublishSlot("));
     // prepareAndPublishSlot checks PA/LBA overlap BEFORE prepareDirect and never waits for the card.
     const std::string prep = body("void NativeSwitchBlock::prepareAndPublishSlot(");
     EXPECT_LT(Index(prep, "switchAdmaTablesOverlap("), Index(prep, "prepareDirect("));
@@ -142,6 +146,11 @@ TEST(SdAdmaSource, MinimalMaintenance)
     EXPECT_THAT(sync, HasSubstr("uncachedBits[i >> 6]"));
     EXPECT_THAT(sync, Not(HasSubstr("dmaPage(")));
     EXPECT_THAT(body("SwitchAdmaRefusal NativeSwitchBlock::buildTable("), HasSubstr("slot.tableUncached = false;"));
+    // Bounce paths also use direction-specific maintenance (clean for writes, invalidate for reads; no clean_invalidate).
+    for (const char *fn : {"int NativeSwitchBlock::transfer(", "int NativeSwitchBlock::retry(",
+                           "int NativeSwitchBlock::controlCommand(", "int NativeSwitchBlock::cardCommand("}) {
+        EXPECT_THAT(body(fn), Not(HasSubstr("switch_dcache_clean_invalidate_lines"))) << fn;
+    }
 }
 
 // r12-sdio: a read's refused segments alone go through the bounce buffer.

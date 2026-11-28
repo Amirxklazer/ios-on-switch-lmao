@@ -89,6 +89,7 @@ extern "C" {
 unsigned int pmap_cache_attributes(ppnum_t pn);
 extern uint64_t gPhysBase, gPhysSize;  // the RAM the kernel's physical aperture covers
 unsigned panic_active(void);
+int proc_get_effective_thread_policy(thread_t thread, int flavor);
 }
 
 namespace {
@@ -145,13 +146,15 @@ constexpr uint64_t kDiscardSectors = 1u << 21;
 constexpr uint32_t kSdDiscardArgument = 1;
 constexpr uint64_t kDiscardLimitNs = 1500000000ULL;
 constexpr unsigned kUnmapEveryChains = 8;
+constexpr unsigned kSyncDeferChains = 8;
 constexpr uint64_t kUnmapRefusal = switch_refusal_key("SwitchSD", "discard");
 // A card without discard (SwitchSdTrim.h): the AUs APFS unmapped are erased later, one command of at most kTrimRunMs of
 // specified busy at a time, only once System Boot Complete has come and the queue has been quiet for kTrimQuietNs
 // (kTrimQuietLitNs with the display on), and kTrimBootSectors a boot at most. A request waits behind at most that one
 // erase. The cursor survives reboots in NVRAM, so successive boots' budgets cover the whole card.
 constexpr uint64_t kTrimRunMs = 500, kTrimMarginNs = 500000000ULL;
-constexpr uint64_t kTrimQuietNs = 2000000000ULL, kTrimQuietLitNs = 3000000000ULL;
+constexpr uint64_t kTrimQuietNs = 2000000000ULL, kTrimQuietLitNs = 15000000000ULL;
+constexpr uint64_t kTrimSaveDebounceNs = 2000000000ULL;
 constexpr uint64_t kTrimBootSectors = 16ULL << 21;
 constexpr uint64_t kTrimCursorEveryAus = 64;
 constexpr uint32_t kSdEraseArgument = 0;
@@ -600,24 +603,34 @@ class NativeSwitchBlock : public IOService {
     Request *requestSlab = nullptr;
     SwitchSdPool<Request> requestPool = {};
     Request *head = nullptr, *tail = nullptr;
-    Unmap *unmaps = nullptr;      // under queueLock, oldest first
-    SyncWaiter *syncs = nullptr;  // under queueLock: callers awaiting CMD49 Flush Cache
-    bool wantCache = false;       // SD 6.00 volatile write cache enabled at boot (re-enabled on resume)
-    bool cacheEnabled = false;    // card's volatile write cache is currently enabled
-    bool writesDirty = false;     // under queueLock: writes completed since last successful flush
-    uint32_t activeWrites = 0;    // under queueLock: write slots currently executing in the pipeline
+    Unmap *unmaps = nullptr;             // under queueLock, oldest first
+    SyncWaiter *syncs = nullptr;         // under queueLock: callers awaiting CMD49 Flush Cache
+    SyncWaiter *flushWaiters = nullptr;  // under queueLock: callers awaiting the in-progress async CMD49 flush
+    bool wantCache = false;              // SD 6.00 volatile write cache enabled at boot (re-enabled on resume)
+    bool cacheEnabled = false;           // card's volatile write cache is currently enabled
+    bool writesDirty = false;            // under queueLock: writes completed since last successful flush
+    bool flushPending = false;           // under queueLock: CMD49 sent, waiting on CMD48 bit-0 clear
+    bool flushRetried = false;
+    uint64_t flushDeadlineNs = 0, flushPollAtNs = 0;
+#if SWITCH_SD_STATS
+    uint64_t flushBeganNs = 0;
+#endif
+    uint32_t flushWaitMs = kSdFlushCacheSleepMs;
+    uint32_t activeWrites = 0;  // under queueLock: write slots currently executing in the pipeline
     // Erase-based trim (cards without discard): the map and the quiet-period timer, under queueLock.
     SwitchSdTrimMap trim;
     uint64_t *trimBits = nullptr;
     size_t trimBytes = 0;
     thread_call_t trimCall = nullptr;
+    thread_call_t trimSaveCall = nullptr;
     thread_call_t filesRemoval = nullptr;
-    uint64_t lastIoNs = 0, trimBootSectors = 0, trimSinceSave = 0, trimLastSaveNs = 0;
+    uint64_t lastIoNs = 0, trimBootSectors = 0, trimSinceSave = 0, trimLastSaveNs = 0, trimCursorToSave = 0;
     static constexpr uint64_t kTrimSaveMinNs = 60ULL * 1000000000ULL;
-    bool trimCursorLoaded = false, trimFailed = false;
+    bool trimCursorLoaded = false, trimCursorDirty = false, trimFailed = false;
     bool workerSleeping = false;
     uint32_t suspendWaiters = 0;
     unsigned chainsSinceUnmap = 0;        // under queueLock: chains picked while a discard waited
+    unsigned chainsSinceSync = 0;         // under queueLock: Tier-0 read chains picked while a sync waited
     uint32_t queued = 0;                  // requests waiting, under queueLock
     uint32_t queuedReads[kClasses] = {};  // r6-lows: reads waiting per class, under queueLock
     uint32_t queuedReplay = 0;            // queued replay reads the ager may move (switchSdAgeable), under queueLock
@@ -652,6 +665,7 @@ class NativeSwitchBlock : public IOService {
     int workerEvent = 0;
     bool pipeWaiting = false;
     bool admaSelected = false;
+    uint8_t hostControl = 0;
     bool adma = false;
     uint8_t admaErrorState = 0;
     uint64_t admaErrorAddress = 0;
@@ -735,6 +749,27 @@ class NativeSwitchBlock : public IOService {
         switch_mmio_write32(regs, o, v);
     }
 
+    void writeHostControl(uint8_t value)
+    {
+        hostControl = value;
+        admaSelected = (value & DMA_SELECT) == DMA_ADMA2;
+        w8(HOST_CONTROL, value);
+    }
+
+    void selectDma(bool admaMode)
+    {
+        const uint8_t next = static_cast<uint8_t>((hostControl & ~DMA_SELECT) | (admaMode ? DMA_ADMA2 : 0));
+        if (next != hostControl)
+            writeHostControl(next);
+    }
+
+    bool hasPendingWork() const
+    {
+        return __atomic_load_n(&head, __ATOMIC_ACQUIRE) != nullptr ||
+               __atomic_load_n(&syncs, __ATOMIC_ACQUIRE) != nullptr ||
+               __atomic_load_n(&unmaps, __ATOMIC_ACQUIRE) != nullptr;
+    }
+
     static bool stage(IOMemoryDescriptor *memory, uint32_t from, uint8_t *at, uint32_t length, bool toClient)
     {
         if (copyFlush)
@@ -781,7 +816,13 @@ class NativeSwitchBlock : public IOService {
     void releaseRequestPool();
     Request *pickLocked(uint32_t *sectors, uint32_t *count, const SwitchLbaRange *inFlight = nullptr,
                         unsigned inFlightCount = 0);
+    Request *pickReadLocked(uint32_t *sectors, uint32_t *count);
     void takenLocked(Request *first, uint32_t count, uint64_t pickNs);
+    void finishFlushWaitersLocked(IOReturn result);
+    void logFlushFailure(const SwitchSdFlush &flush);
+    void startFlushAsyncLocked();
+    void pollFlushAsyncLocked();
+    void drainFlushForSuspendLocked();
 #if SWITCH_SD_STATS
     void account(const PipeSlot &);
 #endif
@@ -793,8 +834,10 @@ class NativeSwitchBlock : public IOService {
     bool trimRunnable() const;
     uint64_t trimQuietUntil() const;
     void trimStep();
+    void scheduleTrimSaveLocked();
     static void saveTrimCursor(uint64_t cursor);
     static void trimFired(thread_call_param_t owner, thread_call_param_t);
+    static void trimSaveFired(thread_call_param_t owner, thread_call_param_t);
     // r10-adma2: the ADMA2 path, the bounce path in SDMA-sized pieces, the setup, the power-state hooks.
     SwitchAdmaRefusal buildTable(PipeSlot &slot, Request *first, uint32_t sectors, bool write);
     void prepareDirect(PipeSlot &slot, bool write);
@@ -878,7 +921,7 @@ public:
 
     int findFiles(switch_sd_files_slice *);
     void verifyFilesCard();
-    IOReturn syncLocked(const SwitchSdWindow *window, bool acknowledgeErrors = true);
+    IOReturn syncLocked(const SwitchSdWindow *window, bool acknowledgeErrors = true, uint8_t klass = 0);
     void publishFiles();
     void publishFilesNow();
     void removeFilesIfOfflineLocked();
@@ -1393,10 +1436,8 @@ int NativeSwitchBlock::issue(uint32_t lba, uint32_t sectors, bool write, unsigne
     if (!claimBus(write ? SwitchSdUse::kWrite : SwitchSdUse::kRead))
         return 1;
     w32(STATUS, 0xffffffff);
-    // DMA select per command: the bring-up commands' SDMA (cardCommand) and the data path share the controller.
     const uint64_t address = descriptors ? (descPA ? descPA : slots[0].tablePA) : bouncePA;
-    w8(HOST_CONTROL, static_cast<uint8_t>((r8(HOST_CONTROL) & ~DMA_SELECT) | (descriptors ? DMA_ADMA2 : 0)));
-    admaSelected = descriptors != 0;
+    selectDma(descriptors != 0);
     w32(DMA_LOW, static_cast<uint32_t>(address));
     w32(DMA_HIGH, static_cast<uint32_t>(address >> 32));
     w16(BLOCK_SIZE, kSector | 0x7000);  // 512 KiB SDMA boundary (ADMA2 ignores it)
@@ -1505,8 +1546,11 @@ int NativeSwitchBlock::transfer(uint64_t lba, uint32_t sectors, bool write, uint
         return -1;
     if (write && bytes != bounce)
         memcpy(bounce, bytes, length);
-    // Clean (write) or clean+invalidate (read) before the device owns the lines.
-    switch_dcache_clean_invalidate_lines(bounce, length);
+    if (write) {
+        switch_dcache_clean_lines(bounce, length);
+    } else {
+        switch_dcache_invalidate_lines(bounce, length);
+    }
     switch_dcache_sync();
     if (const int step = run(lba, sectors, write, 0, window))
         return step;
@@ -1560,7 +1604,7 @@ int NativeSwitchBlock::retry(int step, uint32_t status, uint64_t lba, uint32_t s
     if (tuned)
         retune(false);
     if (write && !descriptors) {
-        switch_dcache_clean_invalidate_lines(bounce, static_cast<uintptr_t>(sectors) * kSector);
+        switch_dcache_clean_lines(bounce, static_cast<uintptr_t>(sectors) * kSector);
         switch_dcache_sync();
     }
     step = command(static_cast<uint32_t>(lba), sectors, write, descriptors, &status, false, window, descPA);
@@ -1570,11 +1614,11 @@ int NativeSwitchBlock::retry(int step, uint32_t status, uint64_t lba, uint32_t s
     return step;
 }
 
-IOReturn NativeSwitchBlock::syncLocked(const SwitchSdWindow *window, bool acknowledgeErrors)
+IOReturn NativeSwitchBlock::syncLocked(const SwitchSdWindow *window, bool acknowledgeErrors, uint8_t klass)
 {
     auto &fence = writes(window);
     SwitchSdWriteFence::Barrier barrier;
-    fence.begin(barrier, switch_now_ns());
+    fence.begin(barrier, switch_now_ns(), klass);
     IOReturn result = kIOReturnSuccess;
     while (fence.completed < barrier.target) {
         if (window == &filesWindow && !filesPresent())
@@ -1767,19 +1811,34 @@ IOReturn NativeSwitchBlock::unmap(const IOBlockStorageDeviceExtent *extents, uin
     Unmap **last = &unmaps;
     while (*last)
         last = &(*last)->next;
-    *last = &job;
+    if (last == &unmaps) {
+        __atomic_store_n(&unmaps, &job, __ATOMIC_RELEASE);
+    } else {
+        *last = &job;
+    }
     if (workerSleeping)
         IOLockWakeup(queueLock, &head, true);
+    if (__atomic_load_n(&pipeWaiting, __ATOMIC_ACQUIRE))
+        thread_wakeup(&workerEvent);
     while (!job.finished)
         IOLockSleep(queueLock, &unmaps, THREAD_UNINT);
     IOLockUnlock(queueLock);
     return job.result;
 }
 
+static uint8_t currentSyncClass()
+{
+    const int tier = proc_get_effective_thread_policy(current_thread(), IMP_TASK_POLICY_IO);
+    if (tier <= 0)
+        return 0;
+    return tier >= static_cast<int>(kClasses) ? static_cast<uint8_t>(kClasses - 1) : static_cast<uint8_t>(tier);
+}
+
 IOReturn NativeSwitchBlock::synchronize(const SwitchSdWindow *window)
 {
+    const uint8_t klass = currentSyncClass();
     IOLockLock(queueLock);
-    const IOReturn drained = syncLocked(window);
+    const IOReturn drained = syncLocked(window, true, klass);
     if (drained != kIOReturnSuccess || !writeCacheEnabled()) {
         IOLockUnlock(queueLock);
         return drained;
@@ -1798,9 +1857,11 @@ IOReturn NativeSwitchBlock::synchronize(const SwitchSdWindow *window)
     }
     SyncWaiter waiter = {nullptr, kIOReturnSuccess, false};
     waiter.next = syncs;
-    syncs = &waiter;
+    __atomic_store_n(&syncs, &waiter, __ATOMIC_RELEASE);
     if (workerSleeping)
         IOLockWakeup(queueLock, &head, true);
+    if (__atomic_load_n(&pipeWaiting, __ATOMIC_ACQUIRE))
+        thread_wakeup(&workerEvent);
     while (!waiter.finished)
         IOLockSleep(queueLock, &syncs, THREAD_UNINT);
     IOLockUnlock(queueLock);
@@ -1858,7 +1919,14 @@ void NativeSwitchBlock::prepareTrim()
     trimCall = trimBits ? thread_call_allocate_with_options(&NativeSwitchBlock::trimFired, this,
                                                             THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE)
                         : nullptr;
-    if (!trimCall) {
+    trimSaveCall = trimCall ? thread_call_allocate_with_options(&NativeSwitchBlock::trimSaveFired, this,
+                                                                THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE)
+                            : nullptr;
+    if (!trimSaveCall) {
+        if (trimCall) {
+            thread_call_free(trimCall);
+            trimCall = nullptr;
+        }
         if (trimBits)
             IOFree(trimBits, trimBytes);
         trimBits = nullptr;
@@ -1874,6 +1942,36 @@ void NativeSwitchBlock::trimFired(thread_call_param_t owner, thread_call_param_t
     if (self->workerSleeping)
         IOLockWakeup(self->queueLock, &self->head, true);
     IOLockUnlock(self->queueLock);
+}
+
+void NativeSwitchBlock::trimSaveFired(thread_call_param_t owner, thread_call_param_t)
+{
+    auto *self = static_cast<NativeSwitchBlock *>(owner);
+    for (;;) {
+        IOLockLock(self->queueLock);
+        if (!self->trimCursorDirty || self->suspended || self->shutdownDone) {
+            IOLockUnlock(self->queueLock);
+            return;
+        }
+        const uint64_t cursor = self->trimCursorToSave;
+        self->trimCursorDirty = false;
+        IOLockUnlock(self->queueLock);
+        saveTrimCursor(cursor);
+    }
+}
+
+void NativeSwitchBlock::scheduleTrimSaveLocked()
+{
+    trimCursorToSave = trim.cursor;
+    trimCursorDirty = true;
+    if (!trimSaveCall)
+        return;
+    uint64_t delay = 0;
+    uint64_t leeway = 0;
+    nanoseconds_to_absolutetime(kTrimSaveDebounceNs, &delay);
+    nanoseconds_to_absolutetime(kTrimMarginNs, &leeway);
+    thread_call_enter_delayed_with_leeway(trimSaveCall, nullptr, mach_absolute_time() + delay, leeway,
+                                          THREAD_CALL_DELAY_LEEWAY);
 }
 
 // Under queueLock: there is something to erase and this boot may still erase it.
@@ -1939,19 +2037,14 @@ void NativeSwitchBlock::trimStep()
     const bool save =
         trimSinceSave >= kTrimCursorEveryAus || trimBootSectors >= kTrimBootSectors ||
         (trim.pending == 0u && trimSinceSave > 0 && (!trimLastSaveNs || nowSave - trimLastSaveNs >= kTrimSaveMinNs));
-    const uint64_t cursor = trim.cursor;
     if (save) {
         trimSinceSave = 0;
         trimLastSaveNs = nowSave;
+        scheduleTrimSaveLocked();
     }
     working = false;
     if (suspendWaiters)
         IOLockWakeup(queueLock, &working, false);
-    if (save) {
-        IOLockUnlock(queueLock);
-        saveTrimCursor(cursor);
-        IOLockLock(queueLock);
-    }
 }
 
 // How the ADMA2 path may reach a page of managed RAM. kCacheable: write-back cacheable (VM_WIMG_DEFAULT 0x2), maintained
@@ -2168,10 +2261,7 @@ void NativeSwitchBlock::emitSlotCommand(PipeSlot &slot)
     if (!slot.window || !slot.window->contains(slot.lba, slot.sectors))
         panic("SwitchSD: command outside its partition lba=%llu n=%u write=%d", slot.lba, slot.sectors, slot.write);
     w32(STATUS, 0xffffffff);
-    if (!admaSelected) {
-        w8(HOST_CONTROL, static_cast<uint8_t>((r8(HOST_CONTROL) & ~DMA_SELECT) | DMA_ADMA2));
-        admaSelected = true;
-    }
+    selectDma(true);
     w32(DMA_LOW, static_cast<uint32_t>(slot.tablePA));
     w32(DMA_HIGH, static_cast<uint32_t>(slot.tablePA >> 32));
     w16(BLOCK_SIZE, kSector | 0x7000);
@@ -2427,7 +2517,7 @@ void NativeSwitchBlock::waitForPipeline(bool wakeOnSubmit)
         IOSimpleLockUnlockEnableInterrupt(hwLock, istate);
         return;
     }
-    if (wakeOnSubmit && __atomic_load_n(&head, __ATOMIC_ACQUIRE) != nullptr) {
+    if (wakeOnSubmit && hasPendingWork()) {
         IOSimpleLockUnlockEnableInterrupt(hwLock, istate);
         return;
     }
@@ -2452,7 +2542,7 @@ void NativeSwitchBlock::waitForPipeline(bool wakeOnSubmit)
     const uint64_t filtersBefore = __atomic_load_n(&stats.interrupts, __ATOMIC_RELAXED);
 #endif
     assert_wait_deadline(&workerEvent, THREAD_UNINT, deadline);
-    if (wakeOnSubmit && __atomic_load_n(&head, __ATOMIC_ACQUIRE) != nullptr) {
+    if (wakeOnSubmit && hasPendingWork()) {
         clear_wait(current_thread(), THREAD_AWAKENED);
         IOSimpleLockUnlockEnableInterrupt(hwLock, istate);
         return;
@@ -2644,10 +2734,9 @@ int NativeSwitchBlock::controlCommand(uint32_t index, uint32_t argument, uint32_
     }
     w32(STATUS, 0xffffffff);
     if (data != kRegNone) {
-        switch_dcache_clean_invalidate_lines(bounce, kSector);
+        switch_dcache_clean_lines(bounce, kSector);
         switch_dcache_sync();
-        w8(HOST_CONTROL, r8(HOST_CONTROL) & ~DMA_SELECT);
-        admaSelected = false;
+        selectDma(false);
         w32(DMA_LOW, static_cast<uint32_t>(bouncePA));
         w32(DMA_HIGH, static_cast<uint32_t>(bouncePA >> 32));
         w16(BLOCK_SIZE, kSector | 0x7000);
@@ -2707,8 +2796,10 @@ Request *NativeSwitchBlock::pickLocked(uint32_t *chainSectors, uint32_t *chainCo
 #endif
     const uint64_t awaitedBeforeNs[2] = {writes(windowOf(false)).awaitedBeforeNs(),
                                          writes(windowOf(true)).awaitedBeforeNs()};
+    const uint64_t urgentBeforeNs[2] = {writes(windowOf(false)).awaitedBeforeNs(0),
+                                        writes(windowOf(true)).awaitedBeforeNs(0)};
     switchSdAgeReplay(head, pickNs, queuedReads, queuedReplay);
-    const SwitchSdPicked<Request> picked = switchSdPick(head, awaitedBeforeNs, pickNs, &pickState);
+    const SwitchSdPicked<Request> picked = switchSdPick(head, awaitedBeforeNs, pickNs, &pickState, urgentBeforeNs);
     Request *const prev = picked.prev;
     Request *first = picked.first;
 #if SWITCH_SD_STATS
@@ -2727,7 +2818,7 @@ Request *NativeSwitchBlock::pickLocked(uint32_t *chainSectors, uint32_t *chainCo
         bool fits = false;
         if (first->write) {
             count = switchGatherWrites(head, first, limit, kMaxChain, kMergeScan, &start, &sectors, inFlight,
-                                       inFlightCount, writes(windowOf(first->shared)).waiters != nullptr, &bounds);
+                                       inFlightCount, writes(windowOf(first->shared)).awaiting(), &bounds);
             fits = switchChainBoundsFit(bounds, 0, 0);
         } else {
             const uint32_t maxGap = gapsOn ? kGapSectors : 0;
@@ -2808,6 +2899,222 @@ Request *NativeSwitchBlock::pickLocked(uint32_t *chainSectors, uint32_t *chainCo
     *chainSectors = sectors;
     *chainCount = count;
     return first;
+}
+
+Request *NativeSwitchBlock::pickReadLocked(uint32_t *chainSectors, uint32_t *chainCount)
+{
+    if (!head || !queuedReads[0])
+        return nullptr;
+    const uint64_t pickNs = switch_now_ns();
+    switchSdAgeReplay(head, pickNs, queuedReads, queuedReplay);
+    const SwitchSdPicked<Request> picked = switchSdPickRead(head, 0);
+    if (!picked.first)
+        return nullptr;
+    Request *const prev = picked.prev;
+    Request *first = picked.first;
+    uint32_t sectors = first->sectors;
+    uint32_t count = 1;
+    bool gathered = false;
+    if (merge && mergeAnywhere) {
+        uint64_t start = 0;
+        SwitchChainBounds bounds = {};
+        const uint32_t maxGap = gapsOn ? kGapSectors : 0;
+        const uint32_t gapBudget = gapsOn ? kGapBudget : 0;
+        count = switchGatherReads(head, first, maxSectors, kMaxChain, kMergeScan, &start, &sectors, maxGap, gapBudget,
+                                  &bounds);
+        if (switchChainBoundsFit(bounds, maxGap, gapBudget)) {
+            if (count == 1) {
+                first->chained = false;
+                if (prev) {
+                    prev->next = first->next;
+                } else {
+                    head = first->next;
+                }
+                if (tail == first)
+                    tail = prev;
+                first->next = nullptr;
+            } else {
+                first = switchUnlinkChain(head, tail, count);
+            }
+            gathered = true;
+        } else {
+            switchClearChain(head);
+            mergeAnywhere = false;
+            sectors = first->sectors;
+            count = 1;
+        }
+    }
+    if (!gathered) {
+        if (prev) {
+            prev->next = first->next;
+        } else {
+            head = first->next;
+        }
+        if (tail == first)
+            tail = prev;
+        first->next = nullptr;
+    }
+    takenLocked(first, count, pickNs);
+    *chainSectors = sectors;
+    *chainCount = count;
+    return first;
+}
+
+void NativeSwitchBlock::finishFlushWaitersLocked(IOReturn result)
+{
+    SyncWaiter *batch = flushWaiters;
+    flushWaiters = nullptr;
+    while (batch) {
+        SyncWaiter *nextWaiter = batch->next;
+        batch->next = nullptr;
+        batch->result = result;
+        batch->finished = true;
+        batch = nextWaiter;
+    }
+    IOLockWakeup(queueLock, &syncs, false);
+}
+
+void NativeSwitchBlock::logFlushFailure(const SwitchSdFlush &flush)
+{
+    const uint32_t irq = flush.step == SwitchSdFlushStep::kReadBackFailed ? initStatus : cardLastIrq;
+    switch_refusal_k(switch_refusal_key_with(kFlushRefusal, static_cast<uint64_t>(flush.step)), "SwitchSD",
+                     "cache flush", "card cache flush failed (step %u, err %d, R1 0x%08x, irq 0x%08x, flush 0x%02x)",
+                     static_cast<unsigned>(flush.step), flush.error, flush.r1, irq,
+                     static_cast<unsigned>(flush.flushCache));
+}
+
+void NativeSwitchBlock::startFlushAsyncLocked()
+{
+    SyncWaiter *batch = syncs;
+    __atomic_store_n(&syncs, static_cast<SyncWaiter *>(nullptr), __ATOMIC_RELEASE);
+    flushWaiters = batch;
+    chainsSinceSync = 0;
+    const bool dirty = writesDirty;
+    if (!dirty || !writeCacheEnabled()) {
+        finishFlushWaitersLocked(kIOReturnSuccess);
+        return;
+    }
+    working = true;
+#if SWITCH_STATS_IO
+    prevIrqNs = 0;
+#endif
+#if SWITCH_SD_STATS
+    const uint64_t began = switch_now_ns();
+#endif
+    IOLockUnlock(queueLock);
+    const ExtRegBus cacheBus{this, true};
+    bool retried = false;
+    SwitchSdFlush flush = switchSdFlushStart(havePerf, extInfo.perf, cacheBus);
+    if ((flush.step == SwitchSdFlushStep::kFlushFailed || flush.step == SwitchSdFlushStep::kReadBackFailed) && tuned &&
+        !inShutdown) {
+        retune(false);
+        retried = true;
+        flush = switchSdFlushStart(havePerf, extInfo.perf, cacheBus);
+    }
+    const uint64_t now = switch_now_ns();
+    IOLockLock(queueLock);
+    if (flush.step == SwitchSdFlushStep::kDone || flush.step == SwitchSdFlushStep::kSkipped) {
+#if SWITCH_SD_STATS
+        ++stats.cacheFlushes;
+        stats.cacheFlushNs += now - began;
+#endif
+        writesDirty = false;
+        finishFlushWaitersLocked(kIOReturnSuccess);
+        working = false;
+        if (suspendWaiters)
+            IOLockWakeup(queueLock, &working, false);
+        return;
+    }
+    if (flush.step == SwitchSdFlushStep::kStillPending) {
+        flushPending = true;
+        flushRetried = retried;
+        flushDeadlineNs = now + kSdFlushCacheLimitNs;
+        flushWaitMs = kSdFlushCacheSleepMs;
+        flushPollAtNs = now + static_cast<uint64_t>(flushWaitMs) * 1000000ULL;
+#if SWITCH_SD_STATS
+        flushBeganNs = began;
+#endif
+        return;
+    }
+    logFlushFailure(flush);
+    finishFlushWaitersLocked(kIOReturnIOError);
+    working = false;
+    if (suspendWaiters)
+        IOLockWakeup(queueLock, &working, false);
+}
+
+void NativeSwitchBlock::pollFlushAsyncLocked()
+{
+    IOLockUnlock(queueLock);
+    const ExtRegBus cacheBus{this, true};
+    SwitchSdFlush flush = switchSdFlushPoll(extInfo.perf, cacheBus);
+    if (flush.step == SwitchSdFlushStep::kReadBackFailed && !flushRetried && tuned && !inShutdown) {
+        retune(false);
+        flushRetried = true;
+        flush = switchSdFlushStart(havePerf, extInfo.perf, cacheBus);
+    }
+    const uint64_t now = switch_now_ns();
+    IOLockLock(queueLock);
+    if (flush.step == SwitchSdFlushStep::kDone || flush.step == SwitchSdFlushStep::kSkipped) {
+#if SWITCH_SD_STATS
+        ++stats.cacheFlushes;
+        stats.cacheFlushNs += now - flushBeganNs;
+#endif
+        writesDirty = false;
+        flushPending = false;
+        finishFlushWaitersLocked(kIOReturnSuccess);
+        working = false;
+        if (suspendWaiters)
+            IOLockWakeup(queueLock, &working, false);
+        return;
+    }
+    if (flush.step == SwitchSdFlushStep::kStillPending && now < flushDeadlineNs) {
+        if (flushWaitMs < 16u)
+            flushWaitMs *= 2u;
+        flushPollAtNs = now + static_cast<uint64_t>(flushWaitMs) * 1000000ULL;
+        return;
+    }
+    logFlushFailure(flush);
+    flushPending = false;
+    finishFlushWaitersLocked(kIOReturnIOError);
+    working = false;
+    if (suspendWaiters)
+        IOLockWakeup(queueLock, &working, false);
+}
+
+void NativeSwitchBlock::drainFlushForSuspendLocked()
+{
+    if (!flushPending)
+        return;
+    if (shutdownDone) {
+        flushPending = false;
+        finishFlushWaitersLocked(kIOReturnNotReady);
+        return;
+    }
+    IOLockUnlock(queueLock);
+    const ExtRegBus cacheBus{this, true};
+    SwitchSdFlush flush = switchSdFlushPoll(extInfo.perf, cacheBus);
+    while (flush.step == SwitchSdFlushStep::kStillPending) {
+        if (switch_now_ns() >= flushDeadlineNs)
+            break;
+        IOSleep(flushWaitMs);
+        if (flushWaitMs < 16u)
+            flushWaitMs *= 2u;
+        flush = switchSdFlushPoll(extInfo.perf, cacheBus);
+    }
+    IOLockLock(queueLock);
+    flushPending = false;
+    if (flush.step == SwitchSdFlushStep::kDone || flush.step == SwitchSdFlushStep::kSkipped) {
+#if SWITCH_SD_STATS
+        ++stats.cacheFlushes;
+        stats.cacheFlushNs += switch_now_ns() - flushBeganNs;
+#endif
+        writesDirty = false;
+        finishFlushWaitersLocked(kIOReturnSuccess);
+    } else {
+        logFlushFailure(flush);
+        finishFlushWaitersLocked(kIOReturnIOError);
+    }
 }
 
 // The queue counts and the per-class wait stats for a chain just unlinked (queueLock held).
@@ -2953,6 +3260,8 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
         const bool pipeIdle = !hwActive && !hasPrepared && self->pipe.stashed == nullptr;
         if (self->suspended) {
             if (pipeIdle) {
+                if (self->flushPending)
+                    self->drainFlushForSuspendLocked();
                 self->working = false;
                 if (self->suspendWaiters)
                     IOLockWakeup(self->queueLock, &self->working, false);
@@ -2967,32 +3276,69 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
             self->waitForPipeline(false);
             continue;
         }
-        const bool syncTurn = self->syncs != nullptr;
+        if (self->flushPending) {
+            const uint64_t now = switch_now_ns();
+            if (now >= self->flushPollAtNs) {
+                if (pipeIdle) {
+                    self->pollFlushAsyncLocked();
+                    IOLockUnlock(self->queueLock);
+                    continue;
+                }
+                IOLockUnlock(self->queueLock);
+                self->waitForPipeline(false);
+                continue;
+            }
+            if (self->queuedReads[0] && !hasPrepared && !self->pipe.stashed) {
+                uint32_t sectors = 0;
+                uint32_t count = 0;
+                if (Request *readChain = self->pickReadLocked(&sectors, &count)) {
+                    PipeSlot *cand = !self->slots[0].inUse ? &self->slots[0] : &self->slots[1];
+                    cand->batch = {};
+                    cand->batch.first = readChain;
+                    cand->batch.sectors = sectors;
+                    cand->batch.count = count;
+#if SWITCH_STATS_IO
+                    cand->batch.wokeFromIdle = wokeFromIdle;
+                    wokeFromIdle = false;
+                    uint64_t oldest = readChain->queuedNs;
+                    for (const Request *r = readChain->next; r; r = r->next) {
+                        if (r->queuedNs < oldest)
+                            oldest = r->queuedNs;
+                    }
+                    cand->batch.oldestQueuedNs = oldest;
+#endif
+                    cand->inUse = true;
+                    IOLockUnlock(self->queueLock);
+                    self->prepareAndPublishSlot(*cand);
+                    continue;
+                }
+            }
+            if (pipeIdle) {
+                uint64_t waitInterval = 0;
+                nanoseconds_to_absolutetime(self->flushPollAtNs - now, &waitInterval);
+                const AbsoluteTime pollDeadline = mach_absolute_time() + waitInterval;
+                self->workerSleeping = true;
+                IOLockSleepDeadline(self->queueLock, &self->head, pollDeadline, THREAD_UNINT);
+                self->workerSleeping = false;
+                IOLockUnlock(self->queueLock);
+                continue;
+            }
+            const bool wakeOnSubmit = !hasPrepared && !self->pipe.stashed;
+            if (wakeOnSubmit)
+                __atomic_store_n(&self->pipeWaiting, true, __ATOMIC_RELEASE);
+            IOLockUnlock(self->queueLock);
+            self->waitForPipeline(wakeOnSubmit);
+            if (wakeOnSubmit)
+                __atomic_store_n(&self->pipeWaiting, false, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (!self->syncs)
+            self->chainsSinceSync = 0;
+        const bool syncTurn =
+            (self->syncs != nullptr) && ((self->queuedReads[0] == 0u) || self->chainsSinceSync >= kSyncDeferChains);
         if (syncTurn) {
             if (pipeIdle) {
-                SyncWaiter *batch = self->syncs;
-                self->syncs = nullptr;
-                const bool dirty = self->writesDirty;
-                self->working = true;
-#if SWITCH_STATS_IO
-                self->prevIrqNs = 0;
-#endif
-                IOLockUnlock(self->queueLock);
-                const IOReturn syncResult = (!dirty || self->flushCache()) ? kIOReturnSuccess : kIOReturnIOError;
-                IOLockLock(self->queueLock);
-                if (dirty && syncResult == kIOReturnSuccess)
-                    self->writesDirty = false;
-                while (batch) {
-                    SyncWaiter *nextWaiter = batch->next;
-                    batch->next = nullptr;
-                    batch->result = syncResult;
-                    batch->finished = true;
-                    batch = nextWaiter;
-                }
-                IOLockWakeup(self->queueLock, &self->syncs, false);
-                self->working = false;
-                if (self->suspendWaiters)
-                    IOLockWakeup(self->queueLock, &self->working, false);
+                self->startFlushAsyncLocked();
                 IOLockUnlock(self->queueLock);
                 continue;
             }
@@ -3014,7 +3360,7 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                 const bool doneJob = self->stepUnmap(*job);
                 IOLockLock(self->queueLock);
                 if (doneJob) {
-                    self->unmaps = job->next;
+                    __atomic_store_n(&self->unmaps, job->next, __ATOMIC_RELEASE);
                     job->finished = true;
                     IOLockWakeup(self->queueLock, &self->unmaps, false);
                 }
@@ -3029,6 +3375,8 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
             continue;
         }
         if (self->head && !hasPrepared && !self->pipe.stashed) {
+            if (self->syncs)
+                ++self->chainsSinceSync;
             if (self->unmaps)
                 ++self->chainsSinceUnmap;
             PipeSlot *cand = !self->slots[0].inUse ? &self->slots[0] : &self->slots[1];
@@ -3305,10 +3653,9 @@ int NativeSwitchBlock::cardCommand(uint32_t index, uint32_t arg, uint32_t flags,
     }
     w32(STATUS, 0xffffffff);
     if (data) {
-        switch_dcache_clean_invalidate_lines(bounce, data);
+        switch_dcache_invalidate_lines(bounce, data);
         switch_dcache_sync();
-        w8(HOST_CONTROL, r8(HOST_CONTROL) & ~DMA_SELECT);  // SDMA (the data path may have left ADMA2 selected)
-        admaSelected = false;
+        selectDma(false);  // SDMA (the data path may have left ADMA2 selected)
         w32(DMA_LOW, static_cast<uint32_t>(bouncePA));
         w32(DMA_HIGH, static_cast<uint32_t>(bouncePA >> 32));
         w16(BLOCK_SIZE, static_cast<uint16_t>(data | 0x7000));
@@ -3618,11 +3965,7 @@ bool NativeSwitchBlock::flushCache()
 #endif
         return true;
     }
-    const uint32_t irq = flush.step == SwitchSdFlushStep::kReadBackFailed ? initStatus : cardLastIrq;
-    switch_refusal_k(switch_refusal_key_with(kFlushRefusal, static_cast<uint64_t>(flush.step)), "SwitchSD",
-                     "cache flush", "card cache flush failed (step %u, err %d, R1 0x%08x, irq 0x%08x, flush 0x%02x)",
-                     static_cast<unsigned>(flush.step), flush.error, flush.r1, irq,
-                     static_cast<unsigned>(flush.flushCache));
+    logFlushFailure(flush);
     return false;
 }
 
@@ -3659,7 +4002,7 @@ void NativeSwitchBlock::setTiming(int uhs, bool highSpeed, int source, uint32_t 
     w32(VENDOR_TUNING0, r32(VENDOR_TUNING0) & ~(1u << 17));
     w32(VENDOR_CLOCK, (r32(VENDOR_CLOCK) & ~0xff0000u) | kTapB01 << 16);
     resetLines();
-    w8(HOST_CONTROL, static_cast<uint8_t>(highSpeed ? r8(HOST_CONTROL) | 4 : r8(HOST_CONTROL) & ~4u));
+    writeHostControl(static_cast<uint8_t>(highSpeed ? (hostControl | 4) : (hostControl & ~4u)));
     if (uhs < 0) {
         w16(HOST_CONTROL2, r16(HOST_CONTROL2) & ~(7 | CONTROL2_1V8));
     } else {
@@ -3787,8 +4130,7 @@ void NativeSwitchBlock::tuneStep(int manualTap)
         resetLines();
         return;
     }
-    w8(HOST_CONTROL, r8(HOST_CONTROL) & ~DMA_SELECT);  // as hekate tunes: SDMA selected, never the data path's ADMA2
-    admaSelected = false;
+    selectDma(false);  // as hekate tunes: SDMA selected, never the data path's ADMA2
     w16(BLOCK_SIZE, 64);
     w16(BLOCK_COUNT, 1);
     w16(TRANSFER, 0x10);  // read, no DMA
@@ -4008,7 +4350,7 @@ bool NativeSwitchBlock::reinitialize(uint32_t baseKHz, uint8_t ldo2, bool uhs, b
     w32(VENDOR_IO_TRIM, r32(VENDOR_IO_TRIM) & ~4u);
     switch_mmio_write32(apb, APB_SDMMC1_CLK_LOOPBACK, 1);
     // Identification: 1-bit, legacy timing, <= 400 kHz, 1 ms + 74 clocks before the first command.
-    w8(HOST_CONTROL, r8(HOST_CONTROL) & ~0x26u);
+    writeHostControl(static_cast<uint8_t>(hostControl & ~0x26u));
     setTiming(-1, false, -1, 0, (baseKHz + 799) / 800);
     IODelay(1000 + 200);
     uint32_t r = 0;
@@ -4083,7 +4425,7 @@ bool NativeSwitchBlock::reinitialize(uint32_t baseKHz, uint8_t ldo2, bool uhs, b
     error = appCommand(6, 2, RSP_R1, &r);
     if (error || (r & R1_ERRORS))
         fail("ACMD6", error ? error : 6);
-    w8(HOST_CONTROL, r8(HOST_CONTROL) | 2);
+    writeHostControl(static_cast<uint8_t>(hostControl | 2));
     error = switchFunction(false, 0, 0xf);
     if (error)
         fail("CMD6 query", error);
@@ -4251,8 +4593,7 @@ void NativeSwitchBlock::powerOnController()
     w8(POWER, 0x0e);  // 3.3 V, then bus power on (hekate _sdmmc_set_io_power)
     w8(POWER, 0x0f);
     w16(CLOCK, r16(CLOCK) | 4);
-    w8(HOST_CONTROL, r8(HOST_CONTROL) & ~0x18u);
-    admaSelected = false;
+    writeHostControl(static_cast<uint8_t>(r8(HOST_CONTROL) & ~DMA_SELECT));
     w16(HOST_CONTROL2, r16(HOST_CONTROL2) | CONTROL2_V4_64BIT);
     w8(TIMEOUT, 0x0e);
     w32(SIGNAL_ENABLE, 0);
@@ -4272,17 +4613,22 @@ void NativeSwitchBlock::suspend()
     suspended = true;
     IOLockWakeup(queueLock, &rootWrites, false);
     IOLockWakeup(queueLock, &filesWrites, false);
+    IOLockWakeup(queueLock, &head, false);
     thread_wakeup(&workerEvent);
     ++suspendWaiters;
     while (working)
         IOLockSleep(queueLock, &working, THREAD_UNINT);
     --suspendWaiters;
     const bool dirty = writesDirty;
-    const bool saveCursor = trimSinceSave > 0;
+    const bool saveCursor = trimSinceSave > 0 || trimCursorDirty;
     const uint64_t cursor = trim.cursor;
-    if (saveCursor)
+    if (saveCursor) {
         trimSinceSave = 0;
+        trimCursorDirty = false;
+    }
     IOLockUnlock(queueLock);
+    if (trimSaveCall)
+        thread_call_cancel(trimSaveCall);
     if (saveCursor)
         saveTrimCursor(cursor);
     if (writeCacheEnabled() && dirty && flushCache()) {
@@ -4307,8 +4653,7 @@ void NativeSwitchBlock::suspend()
 // The table needs nothing more: every ADMA2 command builds it afresh, and command() selects ADMA2 or SDMA per command.
 void NativeSwitchBlock::dmaSuspend()
 {
-    w8(HOST_CONTROL, r8(HOST_CONTROL) & ~DMA_SELECT);
-    admaSelected = false;
+    writeHostControl(static_cast<uint8_t>(hostControl & ~DMA_SELECT));
     w32(DMA_LOW, 0);
     w32(DMA_HIGH, 0);
     for (PipeSlot &slot : slots)
@@ -4353,8 +4698,10 @@ Request *NativeSwitchBlock::drainQueueLocked()
     }
     IOLockWakeup(queueLock, &rootWrites, false);
     IOLockWakeup(queueLock, &filesWrites, false);
+    if (flushWaiters)
+        finishFlushWaitersLocked(kIOReturnNotReady);
     if (SyncWaiter *s = syncs) {
-        syncs = nullptr;
+        __atomic_store_n(&syncs, static_cast<SyncWaiter *>(nullptr), __ATOMIC_RELEASE);
         while (s) {
             SyncWaiter *next = s->next;
             s->next = nullptr;
@@ -4365,7 +4712,7 @@ Request *NativeSwitchBlock::drainQueueLocked()
         IOLockWakeup(queueLock, &syncs, false);
     }
     if (Unmap *u = unmaps) {
-        unmaps = nullptr;
+        __atomic_store_n(&unmaps, static_cast<Unmap *>(nullptr), __ATOMIC_RELEASE);
         while (u) {
             Unmap *next = u->next;
             u->next = nullptr;
@@ -4408,6 +4755,7 @@ void NativeSwitchBlock::stop(IOService *provider)
         IOLockLock(queueLock);
         suspended = true;
         shutdownDone = true;
+        IOLockWakeup(queueLock, &head, false);
         thread_wakeup(&workerEvent);
         ++suspendWaiters;
         while (working)
@@ -4429,6 +4777,8 @@ void NativeSwitchBlock::stop(IOService *provider)
     }
     if (trimCall)
         thread_call_cancel(trimCall);
+    if (trimSaveCall)
+        thread_call_cancel(trimSaveCall);
     releaseRequestPool();
     IOService::stop(provider);
 }
@@ -4455,17 +4805,22 @@ void NativeSwitchBlock::shutdown()
     const bool alreadySuspended = suspended;
     suspended = true;
     shutdownDone = true;
+    IOLockWakeup(queueLock, &head, false);
     thread_wakeup(&workerEvent);
     ++suspendWaiters;
     while (working)
         IOLockSleep(queueLock, &working, THREAD_UNINT);
     --suspendWaiters;
-    const bool saveCursor = trimSinceSave > 0;
+    const bool saveCursor = trimSinceSave > 0 || trimCursorDirty;
     const uint64_t cursor = trim.cursor;
-    if (saveCursor)
+    if (saveCursor) {
         trimSinceSave = 0;
+        trimCursorDirty = false;
+    }
     Request *const abandoned = drainQueueLocked();
     IOLockUnlock(queueLock);
+    if (trimSaveCall)
+        thread_call_cancel(trimSaveCall);
     if (saveCursor)
         saveTrimCursor(cursor);
     __atomic_store_n(&cardDetectArmed, false, __ATOMIC_RELEASE);
@@ -4597,8 +4952,7 @@ bool NativeSwitchBlock::setup()
 
     // SDHCI v4 64-bit SDMA (Tegra210 HOST v4). Interrupt signals stay off except
     // while the worker waits for one (waitSignal).
-    w8(HOST_CONTROL, r8(HOST_CONTROL) & ~0x18u);
-    admaSelected = false;
+    writeHostControl(static_cast<uint8_t>(r8(HOST_CONTROL) & ~DMA_SELECT));
     w16(HOST_CONTROL2, r16(HOST_CONTROL2) | CONTROL2_V4_64BIT);
     w8(TIMEOUT, 0x0e);
     w32(SIGNAL_ENABLE, 0);

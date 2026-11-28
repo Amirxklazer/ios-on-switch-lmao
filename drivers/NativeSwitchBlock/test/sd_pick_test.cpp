@@ -311,19 +311,65 @@ TEST(SdPick, AWritePassesByRankAlone)
     EXPECT_EQ(switchSdPick(q.data(), kNoSync, kMs, &state).first, q.data());
 }
 
-// Only the writes a waiting synchronize counts rank with tier 0: those of its window queued before it began.
+// Only the writes a waiting synchronize counts are promoted: Tier-0/1 writes to rank 0 under an urgent sync (rank 1
+// under a background sync) and Tier-2/3 writes to rank 1 so they never jump ahead of Tier-0 interactive reads.
 TEST(SdPick, OnlyCountedWritesRankWithTierZero)
 {
-    Request counted = {nullptr, 0, 8, 2, true, false, 10, 0, false, 0};
-    Request later = {nullptr, 0, 8, 2, true, false, 30, 1, false, 0};
-    Request otherWindow = {nullptr, 0, 8, 2, true, false, 10, 2, false, 0, true};
-    Request read = {nullptr, 0, 8, 2, false, false, 10, 3, false, 0};
+    Request countedMeta = {nullptr, 0, 8, 1, true, false, 10, 0, false, 0};
+    Request countedBg = {nullptr, 0, 8, 2, true, false, 10, 1, false, 0};
+    Request later = {nullptr, 0, 8, 2, true, false, 30, 2, false, 0};
+    Request otherWindow = {nullptr, 0, 8, 2, true, false, 10, 3, false, 0, true};
+    Request read = {nullptr, 0, 8, 2, false, false, 10, 4, false, 0};
     const uint64_t rootWaits[2] = {20, 0};
-    EXPECT_EQ(switchSdRank(&counted, rootWaits), 0u);
+    const uint64_t noUrgent[2] = {0, 0};
+    EXPECT_EQ(switchSdRank(&countedMeta, rootWaits), 0u);
+    EXPECT_EQ(switchSdRank(&countedMeta, rootWaits, rootWaits), 0u);
+    EXPECT_EQ(switchSdRank(&countedMeta, rootWaits, noUrgent), 1u);
+    EXPECT_EQ(switchSdRank(&countedBg, rootWaits), 1u);
+    EXPECT_EQ(switchSdRank(&countedBg, rootWaits, rootWaits), 1u);
     EXPECT_EQ(switchSdRank(&later, rootWaits), 5u);
     EXPECT_EQ(switchSdRank(&otherWindow, rootWaits), 5u);
     EXPECT_EQ(switchSdRank(&read, rootWaits), 4u);
-    EXPECT_EQ(switchSdRank(&counted, kNoSync), 5u);
+    EXPECT_EQ(switchSdRank(&countedBg, kNoSync), 5u);
+}
+
+// Pre-barrier Tier-3 writes rank at 1 (below Tier-0 interactive reads at 0, above Tier-1/2/3 reads): UI page-ins pass
+// a backlog of pre-barrier background writes even while a synchronize waits, while those writes still pass lower reads.
+TEST(SdPick, TierZeroReadsPassPreBarrierTierThreeWrites)
+{
+    std::vector<Arrival> background = scattered(40, kMs, 8, 3, true, 17);
+    const Result waiting = run(Rule::kNew, background, true, 10);
+    EXPECT_LT(waiting.uiWorstNs, 5 * kMs);
+
+    std::vector<Request> q(3);
+    q[0] = {&q[1], 100, 8, 3, true, false, 5, 0, false, 0};     // pre-barrier Tier-3 write (rank 1)
+    q[1] = {&q[2], 200, 8, 1, true, false, 6, 1, false, 0};     // pre-barrier Tier-1 write
+    q[2] = {nullptr, 300, 8, 0, false, false, 7, 2, false, 0};  // Tier-0 read (rank 0)
+    SwitchSdPickState state = {};
+    const uint64_t bgSync[2] = {10, 0};
+    const uint64_t noUrgent[2] = {0, 0};
+    // Background sync barrier: neither write jumps to rank 0, so the Tier-0 read passes both.
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, kMs, &state, noUrgent).first, &q[2]);
+    // Urgent Tier-0 sync barrier waiting on q[1] (Tier-1 metadata write): q[1] lends rank 0 to q[0] directly blocking it.
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, kMs, &state, bgSync).first, &q[0]);
+    // With only Tier-3 writes ahead of the Tier-0 read, even an urgent barrier lets the Tier-0 read pass.
+    q[1].klass = 3;
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, kMs, &state, bgSync).first, &q[2]);
+}
+
+TEST(SdPick, PickReadOnlyRespectsRawOrdering)
+{
+    std::vector<Request> q(4);
+    q[0] = {&q[1], 100, 8, 3, true, false, 0, 0, false, 0};     // older write at LBA 100
+    q[1] = {&q[2], 100, 8, 0, false, false, 1, 1, false, 0};    // Tier-0 read overlapping q[0]: blocked
+    q[2] = {&q[3], 200, 8, 1, false, false, 2, 2, false, 0};    // Tier-1 read: exceeds maxClass 0
+    q[3] = {nullptr, 300, 8, 0, false, false, 3, 3, false, 0};  // unblocked Tier-0 read
+    const SwitchSdPicked<Request> picked = switchSdPickRead(q.data(), 0);
+    EXPECT_EQ(picked.first, &q[3]);
+    EXPECT_EQ(picked.prev, &q[2]);
+    EXPECT_TRUE(picked.passed);
+    q[3].lba = 104;  // now overlaps q[0]
+    EXPECT_EQ(switchSdPickRead(q.data(), 0).first, nullptr);
 }
 
 // The ager moves replay reads only: a replay-flagged write keeps its class and the read counts stay in step.

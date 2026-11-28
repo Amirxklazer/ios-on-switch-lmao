@@ -89,7 +89,7 @@ TEST(SdCardSource, WriteCacheContract)
     EXPECT_THAT(body("IOReturn NativeSwitchBlockDevice::doSynchronize("), HasSubstr("owner->synchronize(window)"));
     EXPECT_THAT(body("IOReturn NativeSwitchBlockDevice::doSynchronizeCache()"),
                 HasSubstr("owner->synchronize(window)"));
-    EXPECT_THAT(body("IOReturn NativeSwitchBlock::synchronize("), HasSubstr("syncLocked(window)"));
+    EXPECT_THAT(body("IOReturn NativeSwitchBlock::synchronize("), HasSubstr("syncLocked(window, true, klass)"));
     EXPECT_THAT(body("IOReturn NativeSwitchBlockDevice::getWriteCacheState("), HasSubstr("owner->writeCacheEnabled()"));
     const std::string setup = body("bool NativeSwitchBlock::setup()");
     EXPECT_LT(Index(setup, "identify();"), Index(setup, "configureCache();"));

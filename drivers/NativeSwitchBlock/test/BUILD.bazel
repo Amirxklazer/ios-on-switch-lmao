@@ -124,6 +124,7 @@ host_test(
         "sd_fence_test.cpp",
         "//drivers/NativeSwitchBlock:SwitchQueue.h",
         "//drivers/NativeSwitchBlock:SwitchSdPick.h",
+        "//drivers/NativeSwitchBlock:SwitchSdWriteFence.h",
     ],
     copts = ["-O1"],
 )

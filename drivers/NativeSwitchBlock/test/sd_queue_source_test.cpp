@@ -37,10 +37,9 @@ TEST(SdQueueSource, MergeChains)
     const std::string pick = body("Request *NativeSwitchBlock::pickLocked(");
     EXPECT_THAT(pick, HasSubstr("if (merge && mergeAnywhere) {"));
     EXPECT_THAT(pick, HasSubstr("if (first->write) {"));
-    EXPECT_TRUE(Search(pick,
-                       R"(switchGatherWrites\(head, first, limit, kMaxChain, kMergeScan, &start, &sectors,\s*)"
-                       R"(inFlight,\s*inFlightCount,\s*writes\(windowOf\(first->shared\)\)\.waiters != nullptr,\s*)"
-                       R"(&bounds\))"));
+    EXPECT_TRUE(Search(pick, R"(switchGatherWrites\(head, first, limit, kMaxChain, kMergeScan, &start, &sectors,\s*)"
+                             R"(inFlight,\s*inFlightCount,\s*writes\(windowOf\(first->shared\)\)\.awaiting\(\),\s*)"
+                             R"(&bounds\))"));
     EXPECT_TRUE(Search(pick, R"(switchGatherReads\(head, first, maxSectors, kMaxChain, kMergeScan, &start, )"
                              R"(&sectors,\s*maxGap,\s*gapBudget,\s*&bounds\))"));
     // r14-sdcq: gaps only on reads while gap reads are on, within the cost model's bounds.
@@ -80,7 +79,25 @@ TEST(SdQueueSource, PickAndRaise)
     const std::string pick = body("Request *NativeSwitchBlock::pickLocked(");
     EXPECT_THAT(pick, HasSubstr("writes(windowOf(false)).awaitedBeforeNs()"));
     EXPECT_THAT(pick, HasSubstr("writes(windowOf(true)).awaitedBeforeNs()"));
-    EXPECT_THAT(pick, HasSubstr("switchSdPick(head, awaitedBeforeNs, pickNs, &pickState)"));
+    EXPECT_THAT(pick, HasSubstr("writes(windowOf(false)).awaitedBeforeNs(0)"));
+    EXPECT_THAT(pick, HasSubstr("writes(windowOf(true)).awaitedBeforeNs(0)"));
+    EXPECT_THAT(pick, HasSubstr("switchSdPick(head, awaitedBeforeNs, pickNs, &pickState, urgentBeforeNs)"));
+    const std::string syncFn = body("IOReturn NativeSwitchBlock::synchronize(");
+    EXPECT_THAT(
+        syncFn,
+        HasSubstr("if (__atomic_load_n(&pipeWaiting, __ATOMIC_ACQUIRE))\n        thread_wakeup(&workerEvent);"));
+    const std::string unmapFn = body("IOReturn NativeSwitchBlock::unmap(");
+    EXPECT_THAT(
+        unmapFn,
+        HasSubstr("if (__atomic_load_n(&pipeWaiting, __ATOMIC_ACQUIRE))\n        thread_wakeup(&workerEvent);"));
+    const std::string trimStep = body("void NativeSwitchBlock::trimStep()");
+    EXPECT_THAT(trimStep, HasSubstr("scheduleTrimSaveLocked();"));
+    EXPECT_THAT(trimStep, Not(HasSubstr("saveTrimCursor(")));
+    EXPECT_THAT(driver(), HasSubstr("kTrimQuietLitNs = 15000000000ULL"));
+    const std::string worker = body("void NativeSwitchBlock::worker(");
+    EXPECT_THAT(worker, HasSubstr("self->pickReadLocked(&sectors, &count)"));
+    EXPECT_THAT(worker, HasSubstr("self->startFlushAsyncLocked()"));
+    EXPECT_THAT(worker, HasSubstr("self->pollFlushAsyncLocked()"));
     const std::string promote = body("void NativeSwitchBlock::promote(");
     EXPECT_LT(promote.find("IOLockLock(queueLock);"), promote.find("switchSdPromote("));
     EXPECT_LT(promote.find("switchSdPromote("), promote.find("IOLockUnlock(queueLock);"));

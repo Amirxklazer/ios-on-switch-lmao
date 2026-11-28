@@ -21,15 +21,30 @@ public struct ContentView: View {
                 if stage.visible && !stage.fullScreen {
                     StageView(stage: stage).frame(height: 240)
                 }
-                List {
-                    RunHeader(suite: suite, list: suite.list)
-                    if suite.running {
-                        RunSections(list: suite.list)
-                    } else {
+                if suite.running {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            RunHeader(suite: suite, list: suite.list)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(
+                                    Color(uiColor: .secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 10)
+                                )
+                            RunSections(list: suite.list)
+                        }
+                        .padding(16)
+                        .transaction { $0.animation = nil }
+                    }
+                    .background(Color(uiColor: .systemGroupedBackground))
+                } else {
+                    List {
+                        RunHeader(suite: suite, list: suite.list)
                         bySubsystem
                     }
+                    .listStyle(.insetGrouped)
                 }
-                .listStyle(.insetGrouped)
             }
             .navigationTitle("Hardware tests")
             .toolbar {

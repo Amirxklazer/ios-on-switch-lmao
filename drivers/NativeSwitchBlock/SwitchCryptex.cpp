@@ -690,20 +690,13 @@ bool SwitchCryptexDevice::cacheHitInline(IOMemoryDescriptor *buffer, uint64_t bl
         return false;
     const uint64_t length = count * kImageBlock;
     const uint64_t start = block * kImageBlock;
-    const bool smallHit = length <= kAroundBytes;
     SwitchCacheRequest stackReq;
     bool copied = false;
-#if SWITCH_STATS_IO
-    uint64_t copyAbs = 0;
-    const uint64_t copying = smallHit ? mach_absolute_time() : 0;
-#endif
     IOLockLock(gCache.lock);
     const int hit = gCache.cache.tryHit(
-        &stackReq, static_cast<uint8_t>(index), block, static_cast<uint32_t>(count), blocks, smallHit,
-        [&](const SwitchWindow *w, uint64_t from, uint64_t to) {
-            const uint8_t *bytes = static_cast<uint8_t *>(w->bytes) + (from - w->tag) * kImageBlock;
-            return switchClientCopy(buffer, bytes, static_cast<uint32_t>((to - from) * kImageBlock), true, copypv,
-                                    static_cast<uint32_t>((from - block) * kImageBlock));
+        &stackReq, static_cast<uint8_t>(index), block, static_cast<uint32_t>(count), blocks, false,
+        [](const SwitchWindow *, uint64_t, uint64_t) {
+            return false;
         },
         &copied);
     if (!hit)
@@ -711,23 +704,16 @@ bool SwitchCryptexDevice::cacheHitInline(IOMemoryDescriptor *buffer, uint64_t bl
     IOLockUnlock(gCache.lock);
     if (!hit)
         return false;
-    if (hit == 2) {
 #if SWITCH_STATS_IO
-        const uint64_t t0 = mach_absolute_time();
+    const uint64_t t0 = mach_absolute_time();
 #endif
-        copied = copyOutRange(buffer, start, length, stackReq);
+    copied = copyOutRange(buffer, start, length, stackReq);
 #if SWITCH_STATS_IO
-        copyAbs = mach_absolute_time() - t0;
+    const uint64_t copyAbs = mach_absolute_time() - t0;
 #endif
-        IOLockLock(gCache.lock);
-        gCache.cache.release(&stackReq, copied);
-        IOLockUnlock(gCache.lock);
-    }
-#if SWITCH_STATS_IO
-    else {
-        copyAbs = mach_absolute_time() - copying;
-    }
-#endif
+    IOLockLock(gCache.lock);
+    gCache.cache.release(&stackReq, copied);
+    IOLockUnlock(gCache.lock);
     reportDirect(length, 0);
     const IOReturn status = copied ? kIOReturnSuccess : kIOReturnIOError;
 #if SWITCH_STATS_IO

@@ -37,12 +37,21 @@ template <typename Request> struct SwitchSdPicked {
     bool starved;   // the head went first because it had been passed over for too long
 };
 
-template <typename Request> inline unsigned switchSdRank(const Request *r, const uint64_t awaitedBeforeNs[2])
+template <typename Request>
+inline unsigned switchSdRank(const Request *r, const uint64_t awaitedBeforeNs[2],
+                             const uint64_t urgentBeforeNs[2] = nullptr)
 {
     if (!r->write)
         return 2u * r->klass;
-    const uint64_t awaited = awaitedBeforeNs[r->shared ? 1 : 0];
-    return awaited && r->queuedNs <= awaited ? 0u : 2u * r->klass + 1u;
+    const unsigned window = r->shared ? 1u : 0u;
+    const uint64_t awaited = awaitedBeforeNs[window];
+    if (awaited && r->queuedNs <= awaited) {
+        // Tier-2/3 background writes never jump to rank 0 ahead of Tier-0 interactive reads unless an awaited Tier-0/1
+        // write behind them lends its rank through switchSdBlocker; non-Tier-0 sync barriers cap all writes at rank 1.
+        const bool urgent = urgentBeforeNs ? (urgentBeforeNs[window] && r->queuedNs <= urgentBeforeNs[window]) : true;
+        return urgent && r->klass <= 1u ? 0u : 1u;
+    }
+    return 2u * r->klass + 1u;
 }
 
 // The oldest request older than `r` that `r` may not pass (and its predecessor), or nullptr. A read may not pass a
@@ -68,14 +77,14 @@ constexpr unsigned kSwitchSdLendHops = 4;
 // tier-3 write it overlaps, or a write a synchronize waits for behind older writes, does not wait for the share turn.
 template <typename Request>
 inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaitedBeforeNs[2], uint64_t now,
-                                            SwitchSdPickState *state)
+                                            SwitchSdPickState *state, const uint64_t urgentBeforeNs[2] = nullptr)
 {
     Request *first = head;
     Request *prev = nullptr;
-    unsigned firstRank = switchSdRank(head, awaitedBeforeNs);
+    unsigned firstRank = switchSdRank(head, awaitedBeforeNs, urgentBeforeNs);
     for (Request *before = head, *candidate = head->next; candidate && firstRank;
          before = candidate, candidate = candidate->next) {
-        const unsigned rank = switchSdRank(candidate, awaitedBeforeNs);
+        const unsigned rank = switchSdRank(candidate, awaitedBeforeNs, urgentBeforeNs);
         if (rank >= firstRank)
             continue;
         Request *go = candidate;
@@ -104,6 +113,28 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
     }
     ++state->passes;
     return {first, prev, true, false};
+}
+
+// Picks the oldest unblocked read with klass <= maxClass (lowest klass first), preserving RAW ordering against older
+// queued writes. Used while an async CMD49 cache flush waits on CMD48 read-back so Tier-0 reads never stall behind it.
+template <typename Request> inline SwitchSdPicked<Request> switchSdPickRead(Request *head, uint8_t maxClass = 0)
+{
+    Request *best = nullptr;
+    Request *bestPrev = nullptr;
+    uint8_t bestClass = static_cast<uint8_t>(maxClass + 1u);
+    for (Request *before = nullptr, *r = head; r; before = r, r = r->next) {
+        if (r->write || r->klass > maxClass || r->klass >= bestClass)
+            continue;
+        Request *blockerPrev = nullptr;
+        if (switchSdBlocker(head, r, &blockerPrev))
+            continue;
+        best = r;
+        bestPrev = before;
+        bestClass = r->klass;
+        if (bestClass == 0)
+            break;
+    }
+    return {best, bestPrev, best != nullptr && best != head, false};
 }
 
 // The boot replay's reads (the kernel's prefetch thread, kernel/switch/vm/prefetch.c) are tier 0 by policy but read

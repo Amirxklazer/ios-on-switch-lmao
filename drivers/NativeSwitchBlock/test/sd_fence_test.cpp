@@ -9,6 +9,7 @@
 #include <random>
 #include <vector>
 
+#include "../SwitchSdWriteFence.h"
 #include "sd_pick_model.h"
 
 using namespace sdmodel;
@@ -100,16 +101,16 @@ TEST(SdFence, ASynchronizeThatBeginsOverAChainAlreadyPicked)
     EXPECT_EQ(result.syncsEnded, 1u);
 }
 
-// A synchronize's five tier-1 writes complete within a few milliseconds, but its thread takes 150 ms to run again and
-// leave the fence (a CPU storm). A tier-2 bulk writer keeps writing 64 KiB every millisecond, in places that do not
+// A synchronize's five tier-0 writes complete within a few milliseconds, but its thread takes 150 ms to run again and
+// leave the fence (a CPU storm). A tier-1 bulk writer keeps writing 64 KiB every millisecond, in places that do not
 // merge, and the UI takes 10 faults. Those bulk writes came after the synchronize began, so it does not count them and
-// they keep tier 2; ranked with tier 0 while any synchronize waits, as before, the UI's reads queued behind them all.
+// they keep tier 1; ranked with tier 0 while any synchronize waits, as before, the UI's reads queued behind them all.
 TEST(SdFence, WritesQueuedAfterASynchronizeKeepTheirTier)
 {
-    std::vector<Arrival> background = scattered(5, 4 * kMs, 8, 1, true, 21);
+    std::vector<Arrival> background = scattered(5, 4 * kMs, 8, 0, true, 21);
     for (int i = 0; i < 100; ++i) {
         background.push_back(
-            {6 * kMs + static_cast<uint64_t>(i) * kMs, 50000000 + static_cast<uint64_t>(i) * 4096, 128, 2, true});
+            {6 * kMs + static_cast<uint64_t>(i) * kMs, 50000000 + static_cast<uint64_t>(i) * 4096, 128, 1, true});
     }
     Result results[2];
     for (bool everyWrite : {true, false}) {
@@ -123,9 +124,52 @@ TEST(SdFence, WritesQueuedAfterASynchronizeKeepTheirTier)
         EXPECT_TRUE(result.fenced);
         EXPECT_EQ(result.syncsEnded, 1u);
     }
-    std::printf("bulk writes after a synchronize: UI 10 faults %.1f -> %.1f ms, worst tier-1 write %.1f -> %.1f ms\n",
-                results[0].uiTotalNs / 1e6, results[1].uiTotalNs / 1e6, results[0].worstByClass[1] / 1e6,
-                results[1].worstByClass[1] / 1e6);
+    std::printf("bulk writes after a synchronize: UI 10 faults %.1f -> %.1f ms, worst tier-0 write %.1f -> %.1f ms\n",
+                results[0].uiTotalNs / 1e6, results[1].uiTotalNs / 1e6, results[0].worstByClass[0] / 1e6,
+                results[1].worstByClass[0] / 1e6);
     EXPECT_LT(results[1].uiTotalNs * 2, results[0].uiTotalNs);
-    EXPECT_LE(results[1].worstByClass[1], results[0].worstByClass[1]);
+    EXPECT_LE(results[1].worstByClass[0], results[0].worstByClass[0]);
+}
+
+// Even when pre-barrier tier-2/3 bulk writes are awaited by an active synchronize, they cap at rank 1 and never stall
+// Tier-0 UI faults behind them.
+TEST(SdFence, PreBarrierBackgroundWritesNeverBlockUiReads)
+{
+    std::vector<Arrival> background;
+    for (int i = 0; i < 60; ++i) {
+        background.push_back({static_cast<uint64_t>(i) * 200 * kUs, 50000000 + static_cast<uint64_t>(i) * 4096, 128,
+                              static_cast<uint8_t>(2 + (i & 1)), true});
+    }
+    Card withSync(Rule::kNew, background, 10, 10 * kMs, true);
+    Card withoutSync(Rule::kNew, background, 10, 10 * kMs, false);
+    const Result synced = withSync.run();
+    const Result plain = withoutSync.run();
+    EXPECT_TRUE(synced.ordered);
+    EXPECT_TRUE(synced.intact);
+    EXPECT_LE(synced.uiTotalNs, plain.uiTotalNs * 12 / 10);
+}
+
+TEST(SdFence, WriteFenceReleasesOnceTargetCompletesAndTracksBarrierClass)
+{
+    SwitchSdWriteFence fence;
+    fence.submitted = 5;
+    SwitchSdWriteFence::Barrier bg{}, urgent{};
+    fence.begin(bg, 100, 3);
+    EXPECT_TRUE(fence.awaiting());
+    EXPECT_EQ(fence.awaitedBeforeNs(), 100u);
+    EXPECT_EQ(fence.awaitedBeforeNs(0), 0u);
+
+    fence.submitted = 8;
+    fence.begin(urgent, 200, 0);
+    EXPECT_EQ(fence.awaitedBeforeNs(), 200u);
+    EXPECT_EQ(fence.awaitedBeforeNs(0), 200u);
+
+    // Completing all 8 writes clears awaiting() and awaitedBeforeNs() even before woken threads call end().
+    fence.finish(8, false);
+    EXPECT_FALSE(fence.awaiting());
+    EXPECT_EQ(fence.awaitedBeforeNs(), 0u);
+    EXPECT_EQ(fence.awaitedBeforeNs(0), 0u);
+
+    fence.end(urgent, false);
+    fence.end(bg, false);
 }

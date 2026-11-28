@@ -33,8 +33,8 @@ std::string body(const char *signature)
 TEST(CryptexSource, ReadsGoToTheCardWithoutACopy)
 {
     const std::string read = body("IOReturn SwitchCryptexDevice::doAsyncReadWrite(");
-    EXPECT_THAT(read,
-                HasSubstr("if (cacheHitInline(buffer, block, count, completion, &p))\n        return kIOReturnSuccess;"));
+    EXPECT_THAT(
+        read, HasSubstr("if (cacheHitInline(buffer, block, count, completion, &p))\n        return kIOReturnSuccess;"));
     EXPECT_LT(read.find("cacheHitInline("), read.find("takePending()"));
     EXPECT_THAT(read,
                 HasSubstr("if (cacheRead(p, buffer, block, count, cachePriority))\n        return kIOReturnSuccess;"));
@@ -51,6 +51,9 @@ TEST(CryptexSource, ReadsGoToTheCardWithoutACopy)
     EXPECT_THAT(hit, HasSubstr("gCache.cache.tryHit("));
     EXPECT_THAT(hit, Not(HasSubstr("takePending")));
     EXPECT_THAT(hit, Not(HasSubstr("thread_call_enter")));
+    EXPECT_THAT(hit, Not(HasSubstr("switchClientCopy")));
+    EXPECT_LT(hit.find("IOLockUnlock(gCache.lock);"), hit.find("copyOutRange("));
+    EXPECT_LT(hit.find("copyOutRange("), hit.find("gCache.cache.release(&stackReq, copied);"));
     EXPECT_LT(hit.find("IOLockUnlock(gCache.lock);"), hit.find("completion->action("));
     const std::string done = body("void pieceDone(void *, void *parameter, IOReturn status, UInt64 actualByteCount)");
     EXPECT_THAT(done, HasSubstr("thread_call_enter(p->call);"));
