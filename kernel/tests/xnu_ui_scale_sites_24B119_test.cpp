@@ -386,11 +386,12 @@ TEST(XnuUiScaleSites24B119, FolderPrefetchBudgetMatchesStockCellCountOnThreeByFi
     EXPECT_EQ(Word(edit.stock + 4) >> 26, 0x25u);  // bl objc_msgSend$listGridSize
     EXPECT_EQ(Word(edit.stock + 8), 0x2a0003e0u);  // mov w0, w0
     EXPECT_EQ(Word(edit.stock + 12) >> 26, 0x25u);
-    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 12), Word(edit.stock + 12)), 0x1c5e5a8e4u);  // _SBHIconGridSizeGetArea
-    EXPECT_EQ(Word(edit.stock + 16), 0x531f7814u);                                             // lsl w20, w0, #1
-    EXPECT_EQ(Word(edit.stock + 20) >> 26, 0x25u);                                             // bl objc_release
-    EXPECT_EQ(Word(edit.stock + 24), 0xaa1403e0u);                                             // mov x0, x20
-    EXPECT_EQ(Word(edit.patched), 0x531e7414u);                                                // lsl w20, w0, #2
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 12), Word(edit.stock + 12)),
+              0x1c5e5a8e4u);                        // _SBHIconGridSizeGetArea
+    EXPECT_EQ(Word(edit.stock + 16), 0x531f7814u);  // lsl w20, w0, #1
+    EXPECT_EQ(Word(edit.stock + 20) >> 26, 0x25u);  // bl objc_release
+    EXPECT_EQ(Word(edit.stock + 24), 0xaa1403e0u);  // mov x0, x20
+    EXPECT_EQ(Word(edit.patched), 0x531e7414u);     // lsl w20, w0, #2
 
     const unsigned stock_area = static_cast<unsigned>(grid->edit[0].stock[0]) * grid->edit[0].stock[1];
     const unsigned patched_area = static_cast<unsigned>(grid->edit[0].patched[0]) * grid->edit[0].patched[1];

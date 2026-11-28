@@ -241,7 +241,8 @@ private:
 #endif
 #if SWITCH_METAL_DIAGNOSTICS
     void logInProcessCa(const Ask &a, const CacheKey &k, RecordCache::Found found);
-    gm20b::UnfairMutex inProcessCaLock_;  // debug-only miss path: serializes once-per-label deduplication across threads
+    gm20b::UnfairMutex
+        inProcessCaLock_;  // debug-only miss path: serializes once-per-label deduplication across threads
     std::set<std::string> inProcessCaSeen_;
 #endif
 };

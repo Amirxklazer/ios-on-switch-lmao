@@ -251,8 +251,8 @@ TEST(GM20BPoolPolicySource, CompressibleBosArePoolChunksNoTaskMaps)
 
 TEST(GM20BPoolPolicySource, SmmuCompressibleLimitsStayBounded)
 {
-	EXPECT_TRUE(clientCode().has(
-		"constexpr tgm_pool::SmmuCompLimits kSmmuCompLimits = {256ULL << 20, 96ULL << 20, 64ULL << 20};"));
+	EXPECT_TRUE(clientCode().has("constexpr tgm_pool::SmmuCompLimits kSmmuCompLimits = {256ULL "
+				     "<< 20, 96ULL << 20, 64ULL << 20};"));
 }
 
 TEST(GM20BPoolScrubSource, NoCpuClearOfTheReservedPool)
@@ -1141,10 +1141,11 @@ TEST(GM20BSchedSource, HooksGoWhereTheFifosOneinitReadsThem)
 // Submissions never emit per-push profiling WFI stamps.
 TEST(GM20BPushScanSource, SubmissionsEmitNoPerPushProfilingStamps)
 {
-	EXPECT_FALSE(Block(gpu(), "static void chan_submission_room(")
-			     .has("switch_gpu_prof_stamped("));
-	EXPECT_FALSE(Block(gpu(), "static inline __attribute__((always_inline)) void chan_job_entry(")
-			     .has("prof_cls"));
+	EXPECT_FALSE(
+		Block(gpu(), "static void chan_submission_room(").has("switch_gpu_prof_stamped("));
+	EXPECT_FALSE(
+		Block(gpu(), "static inline __attribute__((always_inline)) void chan_job_entry(")
+			.has("prof_cls"));
 	EXPECT_FALSE(gpuCode().has("gpuprof cost"));
 }
 
@@ -1709,7 +1710,8 @@ TEST(GM20BVmSource, MappingSerializesPerAddressSpaceWithSuspendAdmission)
 	}
 	const CodeText memory = Block(gpu(), "static int mem_new(");
 	EXPECT_TRUE(memory.before("tgm_gate_enter();", "mutex_lock(&tgm_gpu.mem_lock);"));
-	EXPECT_TRUE(memory.before("mem_prepare_big_views(mem);", "mutex_unlock(&tgm_gpu.mem_lock);"));
+	EXPECT_TRUE(
+		memory.before("mem_prepare_big_views(mem);", "mutex_unlock(&tgm_gpu.mem_lock);"));
 	EXPECT_FALSE(memory.has("gpu_lock();"));
 	EXPECT_TRUE(Block(gpu(), "void tgm_mem_del(").has("mutex_lock(&tgm_gpu.mem_lock);"));
 	EXPECT_FALSE(Block(gpu(), "void tgm_mem_del(").has("gpu_lock();"));
@@ -2207,8 +2209,8 @@ TEST(GM20BInstmemBatchSource, HardwareHandoffsSyncAndFlushInstobjLtcState)
 {
 	const CodeText grctx = Block(SourceText("../nouveau/nvkm/engine/gr/ctxgf100.c"),
 				     "gf100_grctx_generate(struct gf100_gr *gr,");
-	EXPECT_TRUE(grctx.before("nvkm_instobj_batch_pause(device);",
-				 "gf100_gr_fecs_bind_pointer("));
+	EXPECT_TRUE(
+		grctx.before("nvkm_instobj_batch_pause(device);", "gf100_gr_fecs_bind_pointer("));
 	EXPECT_TRUE(grctx.before("nvkm_memory_unref(&data);",
 				 "nvkm_instobj_batch_resume(device, batch_depth);"));
 
@@ -2238,8 +2240,7 @@ TEST(GM20BInstmemBatchSource, HardwareHandoffsSyncAndFlushInstobjLtcState)
 
 	const CodeText preempt =
 		Block(fifoChan, "nvkm_chan_preempt_locked(struct nvkm_chan *chan, bool wait)");
-	EXPECT_TRUE(preempt.before("chan->func->preempt(chan);",
-				   "nvkm_instobj_batch_mark_dirty("));
+	EXPECT_TRUE(preempt.before("chan->func->preempt(chan);", "nvkm_instobj_batch_mark_dirty("));
 
 	const CodeText instNew = Block(SourceText("../nouveau/nvkm/subdev/instmem/base.c"),
 				       "nvkm_instobj_new(struct nvkm_instmem *imem,");

@@ -514,6 +514,7 @@ bool lockedDeferred(tgm_coh *c, uint32_t index, uint32_t id, uint32_t options)
 	tgm_coh_undefer(c);
 	return true;
 }
+
 bool tryUntileRequested(tgm_coh *c, uint32_t options)
 {
 	tgm_relayout_writer writers[TGM_RELAYOUT_MAX_WAITS];

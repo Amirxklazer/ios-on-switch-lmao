@@ -281,7 +281,8 @@ TEST(SwitchGpuUseCacheSource, SubmitJobChecksGenerationsAndRecomputesScanoutWrit
 	EXPECT_TRUE(job.has("SwitchGpuRefusal::StaleUses, kIOReturnNotReady"));
 	EXPECT_TRUE(job.has("scanoutWrites |= switch_gpu_backing_scanned(job.writes[i].backing) "
 			    "!= 0;"));
-	EXPECT_TRUE(job.has("usesHostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;"));
+	EXPECT_TRUE(
+		job.has("usesHostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;"));
 	EXPECT_TRUE(job.has("hostWritten |= usesHostWritten;"));
 	EXPECT_TRUE(job.has("if (!sameUses && !nativeReads) { job.useCache.save("));
 	EXPECT_TRUE(job.has("unlockedWrites, usesHostWritten);"));

@@ -81,6 +81,7 @@ TEST(SwitchRelbufInfo, ClientLifecyclePortReplacementEnableDisableAndDetach)
         uint64_t ref;
         void *task;
     };
+
     std::vector<Sent> sent;
     const auto collect = [&] {
         sent.clear();

@@ -653,8 +653,8 @@ void appendUse(SurfaceList &list, const TegraGM20BAbiSurfaceUse &use)
 {
     if (use.access & TegraGM20BSurfaceGpuAddress) {
         const uint64_t bytes = (use.access & TegraGM20BSurfaceRange) && use.reserved ? uint64_t(use.reserved) : 1u;
-        const uint32_t meta = use.access & ~(TegraGM20BSurfaceGpuAddress | TegraGM20BSurfaceRead |
-                                             TegraGM20BSurfaceWrite);
+        const uint32_t meta =
+            use.access & ~(TegraGM20BSurfaceGpuAddress | TegraGM20BSurfaceRead | TegraGM20BSurfaceWrite);
         list.addAddress(use.handle, bytes, (use.access & TegraGM20BSurfaceWrite) != 0, meta);
     } else {
         list.addAccess(use.handle, use.access);
@@ -686,8 +686,7 @@ bool submitInSet(Kernel &k, ResourceSet &set, SetView &view, bool named, KernelJ
                 if (!m)
                     continue;
                 hasMemberUse = true;
-                if ((u.access & TegraGM20BSurfaceWrite) &&
-                    !(view.handleAccess(m->handle) & TegraGM20BSurfaceWrite)) {
+                if ((u.access & TegraGM20BSurfaceWrite) && !(view.handleAccess(m->handle) & TegraGM20BSurfaceWrite)) {
                     promoteHandle = m->handle;
                     break;
                 }
@@ -703,8 +702,8 @@ bool submitInSet(Kernel &k, ResourceSet &set, SetView &view, bool named, KernelJ
                     *result = kIOReturnBadArgument;
                 return false;
             }
-            const bool needsRebuild = hasBaseUses || hasMemberUse || !view.outside.empty() ||
-                                      (recorded && view.removals != removals);
+            const bool needsRebuild =
+                hasBaseUses || hasMemberUse || !view.outside.empty() || (recorded && view.removals != removals);
             if (needsRebuild) {
                 if (!hasBaseUses) {
                     if (!uses->valid()) {
