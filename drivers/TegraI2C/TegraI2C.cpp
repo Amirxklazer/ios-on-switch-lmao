@@ -341,8 +341,8 @@ void serviceFifo(Bus &b)
             uint32_t word = 0;
             const size_t n = b.len - b.done < 4 ? b.len - b.done : 4;
             memcpy(&word, b.tx + b.done, n);
-            w32(b.regs, TX_FIFO, word);
             b.done += n;
+            w32(b.regs, TX_FIFO, word);
         }
     }
 }
@@ -694,12 +694,14 @@ int bringUp(unsigned bus, Bus &b)
     return configure(bus, b);
 }
 
-// Avoids FIFO_FLUSH + INT_STATUS MMIO polls between consecutive clean transfers: the previous transfer's ISR already
-// acked INT_STATUS and masked INT_MASK, and both FIFOs are empty. Caller holds b.lock.
+// Avoids FIFO_FLUSH + FIFO_STATUS MMIO polls between consecutive clean transfers: the previous transfer's ISR already
+// masked INT_MASK and both FIFOs are empty; one posted W1C write clears any late-latched status bits. Caller holds b.lock.
 bool ensureFifosClean(Bus &b)
 {
-    if (b.fifoClean)
+    if (b.fifoClean) {
+        w32(b.regs, INT_STATUS, INT_NO_ACK | INT_ARB_LOST | INT_PACKET_DONE | INT_ALL_PACKETS_DONE);
         return true;
+    }
     w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
     w32(b.regs, FIFO_CONTROL, FIFO_TX_TRIG_8 | FIFO_FLUSH);
     if (!waitClear(b, FIFO_CONTROL, FIFO_FLUSH, 2000)) {
@@ -710,7 +712,7 @@ bool ensureFifosClean(Bus &b)
     return true;
 }
 
-// Flush the FIFOs if needed, then queue one packet: header and, for a write, as much payload as fits.
+// Flush the FIFOs if needed, then queue one packet (polled path: interrupts masked).
 int startPacket(Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t len, bool repeatStart)
 {
     if (!ensureFifosClean(b))
@@ -729,14 +731,22 @@ int startPacket(Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t le
     return TEGRA_I2C_OK;
 }
 
-// One packet: queue it, unmask the controller's interrupts and sleep until the filter reports the outcome. Reads that
-// fit the 32-byte RX FIFO leave INT_RX_REQ masked on every bus and are drained here after completion.
+// One packet: publish transfer state before queuing TX_FIFO (HDR_IE can raise INT_PACKET_DONE immediately on the
+// final TX_FIFO write), then sleep until the filter reports the outcome. Reads that fit the 32-byte RX FIFO leave
+// INT_RX_REQ masked on every bus and are drained here after completion.
 int packet(unsigned bus, Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t len, bool repeatStart)
 {
     b.dmaActive = false;
-    int result = startPacket(b, addr, out, in, len, repeatStart);
+    int result = ensureFifosClean(b) ? TEGRA_I2C_OK : TEGRA_I2C_ETIMEDOUT;
     if (result == TEGRA_I2C_OK) {
         const bool drainAtEnd = (in != nullptr) && (len + 3) / 4 <= kFifoWords;
+        constexpr size_t kInitialTxMax = (kFifoWords - 3) * 4;
+        const size_t initialTx = out ? (len < kInitialTxMax ? len : kInitialTxMax) : 0;
+        b.tx = out;
+        b.rx = in;
+        b.len = len;
+        b.done = initialTx;
+        b.overflow = false;
         b.addr = addr;
         b.busClear = false;
         b.drainByCaller = drainAtEnd;
@@ -744,7 +754,7 @@ int packet(unsigned bus, Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, 
         uint32_t fifoRequest = 0;
         if (in) {
             fifoRequest = drainAtEnd ? 0 : INT_RX_REQ;
-        } else if (b.done < b.len) {
+        } else if (initialTx < len) {
             fifoRequest = INT_TX_REQ;
         }
         b.intMask = INT_NO_ACK | INT_ARB_LOST | INT_PACKET_DONE | fifoRequest;
@@ -752,7 +762,24 @@ int packet(unsigned bus, Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, 
 #ifndef TEGRA_I2C_HOST_MODEL
         __asm__ volatile("dmb oshst" ::: "memory");
 #endif
-        w32(b.regs, INT_MASK, b.intMask);
+        const bool maskAfterFill = (fifoRequest == INT_TX_REQ);
+        if (maskAfterFill)
+            disableIrq(b);
+        else
+            w32(b.regs, INT_MASK, b.intMask);
+        w32(b.regs, TX_FIFO, PKT0_I2C);
+        w32(b.regs, TX_FIFO, static_cast<uint32_t>(len) - 1);
+        w32(b.regs, TX_FIFO,
+            HDR_IE | (repeatStart ? HDR_REPEAT_START : 0) | (in ? HDR_READ : 0) | (static_cast<uint32_t>(addr) << 1));
+        for (size_t at = 0; at < initialTx; at += 4) {
+            uint32_t word = 0;
+            memcpy(&word, out + at, initialTx - at < 4 ? initialTx - at : 4);
+            w32(b.regs, TX_FIFO, word);
+        }
+        if (maskAfterFill) {
+            w32(b.regs, INT_MASK, b.intMask);
+            enableIrq(b);
+        }
         result = sleepForAction(bus, b, 5000 + static_cast<uint64_t>(len + 2) * 18 * 1000000 / b.hz);
         if (result == TEGRA_I2C_OK && drainAtEnd)
             result = drainRxFifo(b);

@@ -74,6 +74,11 @@ TEST(TegraI2CSource, FilterOnlyIsrWithoutIrqLockOrDmaDoneSource)
     ASSERT_FALSE(packet.empty());
     EXPECT_NE(packet.find("const bool drainAtEnd = (in != nullptr) && (len + 3) / 4 <= kFifoWords;"),
               std::string::npos);
+    const size_t packetState = packet.find("__atomic_store_n(&b.state, kStateActive | kStateNeedPacket");
+    const size_t packetFifo = packet.find("w32(b.regs, TX_FIFO, PKT0_I2C);");
+    ASSERT_NE(packetState, std::string::npos);
+    ASSERT_NE(packetFifo, std::string::npos);
+    EXPECT_LT(packetState, packetFifo);
     const size_t packetWait = packet.find("sleepForAction(");
     ASSERT_NE(packetWait, std::string::npos);
     EXPECT_EQ(packet.find("w32(b.regs, INT_STATUS,", packetWait), std::string::npos);
