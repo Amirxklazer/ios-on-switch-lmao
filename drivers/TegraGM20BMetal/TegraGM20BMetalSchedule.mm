@@ -632,9 +632,12 @@ static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit)
     if (ordered && cb->_before && !cb->_before->_scheduledTurn.ran())
         return false;
     // Non-presenting IOSurface writers wait for kernel submission before waitUntilScheduled returns so an immediate
-    // IOSurfaceLock sees the write; IOSurface-backed drawables arm a kernel writer promise and present at scheduled
-    // time, while non-IOSurface drawables defer to completion via deferPresent.
+    // IOSurfaceLock sees the write. Scheduled-time IOSurface drawables defer promise creation from the committing
+    // thread until gm20b.submit reaches queueHead (right before SubmitJob), avoiding handing an unfulfilled promise to
+    // backboardd while gm20b.submit is asleep or queued behind UI-QoS CPU contention.
     const bool hasScheduledPresents = cb->_hasScheduledPresents.load(std::memory_order_acquire);
+    if (atCommit && hasScheduledPresents)
+        return false;
     if (hasScheduledPresents || !cb->_presents.load(std::memory_order_acquire)) {
         static thread_local std::vector<uint64_t> handles;
         earlyWrittenSurfaces(cb, handles);

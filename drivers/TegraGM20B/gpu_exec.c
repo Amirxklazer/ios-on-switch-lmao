@@ -494,6 +494,28 @@ static int backing_dependency(struct tgm_chan *chan, const struct switch_gpu_bac
 			  lower_32_bits(va), SEMAPHOREC, (u32)token->value, SEMAPHORED,
 			  NVDEF(NV906F, SEMAPHORED, OPERATION, ACQ_GEQ) |
 				  NVDEF(NV906F, SEMAPHORED, ACQUIRE_SWITCH, ENABLED));
+		if (chan->high) {
+			const u32 slot = (u32)(token->queue / TGM_FENCE_SLOT);
+			u32 word;
+
+			for (word = 0; word < SWITCH_GPU_LIVE_SLOTS / 64u; ++word) {
+				u64 bits = __atomic_load_n(&tgm_live_dir.live_mask[word],
+							   __ATOMIC_ACQUIRE);
+
+				while (bits) {
+					const u32 chid = word * 64u + (u32)__builtin_ctzll(bits);
+					struct switch_gpu_live_info source;
+
+					bits &= bits - 1u;
+					if (chid != chan->chid &&
+					    switch_gpu_live_dir_read_entry(&tgm_live_dir, chid,
+									   &source) &&
+					    source.fence_offset < TGM_FENCE_BYTES &&
+					    source.fence_offset / TGM_FENCE_SLOT == slot)
+						tgm_hold_need(tgm_gpu.device, source.chid);
+				}
+			}
+		}
 	} else if (token->engine == SWITCH_GPU_ENGINE_VIC ||
 		   token->engine == SWITCH_GPU_ENGINE_NVDEC ||
 		   token->engine == SWITCH_GPU_ENGINE_DISPLAY ||
