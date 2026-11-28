@@ -66,6 +66,9 @@ gk104_chan_bind_inst(struct nvkm_chan *chan)
 {
 	struct nvkm_device *device = chan->cgrp->runl->fifo->engine.subdev.device;
 
+	if (chan->inst && chan->inst->memory)
+		chan->inst->memory->switch_wo = false;
+	nvkm_instobj_batch_sync(device);
 	nvkm_wr32(device, 0x800000 + (chan->id * 8), 0x80000000 | chan->inst->addr >> 12);
 }
 
@@ -75,8 +78,6 @@ gk104_chan_bind(struct nvkm_chan *chan)
 	struct nvkm_runl *runl = chan->cgrp->runl;
 	struct nvkm_device *device = runl->fifo->engine.subdev.device;
 
-	if (chan->inst && chan->inst->memory)
-		chan->inst->memory->switch_wo = false;
 	nvkm_mask(device, 0x800004 + (chan->id * 8), 0x000f0000, runl->id << 16);
 	gk104_chan_bind_inst(chan);
 }

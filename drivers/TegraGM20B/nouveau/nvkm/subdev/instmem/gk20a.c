@@ -304,6 +304,87 @@ nvkm_instobj_batch_sync(struct nvkm_device *device)
 	nvkm_instobj_batch_flush(device, pending);
 }
 
+unsigned
+nvkm_instobj_batch_pause(struct nvkm_device *device)
+{
+	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	u64 tid;
+	unsigned long flags;
+	unsigned depth = 0, pending = 0;
+	int i;
+
+	if (!imem)
+		return 0;
+	tid = nvxnu_current_thread();
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			depth = imem->switch_batch[i].depth;
+			pending = imem->switch_batch[i].pending;
+			imem->switch_batch[i].depth = 0;
+			imem->switch_batch[i].thread = 0;
+			imem->switch_batch[i].flushed = 0;
+			imem->switch_batch[i].pending = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+	nvkm_instobj_batch_flush(device, pending);
+	return depth;
+}
+
+void
+nvkm_instobj_batch_resume(struct nvkm_device *device, unsigned depth)
+{
+	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	u64 tid;
+	unsigned long flags;
+	int i, empty = -1;
+
+	if (!imem || !depth)
+		return;
+	tid = nvxnu_current_thread();
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			imem->switch_batch[i].depth += depth;
+			imem->switch_batch[i].flushed = 0;
+			spin_unlock_irqrestore(&imem->lock, flags);
+			return;
+		}
+		if (!imem->switch_batch[i].depth && empty < 0)
+			empty = i;
+	}
+	if (empty >= 0) {
+		imem->switch_batch[empty].thread = tid;
+		imem->switch_batch[empty].depth = depth;
+		imem->switch_batch[empty].flushed = 0;
+		imem->switch_batch[empty].pending = 0;
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+}
+
+void
+nvkm_instobj_batch_mark_dirty(struct nvkm_device *device)
+{
+	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	u64 tid;
+	unsigned long flags;
+	int i;
+
+	if (!imem)
+		return;
+	tid = nvxnu_current_thread();
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			imem->switch_batch[i].flushed = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+}
+
 static void __iomem *
 gk20a_instobj_acquire_dma(struct nvkm_memory *memory)
 {
@@ -452,10 +533,18 @@ gk20a_instobj_dtor_dma(struct nvkm_memory *memory)
 {
 	struct gk20a_instobj_dma *node = gk20a_instobj_dma(memory);
 	struct gk20a_instmem *imem = node->base.imem;
-	struct device *dev = imem->base.subdev.device->dev;
+	struct nvkm_device *device = imem->base.subdev.device;
+	struct device *dev = device->dev;
 
 	if (unlikely(!node->base.vaddr))
 		goto out;
+
+	/* Flush GPU-written L2 lines before returning pages to the DMA pool so a
+	 * later write-only allocation (such as a zero=false page table) cannot
+	 * inherit dirty cache lines from a dead instance block or GR context. */
+	if (!memory->switch_page_table && !memory->switch_wo &&
+	    device->ltc && !imem->base.suspend)
+		nvkm_ltc_invalidate(device->ltc);
 
 	dma_free_attrs(dev, (u64)node->base.mn->length << PAGE_SHIFT,
 		       node->base.vaddr, node->handle, imem->attrs);

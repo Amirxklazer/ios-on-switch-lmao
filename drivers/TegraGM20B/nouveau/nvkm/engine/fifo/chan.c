@@ -28,6 +28,7 @@
 #include "priv.h"
 
 #include <core/ramht.h>
+#include <subdev/instmem.h>
 #include <subdev/mmu.h>
 #include <engine/dma.h>
 
@@ -60,6 +61,7 @@ nvkm_chan_cctx_bind(struct nvkm_chan *chan, struct nvkm_engn *engn, struct nvkm_
 
 	/* Update context pointer. */
 	engn->func->bind(engn, cctx, chan);
+	nvkm_instobj_batch_sync(runl->fifo->engine.subdev.device);
 
 	/* Resume normal operation. */
 	if (cgrp->hw)
@@ -136,13 +138,14 @@ int
 nvkm_chan_preempt_locked(struct nvkm_chan *chan, bool wait)
 {
 	struct nvkm_runl *runl = chan->cgrp->runl;
+	int ret = 0;
 
 	CHAN_TRACE(chan, "preempt");
 	chan->func->preempt(chan);
-	if (!wait)
-		return 0;
-
-	return nvkm_runl_preempt_wait(runl);
+	if (wait)
+		ret = nvkm_runl_preempt_wait(runl);
+	nvkm_instobj_batch_mark_dirty(runl->fifo->engine.subdev.device);
+	return ret;
 }
 
 int
@@ -251,6 +254,7 @@ nvkm_chan_block(struct nvkm_chan *chan)
 void
 nvkm_chan_allow(struct nvkm_chan *chan)
 {
+	nvkm_instobj_batch_sync(chan->cgrp->runl->fifo->engine.subdev.device);
 	spin_lock_irq(&chan->lock);
 	CHAN_TRACE(chan, "allow %d", atomic_read(&chan->blocked));
 	if (atomic_dec_and_test(&chan->blocked))

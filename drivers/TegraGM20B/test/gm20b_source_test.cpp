@@ -2193,3 +2193,53 @@ TEST(GM20BChannelLockSource, ChannelLifecycleAndPriorityStayOffConnectionLock)
 	const CodeText cut = Block(client(), "IOReturn AGXDeviceUserClient::cutOverlaps(");
 	EXPECT_TRUE(cut.has("if (now && replace)"));
 }
+
+// Batched instobj LTC deferral must synchronize before every hardware handoff (FECS golden save,
+// MMU TLB invalidate, CCSR bind, engine context bind, channel re-enable) and clear stale L2 state
+// across preempts and recycled DMA pool pages.
+TEST(GM20BInstmemBatchSource, HardwareHandoffsSyncAndFlushInstobjLtcState)
+{
+	const CodeText grctx = Block(SourceText("../nouveau/nvkm/engine/gr/ctxgf100.c"),
+				     "gf100_grctx_generate(struct gf100_gr *gr,");
+	EXPECT_TRUE(grctx.before("nvkm_instobj_batch_pause(device);",
+				 "gf100_gr_fecs_bind_pointer("));
+	EXPECT_TRUE(grctx.before("nvkm_memory_unref(&data);",
+				 "nvkm_instobj_batch_resume(device, batch_depth);"));
+
+	const CodeText vmmInv = Block(SourceText("../nouveau/nvkm/subdev/mmu/vmmgf100.c"),
+				      "gf100_vmm_invalidate(struct nvkm_vmm *vmm, u32 type)");
+	EXPECT_TRUE(
+		vmmInv.before("nvkm_instobj_batch_sync(device);", "mutex_lock(&vmm->mmu->mutex);"));
+
+	const CodeText bindInst = Block(SourceText("../nouveau/nvkm/engine/fifo/gk104.c"),
+					"gk104_chan_bind_inst(struct nvkm_chan *chan)");
+	EXPECT_TRUE(bindInst.before("chan->inst->memory->switch_wo = false;",
+				    "nvkm_instobj_batch_sync(device);"));
+	EXPECT_TRUE(bindInst.before("nvkm_instobj_batch_sync(device);",
+				    "nvkm_wr32(device, 0x800000 + (chan->id * 8),"));
+
+	const std::string fifoChan = SourceText("../nouveau/nvkm/engine/fifo/chan.c");
+	const CodeText cctxBind = Block(fifoChan, "nvkm_chan_cctx_bind(struct nvkm_chan *chan,");
+	EXPECT_TRUE(cctxBind.before("engn->func->bind(engn, cctx, chan);",
+				    "nvkm_instobj_batch_sync(runl->fifo->engine.subdev.device);"));
+	EXPECT_TRUE(cctxBind.before("nvkm_instobj_batch_sync(runl->fifo->engine.subdev.device);",
+				    "nvkm_runl_allow(runl);"));
+
+	const CodeText chanAllow = Block(fifoChan, "nvkm_chan_allow(struct nvkm_chan *chan)");
+	EXPECT_TRUE(chanAllow.before(
+		"nvkm_instobj_batch_sync(chan->cgrp->runl->fifo->engine.subdev.device);",
+		"spin_lock_irq(&chan->lock);"));
+
+	const CodeText preempt =
+		Block(fifoChan, "nvkm_chan_preempt_locked(struct nvkm_chan *chan, bool wait)");
+	EXPECT_TRUE(preempt.before("chan->func->preempt(chan);",
+				   "nvkm_instobj_batch_mark_dirty("));
+
+	const CodeText instNew = Block(SourceText("../nouveau/nvkm/subdev/instmem/base.c"),
+				       "nvkm_instobj_new(struct nvkm_instmem *imem,");
+	EXPECT_FALSE(instNew.has("switch_wo"));
+
+	const CodeText dtorDma = Block(SourceText("../nouveau/nvkm/subdev/instmem/gk20a.c"),
+				       "gk20a_instobj_dtor_dma(struct nvkm_memory *memory)");
+	EXPECT_TRUE(dtorDma.before("nvkm_ltc_invalidate(device->ltc);", "dma_free_attrs("));
+}

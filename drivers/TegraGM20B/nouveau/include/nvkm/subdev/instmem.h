@@ -37,6 +37,9 @@ void nvkm_instobj_batch_begin(struct nvkm_device *);
 unsigned nvkm_instobj_batch_end(struct nvkm_device *);
 void nvkm_instobj_batch_sync(struct nvkm_device *);
 void nvkm_instobj_batch_flush(struct nvkm_device *, unsigned pending);
+unsigned nvkm_instobj_batch_pause(struct nvkm_device *);
+void nvkm_instobj_batch_resume(struct nvkm_device *, unsigned depth);
+void nvkm_instobj_batch_mark_dirty(struct nvkm_device *);
 
 u32 nvkm_instmem_rd32(struct nvkm_instmem *, u32 addr);
 void nvkm_instmem_wr32(struct nvkm_instmem *, u32 addr, u32 data);
