@@ -1461,6 +1461,13 @@ fn emit_sm53_9tap(
         _ => None,
     };
 
+    let super::Source::Combined(key) = s.source else {
+        return Err(cx.fail("9-tap bicubic requires a combined binding source"));
+    };
+    let Some(&(binding, _)) = cx.decl.families.sampler.combined.get(&key) else {
+        return Err(cx.fail(format!("combined binding {key:?} is not declared")));
+    };
+
     let coord_ty = fb.module().ty(SType::Vector {
         elem: t.f32_,
         len: 2 + u8::from(layer_f.is_some()),
@@ -1471,12 +1478,12 @@ fn emit_sm53_9tap(
         ..ImageOperands::default()
     };
 
-    let sample_at = |fb: &mut FunctionBuilder<'_>, u: SValue, v: SValue| -> BResult<SValue> {
+    let sample_at = |fb: &mut FunctionBuilder<'_>, si_block: SValue, u: SValue, v: SValue| -> BResult<SValue> {
         let c = match layer_f {
             Some(l) => fb.composite_construct(coord_ty, &[u, v, l])?,
             None => fb.composite_construct(coord_ty, &[u, v])?,
         };
-        fb.sample(si, c, None, false, &lod_ops)
+        fb.sample(si_block, c, None, false, &lod_ops)
     };
 
     let mut ctx = ();
@@ -1484,17 +1491,19 @@ fn emit_sm53_9tap(
         &mut ctx,
         use_linear,
         Box::new(move |fb, _| {
-            let lin = sample_at(fb, norm_x, norm_y)?;
+            let si_arm = binding.sampled_image(fb)?;
+            let lin = sample_at(fb, si_arm, norm_x, norm_y)?;
             Ok(ArmEnd::FallThrough(vec![lin]))
         }),
         Some(Box::new(move |fb, _| {
+            let si_arm = binding.sampled_image(fb)?;
             let (ux, wx) = sm53_9tap_axis(fb, &t, tex_x, inv_w)?;
             let (uy, wy) = sm53_9tap_axis(fb, &t, tex_y, inv_h)?;
             let mut sum: Option<SValue> = None;
             for iy in 0..3 {
                 let mut row: Option<SValue> = None;
                 for ix in 0..3 {
-                    let texel = sample_at(fb, ux[ix], uy[iy])?;
+                    let texel = sample_at(fb, si_arm, ux[ix], uy[iy])?;
                     let w = fb.composite_construct(t.vec4, &[wx[ix]; 4])?;
                     let term = fb.binary(BinOp::FMul, texel, w)?;
                     row = Some(match row {

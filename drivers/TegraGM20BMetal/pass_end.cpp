@@ -224,7 +224,7 @@ void RenderEncoder::end()
                           (separate_.stencil ? 64 + 128 * layers : 0) + (zetaShadowOf_ ? zetaShadowWords(layers) : 0) +
                           (rasterSamples_ > samples_ ? 3 * kSampleWords + kTirWords + 16 : 0) + kTimedPassWords;
     const uint32_t totalRoom = room + (uint32_t(cl.size()) + 3) * kTiledCacheSizeWords + 4 * kTiledCacheFlushWords + 4;
-    constexpr uint32_t kScratchWords = 768;
+    constexpr uint32_t kScratchWords = 1024;
     const bool canInline = !bodies_.empty() && inlinePrologueBase_ &&
                            bodies_[0].first == inlinePrologueBase_ + kInlinePrologueWords && !bodies_[0].va &&
                            totalRoom <= kScratchWords;
