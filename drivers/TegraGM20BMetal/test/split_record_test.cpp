@@ -300,7 +300,7 @@ TEST_F(SplitRecords, RelaxedEntryPrologueLaunchAvoidsLeadingWfi)
     const auto strict = runOnce(gm20b::EntryForm::Today);
     const auto strictPcas = std::find(strict.begin(), strict.end(), std::make_pair(1u, uint32_t(NVB1C0_SEND_PCAS_A)));
     ASSERT_NE(strictPcas, strict.end());
-    EXPECT_EQ(std::count(strict.begin(), strictPcas, std::make_pair(0u, uint32_t(NVB197_WAIT_FOR_IDLE))), 1);
+    EXPECT_EQ(std::count(strict.begin(), strictPcas, std::make_pair(0u, uint32_t(NVB197_WAIT_FOR_IDLE))), 0);
     EXPECT_EQ(std::count(strict.begin(), strictPcas, std::make_pair(1u, uint32_t(NVB1C0_INVALIDATE_SHADER_CACHES))), 1);
 }
 

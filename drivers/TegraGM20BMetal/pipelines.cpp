@@ -2,6 +2,7 @@
 // See gpu.h (Device::pipeline, the argument tables, the runtime's own states).
 #include "lock.h"
 #include "blend_kill.h"
+#include "ca_catch_all.h"
 #include "creation_cost.h"
 #include "dynamic_push.h"
 #include "blend_reads.h"
@@ -455,7 +456,7 @@ std::unique_ptr<Pipeline> Device::tryBuildTier0LockFree(const PackPipeline &pp, 
     pl.strideTwin = twin;
     if (!offerVariantsLockFree(pl, pp, idx))
         return nullptr;
-    if (const PackSplit *split = pixelStage(pp) ? pack_.split(pp.fs) : nullptr; split && !pl.storageBits) {
+    if (const PackSplit *split = pixelStage(pp) ? pack_.split(pp.fs) : nullptr; split) {
         SplitSource source;
         source.rec = *split;
         source.packed = true;
@@ -566,7 +567,7 @@ Pipeline *Device::placeRecord(const PackPipeline &pp, bool caTransform)
     }
     pl.strideTwin = twin;
     offerVariants(pl, pp, idx);
-    if (const PackSplit *split = pixelStage(pp) ? pack_.split(pp.fs) : nullptr; split && !pl.storageBits) {
+    if (const PackSplit *split = pixelStage(pp) ? pack_.split(pp.fs) : nullptr; split) {
         SplitSource source;
         source.rec = *split;
         source.packed = true;
@@ -835,6 +836,7 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
     pl.xrSlots = pp.xrSlots;
     pl.writtenSlots = writtenSlots(pp);
     pl.own = isOwnState(pp.keyHash);
+    pl.genericState = caCatchAllKey(keyString);
     pl.rec = &pp;
     if (prebuilt) {
         pl.prebuiltWords = reinterpret_cast<const uint32_t *>(pack_.section<uint8_t>(PackHeap) + prebuilt->heapOffset);

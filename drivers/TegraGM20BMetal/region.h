@@ -68,6 +68,42 @@ public:
         return lastNonOverlappingQuad_;
     }
 
+    void clearRopLayers()
+    {
+        for (RopTargetLayers &t : ropLayers_) {
+            t.count = 0;
+            t.overflow = 0;
+        }
+    }
+
+    uint8_t ropLayersAt(uint32_t colour, const PixelBox &box) const
+    {
+        if (colour >= ropLayers_.size())
+            return 0;
+        const RopTargetLayers &t = ropLayers_[colour];
+        uint8_t best = t.overflow;
+        if (box.empty())
+            return best;
+        for (uint8_t i = 0; i < t.count; i++)
+            if (t.entries[i].box.overlaps(box))
+                best = std::max(best, t.entries[i].layer);
+        return best;
+    }
+
+    void addRopLayer(uint32_t colour, const PixelBox &box)
+    {
+        if (colour >= ropLayers_.size() || box.empty())
+            return;
+        RopTargetLayers &t = ropLayers_[colour];
+        const uint8_t cur = ropLayersAt(colour, box);
+        const uint8_t next = cur < 255 ? uint8_t(cur + 1) : uint8_t(255);
+        if (t.count < kMaxRopBoxes) {
+            t.entries[t.count++] = {box, next};
+        } else {
+            t.overflow = std::max(t.overflow, next);
+        }
+    }
+
     void add(const DrawGeometry &g)
     {
         Analysis analysis(g);
@@ -164,68 +200,25 @@ public:
         return false;
     }
 
-    // Whether a 2-triangle draw (4-vertex strip or 6-vertex list sharing an exact edge) has strictly disjoint triangle
-    // interiors on opposite sides of the shared diagonal under fp32 and subpixel snap slack, inside the X/Y guard band.
-    static bool nonOverlappingQuad(Analysis &analysis, bool list)
+    // Whether a single 2-triangle quad or a batch of pairwise-disjoint quads/triangles (6*Q list or restart-separated
+    // strips of 3/4 vertices) has strictly disjoint triangle interiors under fp32 and subpixel snap slack, inside the
+    // X/Y guard band.
+    static bool nonOverlappingQuads(Analysis &analysis, bool list)
     {
         const DrawGeometry &g = analysis.geometry();
-        const uint32_t expected = list ? 6u : 4u;
-        if (!g.bounded || g.count != expected)
+        const uint32_t minCount = list ? 6u : 4u;
+        if (!g.bounded || g.count < minCount || g.count > kMaxVertices)
+            return false;
+        if (list && (g.count % 6u) != 0)
             return false;
         PixelBox box;
         if (!analysis.bounds(box))
             return false;
         const GeometrySnapshot &snap = analysis.snapshot();
         const uint32_t base = analysis.begin();
-        if (base + expected > snap.points.size())
+        if (base + g.count > snap.points.size())
             return false;
-        for (uint32_t i = 0; i < expected; ++i)
-            if (snap.points[base + i].restart)
-                return false;
 
-        WindowPoint u, v, a, b;
-        if (!list) {
-            u = snap.points[base + 1].at;
-            v = snap.points[base + 2].at;
-            a = snap.points[base + 0].at;
-            b = snap.points[base + 3].at;
-        } else {
-            const size_t cmpBytes = size_t(g.positions.components) * sizeof(float);
-            const auto sameVertex = [&](uint32_t i, uint32_t j) {
-                return memcmp(snap.points[base + i].bits, snap.points[base + j].bits, cmpBytes) == 0;
-            };
-            bool used1[3] = {};
-            uint32_t shared[2] = {};
-            uint32_t sharedCount = 0;
-            uint32_t aIdx = 3;
-            for (uint32_t i = 0; i < 3; ++i) {
-                bool matched = false;
-                for (uint32_t j = 0; j < 3; ++j) {
-                    if (!used1[j] && sameVertex(i, 3 + j)) {
-                        used1[j] = true;
-                        matched = true;
-                        if (sharedCount < 2)
-                            shared[sharedCount] = i;
-                        ++sharedCount;
-                        break;
-                    }
-                }
-                if (!matched)
-                    aIdx = i;
-            }
-            if (sharedCount != 2 || aIdx >= 3)
-                return false;
-            uint32_t bIdx = 6;
-            for (uint32_t j = 0; j < 3; ++j)
-                if (!used1[j])
-                    bIdx = 3 + j;
-            if (bIdx >= 6)
-                return false;
-            u = snap.points[base + shared[0]].at;
-            v = snap.points[base + shared[1]].at;
-            a = snap.points[base + aIdx].at;
-            b = snap.points[base + bIdx].at;
-        }
         const double cx = g.viewport.originX + 0.5 * g.viewport.width;
         const double cy = g.viewport.originY + 0.5 * g.viewport.height;
         const double gx = std::min(128.0 * std::fabs(g.viewport.width), 16384.0);
@@ -234,9 +227,6 @@ public:
             return p.unclipped && std::fabs(p.x - cx) + p.slack < gx && std::fabs(p.y - cy) + p.slack < gy &&
                    std::fabs(p.x) + p.slack < 16384.0 && std::fabs(p.y) + p.slack < 16384.0;
         };
-        if (!inGuardBand(u) || !inGuardBand(v) || !inGuardBand(a) || !inGuardBand(b))
-            return false;
-
         const auto signedArea = [](const WindowPoint &p0, const WindowPoint &p1, const WindowPoint &p2, double &bound) {
             const double dx = p1.x - p0.x, dy = p1.y - p0.y;
             const double ex = p2.x - p0.x, ey = p2.y - p0.y;
@@ -244,12 +234,130 @@ public:
             bound = 2.0 * s * (std::fabs(dx) + std::fabs(dy) + std::fabs(ex) + std::fabs(ey)) + 8.0 * s * s;
             return dx * ey - dy * ex;
         };
-        double errA = 0, errB = 0;
-        const double cA = signedArea(u, v, a, errA);
-        const double cB = signedArea(u, v, b, errB);
-        if (!std::isfinite(cA) || !std::isfinite(cB) || !std::isfinite(errA) || !std::isfinite(errB))
-            return false;
-        return (cA > errA && cB < -errB) || (cA < -errA && cB > errB);
+        struct SlackBox {
+            double x0, y0, x1, y1;
+        };
+        const auto boxOf = [](const WindowPoint *pts, uint32_t n) -> SlackBox {
+            double x0 = pts[0].x - pts[0].slack, x1 = pts[0].x + pts[0].slack;
+            double y0 = pts[0].y - pts[0].slack, y1 = pts[0].y + pts[0].slack;
+            for (uint32_t i = 1; i < n; ++i) {
+                x0 = std::min(x0, pts[i].x - pts[i].slack);
+                x1 = std::max(x1, pts[i].x + pts[i].slack);
+                y0 = std::min(y0, pts[i].y - pts[i].slack);
+                y1 = std::max(y1, pts[i].y + pts[i].slack);
+            }
+            return {x0, y0, x1, y1};
+        };
+        const auto checkQuad = [&](uint32_t start, bool isList, SlackBox &outBox) -> bool {
+            WindowPoint u, v, a, b;
+            if (!isList) {
+                u = snap.points[start + 1].at;
+                v = snap.points[start + 2].at;
+                a = snap.points[start + 0].at;
+                b = snap.points[start + 3].at;
+            } else {
+                const size_t cmpBytes = size_t(g.positions.components) * sizeof(float);
+                const auto sameVertex = [&](uint32_t i, uint32_t j) {
+                    return memcmp(snap.points[start + i].bits, snap.points[start + j].bits, cmpBytes) == 0;
+                };
+                bool used1[3] = {};
+                uint32_t shared[2] = {};
+                uint32_t sharedCount = 0;
+                uint32_t aIdx = 3;
+                for (uint32_t i = 0; i < 3; ++i) {
+                    bool matched = false;
+                    for (uint32_t j = 0; j < 3; ++j) {
+                        if (!used1[j] && sameVertex(i, 3 + j)) {
+                            used1[j] = true;
+                            matched = true;
+                            if (sharedCount < 2)
+                                shared[sharedCount] = i;
+                            ++sharedCount;
+                            break;
+                        }
+                    }
+                    if (!matched)
+                        aIdx = i;
+                }
+                if (sharedCount != 2 || aIdx >= 3)
+                    return false;
+                uint32_t bIdx = 6;
+                for (uint32_t j = 0; j < 3; ++j)
+                    if (!used1[j])
+                        bIdx = 3 + j;
+                if (bIdx >= 6)
+                    return false;
+                u = snap.points[start + shared[0]].at;
+                v = snap.points[start + shared[1]].at;
+                a = snap.points[start + aIdx].at;
+                b = snap.points[start + bIdx].at;
+            }
+            if (!inGuardBand(u) || !inGuardBand(v) || !inGuardBand(a) || !inGuardBand(b))
+                return false;
+            double errA = 0, errB = 0;
+            const double cA = signedArea(u, v, a, errA);
+            const double cB = signedArea(u, v, b, errB);
+            if (!std::isfinite(cA) || !std::isfinite(cB) || !std::isfinite(errA) || !std::isfinite(errB))
+                return false;
+            if (!((cA > errA && cB < -errB) || (cA < -errA && cB > errB)))
+                return false;
+            const WindowPoint pts[4] = {u, v, a, b};
+            outBox = boxOf(pts, 4);
+            return true;
+        };
+
+        std::array<SlackBox, kMaxVertices / 3> parts;
+        uint32_t partCount = 0;
+        if (list) {
+            for (uint32_t off = 0; off < g.count; off += 6) {
+                for (uint32_t k = 0; k < 6; ++k)
+                    if (snap.points[base + off + k].restart)
+                        return false;
+                if (partCount == parts.size() || !checkQuad(base + off, true, parts[partCount]))
+                    return false;
+                ++partCount;
+            }
+        } else {
+            uint32_t i = 0;
+            while (i < g.count) {
+                while (i < g.count && snap.points[base + i].restart)
+                    ++i;
+                const uint32_t runStart = i;
+                while (i < g.count && !snap.points[base + i].restart)
+                    ++i;
+                const uint32_t len = i - runStart;
+                if (len < 3)
+                    continue;
+                if (len > 4 || partCount == parts.size())
+                    return false;
+                if (len == 4) {
+                    if (!checkQuad(base + runStart, false, parts[partCount]))
+                        return false;
+                } else {
+                    const WindowPoint pts[3] = {snap.points[base + runStart].at, snap.points[base + runStart + 1].at,
+                                                snap.points[base + runStart + 2].at};
+                    if (!inGuardBand(pts[0]) || !inGuardBand(pts[1]) || !inGuardBand(pts[2]))
+                        return false;
+                    parts[partCount] = boxOf(pts, 3);
+                }
+                ++partCount;
+            }
+            if (!partCount)
+                return false;
+        }
+        for (uint32_t i = 0; i < partCount; ++i)
+            for (uint32_t j = i + 1; j < partCount; ++j)
+                if (!(parts[i].x1 <= parts[j].x0 || parts[j].x1 <= parts[i].x0 || parts[i].y1 <= parts[j].y0 ||
+                      parts[j].y1 <= parts[i].y0))
+                    return false;
+        return true;
+    }
+
+    static bool nonOverlappingQuad(Analysis &analysis, bool list)
+    {
+        const DrawGeometry &g = analysis.geometry();
+        const uint32_t expected = list ? 6u : 4u;
+        return g.count == expected && nonOverlappingQuads(analysis, list);
     }
 
     static bool bounds(const DrawGeometry &g, PixelBox &out)
@@ -343,6 +451,19 @@ private:
         pending_.clear();
     }
 
+    static constexpr uint32_t kMaxRopBoxes = 32;
+
+    struct RopLayerEntry {
+        PixelBox box;
+        uint8_t layer = 0;
+    };
+
+    struct RopTargetLayers {
+        std::array<RopLayerEntry, kMaxRopBoxes> entries = {};
+        uint8_t count = 0;
+        uint8_t overflow = 0;
+    };
+
     std::vector<Analysis> pending_;
     PixelBox overflowLimit_ = {};
     std::array<PixelBox, kMaxDraws> boxes_ = {};
@@ -353,6 +474,7 @@ private:
     bool tileOnly_ = false;
     bool outOfGrid_ = false;
     bool lastNonOverlappingQuad_ = false;
+    std::array<RopTargetLayers, 8> ropLayers_ = {};
 };
 
 }  // namespace gm20b

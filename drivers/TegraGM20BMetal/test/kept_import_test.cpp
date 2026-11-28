@@ -45,6 +45,7 @@ protected:
     void TearDown() override
     {
         dev.trim();
+        dev.trim();
         for (Surface &s : surfaces) {
             CFRelease(s.owner);
             free(s.pages);
@@ -80,7 +81,7 @@ TEST_F(KeptImport, ASurfacesTextureEveryFrameTakesOneImport)
     EXPECT_EQ(kernel_model::model.freed.size(), freed);
 }
 
-TEST_F(KeptImport, ThirtyTwoAreKeptAndTrimGivesThemBack)
+TEST_F(KeptImport, ThirtyTwoAreKeptAndTrimGivesBackColdOnes)
 {
     std::vector<uint64_t> handles;
     for (const Surface &s : surfaces)
@@ -91,11 +92,24 @@ TEST_F(KeptImport, ThirtyTwoAreKeptAndTrimGivesThemBack)
     EXPECT_EQ(freed[0], handles[0]);
     EXPECT_EQ(freed[1], handles[1]);
     EXPECT_EQ(frame(surfaces[kKept + 1]), handles[kKept + 1]);
-    const gm20b::Device::Trimmed trimmed = dev.trim();
+    // First trim marks warm kept imports cold without wiping active swapchain imports
+    const gm20b::Device::Trimmed first = dev.trim();
+    EXPECT_EQ(first.keptImports, 0u);
+    EXPECT_EQ(freed.size(), 2u);
+    // Touching an import before the next trim keeps it warm across the eviction tick
+    EXPECT_EQ(frame(surfaces[kKept + 1]), handles[kKept + 1]);
+    const gm20b::Device::Trimmed second = dev.trim();
+    EXPECT_EQ(second.keptImports, kKept - 1u);
+    EXPECT_EQ(second.keptImportBytes, (kKept - 1u) * kBytes);
+    EXPECT_EQ(freed.size(), kKept + 1u);
+    EXPECT_EQ(frame(surfaces[kKept + 1]), handles[kKept + 1]);
+    // Two idle trims without reuse give back the remaining kept import
+    EXPECT_EQ(dev.trim().keptImports, 0u);
+    const gm20b::Device::Trimmed finalTrim = dev.trim();
+    EXPECT_EQ(finalTrim.keptImports, 1u);
+    EXPECT_EQ(finalTrim.keptImportBytes, kBytes);
     EXPECT_EQ(freed.size(), kKept + 2u);
-    EXPECT_EQ(trimmed.keptImports, kKept);
-    EXPECT_EQ(trimmed.keptImportBytes, kKept * kBytes);
-    EXPECT_EQ(dev.trim().keptImports, 0u) << "trim gave every one back";
+    EXPECT_EQ(dev.trim().keptImports, 0u);
 }
 
 struct FreeWatch {
@@ -168,6 +182,7 @@ TEST_F(KeptImport, TeardownFreesWithTheDeviceLockLetGoAndAccurateHeld)
             << "Device::held() dropped evicted kept import bytes before BoFree finished";
 
     watch.reset();
+    EXPECT_EQ(dev.trim().keptImports, 0u);
     const gm20b::Device::Trimmed trimmed = dev.trim();
     EXPECT_EQ(trimmed.keptImports, kKept);
     EXPECT_EQ(FreeWatch::frees.load(), int(kKept));

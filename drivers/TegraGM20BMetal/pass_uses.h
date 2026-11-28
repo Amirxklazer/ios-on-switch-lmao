@@ -17,8 +17,7 @@ const PassUses &RenderEncoder::passUses()
     uses.depthStencil = pass_.depthStencil.texture != nullptr;
     if (pass_.depthStencil.texture)
         uses.depth = hazardImage(*pass_.depthStencil.texture);
-    if (rot_.turned() || pass_.storageMask || cb_->passBufferWrites_ || passShaderWrites_ || uses.shaderWrites ||
-        separate_.depth || separate_.stencil)
+    if (cb_->passBufferWrites_ || passShaderWrites_ || uses.shaderWrites || separate_.depth || separate_.stencil)
         uses.known = false;
     for (uint32_t j = 0; j < pass_.count && j < 8 && uses.known; j++) {
         const Texture *t = pass_.color[j].texture;
@@ -28,8 +27,12 @@ const PassUses &RenderEncoder::passUses()
             uses.known = false;
         else if (memoryless_[j])
             uses.scratchWrite(hazardImage(*t));
-        else
-            uses.write(hazardImage(*t));
+        else {
+            HazardImage image = hazardImage(*t);
+            if (pass_.storageMask >> j & 1)
+                image.plain = false;
+            uses.write(image);
+        }
     }
     return uses;
 }

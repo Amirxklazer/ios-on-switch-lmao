@@ -40,14 +40,28 @@ uint64_t CommandBuffer::zcullSlot(uint64_t zetaVa, uint64_t bytes, int &slot)
         return 0;
     slot = zcullPlanes_.slotOf(zetaVa);
     if (slot < 0) {
+        if (const int persisted = d.zcullCarry_.persistentSlotOf(zetaVa, d.channelGeneration()); persisted >= 0)
+            d.zcullCarry_.evictSlot(persisted, [&d](int s) {
+                d.zcullSlots_.release(s);
+            });
+    }
+    const auto takeSlot = [&]() -> int {
         const ZcullCarry &carry = d.zcullCarry_;
-        const uint64_t reserved = carry.live(d.channelGeneration(), d.lastSubmitted()) ? carry.owner : 0;
-        slot = d.zcullSlots_.take(zcullOwner_, reserved, slotBytes, [&d](Bo &bo, uint64_t n) {
+        const uint64_t reserved = carry.live(d.channelGeneration(), d.lastSubmitted()) ? carry.owner
+                                  : !carry.persistent.empty()                        ? ZcullCarry::kPersistentOwner
+                                                                                     : 0;
+        return d.zcullSlots_.take(zcullOwner_, reserved, slotBytes, [&d](Bo &bo, uint64_t n) {
             return d.makeZcullSlot(bo, n);
         });
-    }
+    };
+    if (slot < 0)
+        slot = takeSlot();
     if (slot < 0)
         slot = zcullPlanes_.reclaim();
+    if (slot < 0 && d.zcullCarry_.evictOldestPersistent([&d](int s) {
+            d.zcullSlots_.release(s);
+        }) >= 0)
+        slot = takeSlot();
     return slot < 0 ? 0 : d.zcullSlots_.va(slot);
 }
 
@@ -73,6 +87,7 @@ void RenderEncoder::remake()
 {
     static_assert(std::is_trivially_destructible_v<RenderEncoderPass>,
                   "RenderEncoderPass must be trivially destructible");
+    const bool clearGeometry = !cb_ || cb_->geometryRevision_ == 0;
     auto *const pass = static_cast<RenderEncoderPass *>(this);
     new (pass) RenderEncoderPass();
     clearTouchedBindings();
@@ -84,13 +99,15 @@ void RenderEncoder::remake()
     views_.reset();
     visibility_.clear();
     written_.clear();
+    written_.clearRopLayers();
     planned_.reset();
     bodies_.clear();
     splitPlan_.clear();
     rects_.clear();
     initialClears_.clear();
     tiles_.clear();
-    geometryCache_.clear();
+    if (clearGeometry)
+        geometryCache_.clear();
 }
 
 RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
@@ -105,6 +122,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     SWITCH_METAL_ENCODE_SPAN(PassBegin);
     RenderEncoder &e = render_;
     e.remake();
+    e.bindingRevision_ = ++geometryRevision_;
     e.cb_ = this;
     e.dev_ = dev_;
     e.pass_ = pass;
@@ -293,7 +311,12 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     deferred.flush();
     encodersOpened_++;
     // the depth's stored region (zcull_planes.h), taken before this pass's own write leaves it stale
-    const ZcullStored zcullHeld = zeta ? zcullPlanes_.held(zeta->va) : ZcullStored();
+    ZcullStored zcullHeld = zeta ? zcullPlanes_.held(zeta->va) : ZcullStored();
+    bool zcullFromPersistent = false;
+    if (zeta && !zcullHeld.zetaVa && !pass.depthStencil.clearDepth) {
+        zcullHeld = dev_->zcullCarry_.findPersistent(zeta->va, dev_->channelGeneration());
+        zcullFromPersistent = zcullHeld.zetaVa != 0;
+    }
     for (uint32_t j = 0; j < e.pass_.count && j < 8; ++j) {
         if (const Texture *texture = e.pass_.color[j].texture)
             use(*texture, true);
@@ -346,8 +369,12 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
                    return zcullSlot(zeta->va, bytes, slot);
                });
     if (e.zcull_.load) {
-        [[maybe_unused]] const bool carried = zcullPlanes_.loaded(zeta->va);
+        [[maybe_unused]] const bool carried = zcullFromPersistent ? true : zcullPlanes_.loaded(zeta->va);
         SWITCH_METAL_DIAGNOSTIC(zcullCounts_.carried += carried);
+        if (zcullFromPersistent)
+            dev_->zcullCarry_.noteWanted(zeta->va);
+    } else if (zeta && !pass.depthStencil.clearDepth && zask.on && zask.depth) {
+        dev_->zcullCarry_.noteWanted(zeta->va);
     }
     // DontCare can become a clear after later draws establish readBits_. Treat its deferred prologue write like Clear.
     bool hasStoredDontCare = false, hasStoredClear = false, hasNarrowable = false, volatileColor = false;

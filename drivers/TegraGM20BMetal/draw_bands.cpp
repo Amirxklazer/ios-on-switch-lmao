@@ -4,8 +4,18 @@
 #include "mme.h"
 #include "stamps.h"
 #include "../../kits/SwitchGM20B/SwitchGM20B.h"
+#if !SWITCH_METAL_DIAGNOSTICS
+#include <ctime>
+#endif
 
 namespace gm20b {
+
+#if !SWITCH_METAL_DIAGNOSTICS
+static uint64_t hostNowNs()
+{
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+#endif
 
 uint64_t RenderEncoder::drawUnits(uint32_t instances) const
 {
@@ -23,9 +33,19 @@ BandGrid RenderEncoder::drawBands(uint32_t vertices, uint32_t instances, uint64_
     const bool hasProgress = dev_->channelProgressVa() != 0;
     if (!hasProgress && cb_->bands >= kBandsPerCommandBuffer)
         return {};
+    uint64_t staticFragmentNs = workNs(laneWork(units, pl.fragmentInstructions));
+#if SWITCH_METAL_DIAGNOSTICS
     const bool unmeasured = units >= kMeasureUnits && !measuredOnce(pl.bandRate);
+#else
+    const uint64_t memPsPerUnit =
+        pl.writesMemory[1] ? 2000u : (pl.storageBits || pl.readBits || samples_ > 1) ? 1000u : 250u;
+    const uint64_t memFloorNs =
+        units > UINT64_MAX / memPsPerUnit ? kWorkMax : (units * memPsPerUnit) / 1000u;
+    staticFragmentNs = std::max(staticFragmentNs, memFloorNs);
+    const bool unmeasured = false;
+#endif
     BandDraw d;
-    d.fragmentNs = estimatedNs(pl.bandRate, units, workNs(laneWork(units, pl.fragmentInstructions)));
+    d.fragmentNs = estimatedNs(pl.bandRate, units, staticFragmentNs);
     // what each band repeats: its vertices at their static price, or what its banded draws were measured to repeat
     d.vertexNs = std::max<uint64_t>(workNs(laneWork(laneWork(vertices, instances), pl.vertexInstructions)),
                                     pl.bandRate.nsPerBand.load(std::memory_order_relaxed));
@@ -35,11 +55,15 @@ BandGrid RenderEncoder::drawBands(uint32_t vertices, uint32_t instances, uint64_
     const uint32_t maxBands = hasProgress ? kMaxTileBands : kMaxBands;
     const uint32_t left = hasProgress ? kMaxTileBands : kBandsPerCommandBuffer - cb_->bands;
     const BandGrid grid = bandGrid(d, budget, left, maxBands);
+#if SWITCH_METAL_DIAGNOSTICS
     const uint32_t total = grid.total();
     const uint32_t probed = probeBands(pl.bandRate, units, total, passDraws_ == 1);
     if (probed == total)
         return grid;
     return bandGridFor(d, probed, left, maxBands);
+#else
+    return grid;
+#endif
 }
 
 // The pass's first draw, the one a pass of one draw measures at its end (measurePass): the render server is never banded,
@@ -69,10 +93,10 @@ void RenderEncoder::notePrice(uint64_t units, BandGrid, uint32_t) const
 #endif
 
 // At the pass's end, `drained` where its draws' writes are out of the tiled cache: whether its one draw is measured, its
-// stamps' slot taken. The start stamp goes at the end of the pass's prologue and the end stamp after the drain, so the
-// measured draw keeps every word and every flush it has unmeasured.
+// stamps' slot taken. Release builds emit no PTIMER stamps and instead rely on static heuristics + lazy host timing.
 bool RenderEncoder::measurePass(bool drained)
 {
+#if SWITCH_METAL_DIAGNOSTICS
     if (!drained || passDraws_ != 1 || !candidate_.rate || cb_->timings.size() >= kMeasuredPerCommandBuffer ||
         !measure(*candidate_.rate, candidate_.units))
         return false;
@@ -82,6 +106,16 @@ bool RenderEncoder::measurePass(bool drained)
     candidate_.payload = n + 1 ? n + 1 : 1;
     cb_->timings.push_back(candidate_);
     return true;
+#else
+    (void)drained;
+    if (passDraws_ == 1 && cb_->passes == 1 && candidate_.rate && candidate_.units >= kMeasureUnits &&
+        !cb_->releaseRate_) {
+        cb_->releaseRate_ = candidate_.rate;
+        cb_->releaseUnits_ = candidate_.units;
+        cb_->releaseBands_ = candidate_.bands;
+    }
+    return false;
+#endif
 }
 
 void RenderEncoder::emitDraw(bool indexed, uint32_t first, uint32_t count, uint32_t instances, uint32_t root,
@@ -130,6 +164,7 @@ void RenderEncoder::emitDraw(bool indexed, uint32_t first, uint32_t count, uint3
     }
     bool selfMeasured = false;
     DrawTiming selfTiming;
+#if SWITCH_METAL_DIAGNOSTICS
     if (!dev_->compositorClass() && cb_->timings.size() < kMeasuredPerCommandBuffer &&
         measure(emitted_->bandRate, units)) {
         noteProbeBands(emitted_->bandRate, bands);
@@ -147,6 +182,14 @@ void RenderEncoder::emitDraw(bool indexed, uint32_t first, uint32_t count, uint3
             reserve();
         emitDrawStamp(p_, dev_->stamps_.va, selfTiming.slot, false, selfTiming.payload);
     }
+#else
+    if (!dev_->compositorClass() && passDraws_ == 1 && cb_->passes == 1 && units >= kMeasureUnits &&
+        !cb_->releaseRate_) {
+        cb_->releaseRate_ = &emitted_->bandRate;
+        cb_->releaseUnits_ = units;
+        cb_->releaseBands_ = bands;
+    }
+#endif
     uint32_t bandIndex = 0;
     const uint32_t perBandRoom = kBandWords + kDrawStampWords + kProgressReleaseWords;
     emitBandGrid(
@@ -176,10 +219,20 @@ void RenderEncoder::emitDraw(bool indexed, uint32_t first, uint32_t count, uint3
 
 void Device::noteCommittedTimings(std::vector<DrawTiming> &timings)
 {
+#if SWITCH_METAL_DIAGNOSTICS
     if (timings.empty())
         return;
     committedTimings_.insert(committedTimings_.end(), timings.begin(), timings.end());
     timings.clear();
+#else
+    timings.clear();
+    if (cb_.releaseRate_ && cb_.draws == 1 && cb_.passes == 1) {
+        cb_.releaseSeq_ = lastSubmitted();
+        cb_.releaseSubmitNs_ = hostNowNs();
+    } else {
+        cb_.releaseRate_ = nullptr;
+    }
+#endif
 }
 
 // Each command buffer's begin calls this, on the thread its commit handed the measured draws over on: the one thread that
@@ -188,6 +241,7 @@ void Device::noteCommittedTimings(std::vector<DrawTiming> &timings)
 // the rest wait for a later begin.
 void Device::learnCompleted()
 {
+#if SWITCH_METAL_DIAGNOSTICS
     if (committedTimings_.empty())
         return;
     const uint32_t taken = drawStamps_;
@@ -204,6 +258,19 @@ void Device::learnCompleted()
             committedTimings_[kept++] = t;
     }
     committedTimings_.resize(kept);
+#else
+    if (!cb_.releaseRate_ || !cb_.releaseSeq_ || !done(cb_.releaseSeq_))
+        return;
+    const uint64_t now = hostNowNs();
+    if (now > cb_.releaseSubmitNs_ && now - cb_.releaseLastCheckNs_ >= 100'000'000ull) {
+        const uint64_t elapsed = now - cb_.releaseSubmitNs_;
+        if (elapsed <= 100'000'000ull)
+            learn(*cb_.releaseRate_, elapsed, cb_.releaseUnits_, cb_.releaseBands_);
+        cb_.releaseLastCheckNs_ = now;
+    }
+    cb_.releaseRate_ = nullptr;
+    cb_.releaseSeq_ = 0;
+#endif
 }
 
 }  // namespace gm20b

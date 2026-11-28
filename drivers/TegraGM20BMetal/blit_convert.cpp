@@ -62,6 +62,7 @@ void BlitEncoder::convertPlanar(const Texture &t)
             t.planes.lumaPitch, t.pitch, t.width, t.height},
            SUBC_COPY);
     p_.m(CE_LAUNCH_DMA, kLaunchPitch | 1u << 10, SUBC_COPY);
+    ceMark_ = p_.at;
     room();
     // the chroma plane, two components a texel (Cb, Cr): red Cr, blue Cb
     p_.m(CE_SET_REMAP_COMPONENTS, 1 | W << 4 | 0 << 8 | W << 12 | one | 1u << 20 | dst4, SUBC_COPY);
@@ -70,6 +71,7 @@ void BlitEncoder::convertPlanar(const Texture &t)
             t.planes.chromaPitch, t.pitch, t.width, t.height},
            SUBC_COPY);
     p_.m(CE_LAUNCH_DMA, kLaunchPitch | 1u << 10, SUBC_COPY);
+    ceMark_ = p_.at;
 }
 
 void BlitEncoder::splitPlane(const Texture &t)

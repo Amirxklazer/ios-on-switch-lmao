@@ -155,14 +155,15 @@ struct PassUses {
 
 struct PassChain {
     bool valid = false;
-    HazardImage written[kChainImages], sampled[kChainImages], scratch[kChainImages];
-    uint8_t writtenCount = 0, sampledCount = 0, scratchCount = 0;
+    HazardImage written[kChainImages], sampled[kChainImages], scratch[kChainImages], depths[kChainImages];
+    uint8_t writtenCount = 0, sampledCount = 0, scratchCount = 0, depthCount = 0;
     bool depth = false;
+    bool unknownDepth = false;
 
     void reset()
     {
-        valid = depth = false;
-        writtenCount = sampledCount = scratchCount = 0;
+        valid = depth = unknownDepth = false;
+        writtenCount = sampledCount = scratchCount = depthCount = 0;
     }
 };
 
@@ -180,10 +181,21 @@ constexpr DrainCause drainCause(const PassChain &chain, const PassUses &next)
         return DrainCause::Unknown;
     if (!chain.valid)
         return DrainCause::Chain;
-    if (next.depthStencil || chain.depth)
+    if (next.depthStencil) {
+        if (!next.depth.va || !next.depth.bytes || chain.unknownDepth)
+            return DrainCause::Depth;
+        if (overlapsAny(next.depth, chain.depths, chain.depthCount) ||
+            overlapsAny(next.depth, chain.written, chain.writtenCount) ||
+            overlapsAny(next.depth, chain.sampled, chain.sampledCount) ||
+            overlapsAny(next.depth, chain.scratch, chain.scratchCount))
+            return DrainCause::Depth;
+    } else if (chain.unknownDepth) {
         return DrainCause::Depth;
+    }
     for (uint8_t w = 0; w < next.writtenCount; w++) {
         const HazardImage &target = next.written[w];
+        if (overlapsAny(target, chain.depths, chain.depthCount))
+            return DrainCause::Depth;
         if (overlapsAny(target, chain.sampled, chain.sampledCount))
             return DrainCause::WriteSampled;
         if (overlapsAny(target, chain.scratch, chain.scratchCount))
@@ -192,12 +204,17 @@ constexpr DrainCause drainCause(const PassChain &chain, const PassUses &next)
             if (overlaps(target, chain.written[j]) && !(heldWrite(target) && heldWrite(chain.written[j])))
                 return DrainCause::Write;
     }
-    for (uint8_t k = 0; k < next.scratchCount; k++)
+    for (uint8_t k = 0; k < next.scratchCount; k++) {
+        if (overlapsAny(next.scratch[k], chain.depths, chain.depthCount))
+            return DrainCause::Depth;
         if (overlapsAny(next.scratch[k], chain.written, chain.writtenCount) ||
             overlapsAny(next.scratch[k], chain.sampled, chain.sampledCount))
             return DrainCause::Scratch;
+    }
     for (uint8_t s = 0; s < next.sampledCount; s++) {
         const HazardImage &read = next.sampled[s];
+        if (overlapsAny(read, chain.depths, chain.depthCount))
+            return DrainCause::Depth;
         if (overlapsAny(read, chain.scratch, chain.scratchCount))
             return DrainCause::Scratch;
         for (uint8_t j = 0; j < chain.writtenCount; j++) {
@@ -217,25 +234,37 @@ constexpr bool pixelBarrierHolds(const PassChain &chain, const PassUses &next)
 
 constexpr bool passesIndependent(const PassChain &chain, const PassUses &next)
 {
-    if (!next.known || !chain.valid || next.depthStencil || chain.depth)
+    if (!next.known || !chain.valid || chain.unknownDepth)
         return false;
+    if (next.depthStencil) {
+        if (!next.depth.va || !next.depth.bytes)
+            return false;
+        if (overlapsAny(next.depth, chain.depths, chain.depthCount) ||
+            overlapsAny(next.depth, chain.written, chain.writtenCount) ||
+            overlapsAny(next.depth, chain.sampled, chain.sampledCount) ||
+            overlapsAny(next.depth, chain.scratch, chain.scratchCount))
+            return false;
+    }
     for (uint8_t w = 0; w < next.writtenCount; w++) {
         const HazardImage &target = next.written[w];
-        if (overlapsAny(target, chain.written, chain.writtenCount) ||
+        if (overlapsAny(target, chain.depths, chain.depthCount) ||
+            overlapsAny(target, chain.written, chain.writtenCount) ||
             overlapsAny(target, chain.sampled, chain.sampledCount) ||
             overlapsAny(target, chain.scratch, chain.scratchCount))
             return false;
     }
     for (uint8_t k = 0; k < next.scratchCount; k++) {
         const HazardImage &scratch = next.scratch[k];
-        if (overlapsAny(scratch, chain.written, chain.writtenCount) ||
+        if (overlapsAny(scratch, chain.depths, chain.depthCount) ||
+            overlapsAny(scratch, chain.written, chain.writtenCount) ||
             overlapsAny(scratch, chain.sampled, chain.sampledCount) ||
             overlapsAny(scratch, chain.scratch, chain.scratchCount))
             return false;
     }
     for (uint8_t s = 0; s < next.sampledCount; s++) {
         const HazardImage &read = next.sampled[s];
-        if (overlapsAny(read, chain.written, chain.writtenCount) ||
+        if (overlapsAny(read, chain.depths, chain.depthCount) ||
+            overlapsAny(read, chain.written, chain.writtenCount) ||
             overlapsAny(read, chain.scratch, chain.scratchCount))
             return false;
     }
@@ -263,7 +292,13 @@ inline void advanceChain(PassChain &chain, const PassUses &next, bool drained)
     if (drained)
         chain.reset();
     chain.valid = next.known && (drained || chain.valid);
-    chain.depth = chain.depth || next.depthStencil;
+    if (next.depthStencil) {
+        if (!next.depth.va || !next.depth.bytes)
+            chain.unknownDepth = true;
+        else if (chain.valid)
+            chain.valid = addOnce(chain.depths, chain.depthCount, next.depth);
+    }
+    chain.depth = chain.unknownDepth || chain.depthCount > 0;
     for (uint8_t w = 0; w < next.writtenCount && chain.valid; w++)
         chain.valid = addOnce(chain.written, chain.writtenCount, next.written[w]);
     for (uint8_t s = 0; s < next.sampledCount && chain.valid; s++)

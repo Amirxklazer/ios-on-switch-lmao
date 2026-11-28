@@ -34,15 +34,24 @@ BlitEncoder *CommandBuffer::blit()
     // what the render work before wrote is complete before the copy engine reads it (NVK: a WFI on the 3D subchannel; the
     // switch to the copy subchannel then waits for the 3D engine anyway)
     const BarrierForms forms = barrierForms();
+    const bool flushShader = pendingShaderFlush_;
+    if (tiledCache(dev_->k_.info()) && tiledCacheDirty_) {
+        tiledCacheDrain(e.p_, dev_->k_.info());
+        tiledCacheDirty_ = false;
+    }
     [[maybe_unused]] const Opened opened =
         blitOpening(e.p_, switchFormFor(forms.switchForm, lastEngine_, BarrierEngine::Copy), entryFormFor(forms.entry),
-                    lastEngine_);
+                    lastEngine_, flushShader);
     e.before_ = lastEngine_;
     e.beforePassShaderFlushed_ = passShaderFlushed_;
     e.beforeComputeReleased_ = computeReleased_;
+    e.beforePendingShaderFlush_ = pendingShaderFlush_;
     e.opened_ = e.p_.at;
+    e.ceMark_ = e.p_.at;
+    e.usedTwoD_ = false;
     lastEngine_ = BarrierEngine::Copy;
     passShaderFlushed_ = false;
+    pendingShaderFlush_ = false;
     computeReleased_ = false;
     encodersOpened_++;
     activeBlit_ = &e;
@@ -121,6 +130,8 @@ bool Device::copyCallerPages(const Texture &t, std::shared_ptr<void> owner)
 
 void BlitEncoder::room(uint32_t words)
 {
+    if (p_.at != ceMark_)
+        usedTwoD_ = true;
     if (p_.room() >= words + 8)
         return;
     checkRoom(p_, "a blit encoder");
@@ -129,6 +140,7 @@ void BlitEncoder::room(uint32_t words)
     uint64_t va;
     start_ = reinterpret_cast<uint32_t *>(dev_->alloc(dev_->push_, 1 << 14, 256, va));
     p_ = Push{start_, start_ + (1 << 12)};
+    ceMark_ = p_.at;
     cb_->loops_.openSegment(stream());
 }
 
@@ -143,6 +155,7 @@ void BlitEncoder::copyBytes(uint64_t src, uint64_t dst, uint64_t bytes)
                SUBC_COPY);
         p_.inc(CE_LINE_LENGTH_IN, {n, 1}, SUBC_COPY);
         p_.m(CE_LAUNCH_DMA, kLaunchPitch, SUBC_COPY);
+        ceMark_ = p_.at;
         SWITCH_METAL_DIAGNOSTIC(dev_->stats.ceOps++);
         SWITCH_METAL_DIAGNOSTIC(dev_->stats.ceBytes += n);
         done += n;
@@ -162,6 +175,7 @@ void BlitEncoder::fillRun(uint64_t at, uint32_t width, uint32_t height, [[maybe_
     p_.inc(CE_OFFSET_IN_UPPER + 8, {uint32_t(at >> 32), uint32_t(at)}, SUBC_COPY);
     p_.inc(CE_LINE_LENGTH_IN, {width, height}, SUBC_COPY);
     p_.m(CE_LAUNCH_DMA, kFillLaunch | (height > 1 ? 1u << 9 : 0), SUBC_COPY);
+    ceMark_ = p_.at;
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.ceOps++);
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.ceBytes += uint64_t(width) * height * unit);
 }
@@ -175,6 +189,7 @@ void BlitEncoder::fillWords(uint64_t dst, uint64_t bytes, uint32_t word)
     p_.m(CE_SET_REMAP_CONST_A, word, SUBC_COPY);
     p_.m(CE_SET_REMAP_COMPONENTS, kFillConstA | 3u << 16, SUBC_COPY);
     p_.inc(CE_PITCH_IN, {kFillMaxDim * 4, kFillMaxDim * 4}, SUBC_COPY);
+    ceMark_ = p_.at;
     for (uint64_t at = dst, left = bytes & ~uint64_t(3); left >= 4;) {
         const uint64_t words = left / 4;
         const uint32_t width = uint32_t(std::min<uint64_t>(words, kFillMaxDim)),
@@ -195,6 +210,7 @@ void BlitEncoder::fillBytes(uint64_t dst, uint64_t bytes, uint8_t value)
         room();
         p_.m(CE_SET_REMAP_CONST_A, value, SUBC_COPY);
         p_.m(CE_SET_REMAP_COMPONENTS, kFillConstA, SUBC_COPY);
+        ceMark_ = p_.at;
         fillRun(at, uint32_t(n), 1, 1);
     };
     const uint64_t end = dst + bytes, first = std::min((dst + 3) & ~uint64_t(3), end),
@@ -220,6 +236,7 @@ void BlitEncoder::fillTexels(const Texture &t, uint32_t z, uint32_t w, uint32_t 
     room(40);
     p_.m(CE_SET_REMAP_CONST_A, fill.constA, SUBC_COPY);
     p_.m(CE_SET_REMAP_CONST_B, fill.constB, SUBC_COPY);
+    ceMark_ = p_.at;
     const CopySide side = sideOf(t, 0, 0, z);
     copyElements(side, side, w, h, fill.remap, uint32_t(fill.componentBytes) * fill.components);
 }
@@ -259,6 +276,7 @@ void BlitEncoder::fillRect(const Texture &t, uint32_t x, uint32_t y, uint32_t z,
         room(40);
         p_.m(CE_SET_REMAP_CONST_A, a, SUBC_COPY);
         p_.m(CE_SET_REMAP_CONST_B, b, SUBC_COPY);
+        ceMark_ = p_.at;
         copyElements(side, side, w, h, remap, bytes, !first);
         left &= ~done;
     }
@@ -283,16 +301,22 @@ void BlitEncoder::access(const void *read, const void *write)
 void BlitEncoder::barrier()
 {
     room(8);
-    p_.m(WAIT_FOR_IDLE, 0);
+    if (usedTwoD_) {
+        p_.m(WAIT_FOR_IDLE, 0);
+        usedTwoD_ = false;
+    }
     p_.inc(CE_LINE_LENGTH_IN, {0, 0}, SUBC_COPY);
     constexpr uint32_t kNonPipelined = 2, kFlush = 1u << 2, kPitchToPitch = 1u << 7 | 1u << 8, kRemap = 1u << 10;
     p_.m(CE_LAUNCH_DMA, kNonPipelined | kFlush | kPitchToPitch | kRemap, SUBC_COPY);
+    ceMark_ = p_.at;
 }
 
 void BlitEncoder::crossKinds()
 {
     room(SWITCH_GM20B_KIND_SWITCH_WORDS);
     kit(p_, switch_gm20b_kind_switch);
+    usedTwoD_ = false;
+    ceMark_ = p_.at;
     reads_ = writes_ = 0;
 }
 
@@ -301,6 +325,7 @@ void BlitEncoder::timestamp(uint64_t va, bool afterCopies)
     room(counters::kTimestampWords);
     cb_->useAddress(va, counters::kRecordBytes, true);
     counters::emitCopy(p_, va, afterCopies);
+    ceMark_ = p_.at;
 }
 
 void BlitEncoder::generate(Texture &t, uint32_t fmt2d, uint32_t first, uint32_t last,
@@ -312,6 +337,7 @@ void BlitEncoder::generate(Texture &t, uint32_t fmt2d, uint32_t first, uint32_t 
     cb_->use(t, true);
     room(uint32_t(fx::generateWords(c->layout, first, last) * layers));
     fx::emitGenerateLayers(p_, c->layout, c->va, fmt2d, first, last, firstLayer, layers, point);
+    usedTwoD_ = true;
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.chainGenerates++);
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.mipTwodLevels += last - first);
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.mipTwodUnproven += unproven);
@@ -325,6 +351,7 @@ void BlitEncoder::end()
         cb_->lastEngine_ = before_;
         cb_->passShaderFlushed_ = beforePassShaderFlushed_;
         cb_->computeReleased_ = beforeComputeReleased_;
+        cb_->pendingShaderFlush_ = beforePendingShaderFlush_;
     }
     checkRoom(p_, "a blit encoder");
     cb_->loops_.closeSegment(stream());

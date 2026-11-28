@@ -37,9 +37,8 @@ struct FetchFreeForm {
     uint8_t rung = FetchNone;  // FetchBlend or FetchIteratedBlend; FetchNone: not a fetch-free form
     uint8_t colour = 0;        // the colour it blends
     uint8_t programWords = 0, constants = 0;
-    uint64_t program = 0;        // the iterated blend program's name (PackIteratedBlend::name)
-    uint32_t sampledSlots = 0;   // the fragment texture slots its program samples
-    bool samplesPast32 = false;  // it samples a fragment texture sampledSlots cannot name (24B119's slots 32 to 127)
+    uint64_t program = 0;            // the iterated blend program's name (PackIteratedBlend::name)
+    uint64_t sampledSlots[2] = {};   // fragment texture slots 0..127 its program samples
     // a colour matrix form's: the fragment buffer the matrix is in, its bytes from the bind offset and its words there,
     // which each draw's macro call reads (kNoUniform: the program is the record's)
     uint8_t matrixSlot = kNoUniform;
@@ -72,12 +71,8 @@ inline FetchFreeForm fetchFreeForm(const PackPipeline &pp, const PackIteratedBle
         const SetEntries entries(pp, far);
         for (uint32_t k = 0; k < entries.size(); k++) {
             const PackEntry &e = entries[k];
-            if ((e.kind == EntryTexture || e.kind == EntryTexture3d) && handleStage(e) == 1) {
-                if (e.slot < 32)
-                    f.sampledSlots |= 1u << e.slot;
-                else
-                    f.samplesPast32 = true;
-            }
+            if ((e.kind == EntryTexture || e.kind == EntryTexture3d) && handleStage(e) == 1 && e.slot < 128)
+                f.sampledSlots[e.slot >> 6] |= 1ull << (e.slot & 63);
         }
         f.program = rung == FetchIteratedBlend ? iterated->name : 0;
         f.programWords = rung != FetchIteratedBlend ? 0 : matrix ? kMatrixProgramWords : iterated->count;
@@ -170,18 +165,24 @@ constexpr bool unorm8Image(uint32_t format)
     return format == 1 || format == 10 || format == 30 || format == 70 || format == 80;
 }
 
-// Whether the textures bound at `slots` are all images of unorm8 codes: what blends is 8-bit content, texture samples of
-// unorm8 images (x1-units UNITS.md's 8-bit sources), within one code of Metal at any depth; false where it samples none
-template <class Texture> bool eightBitSamples(uint32_t slots, const Texture *const bound[])
+// Whether the textures bound at `slots` (slots 0..127) are all images of unorm8 codes; a draw sampling no textures
+// produces no wide/sRGB texture input and is treated as exact.
+template <class Texture> bool eightBitSamples(const uint64_t slots[2], const Texture *const bound[])
 {
-    if (!slots)
-        return false;
-    for (; slots; slots &= slots - 1) {
-        const Texture *t = bound[__builtin_ctz(slots)];
-        if (!t || !unorm8Image(t->format))
-            return false;
+    for (uint32_t word = 0; word < 2; word++) {
+        for (uint64_t mask = slots[word]; mask; mask &= mask - 1) {
+            const Texture *t = bound[word * 64u + uint32_t(__builtin_ctzll(mask))];
+            if (!t || !unorm8Image(t->format))
+                return false;
+        }
     }
     return true;
+}
+
+template <class Texture> bool eightBitSamples(uint32_t slots, const Texture *const bound[])
+{
+    const uint64_t wide[2] = {slots, 0};
+    return eightBitSamples(wide, bound);
 }
 
 // Whether the form's program is worth its passes (kIteratedProven)

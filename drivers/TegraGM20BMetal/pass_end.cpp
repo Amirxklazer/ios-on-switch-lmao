@@ -9,6 +9,7 @@
 #include "mme.h"
 #include "mixed_samples.h"
 #include "multisample.h"
+#include "nvn_probes.h"
 #include "rotated_pass.h"
 #include "shader_tests.h"
 #include "shader_test_push.h"
@@ -145,7 +146,7 @@ void RenderEncoder::end()
     }
     // a slot taken for a region the pass ended without (invalidated, or a depth whose memory no write could be matched
     // against) goes back: the job's owner could never take it again
-    if (zcull_.slot >= 0 && !cb_->zcullPlanes_.holdsSlot(zcull_.slot))
+    if (zcull_.slot >= 0 && !cb_->zcullPlanes_.holdsSlot(zcull_.slot) && !d.zcullCarry_.hasPersistentSlot(zcull_.slot))
         d.zcullSlots_.release(zcull_.slot);
     writeRaster(p_, Raster());
     if (rot_.turned()) {
@@ -195,9 +196,10 @@ void RenderEncoder::end()
     if (drew_ && !flush && tiledCache(d.k_.info()))
         cb_->taken_.flushes++;
 #endif
-#if SWITCH_METAL_DIAGNOSTICS
-    nvnPassEnd();
-#endif
+    if (p_.room() < 2 * 11)
+        reserve();
+    [[maybe_unused]] const uint32_t nvnDiscards = nvnEmitPassEnd(p_, pass_, zcull_);
+    SWITCH_METAL_DIAGNOSTIC(d.stats.nvnStencilPasses += zcull_.stencilOn; d.stats.nvnDiscards += nvnDiscards);
     const bool measured = measurePass(drew_ && flush);
     if (drew_ && flush)
         tiledCacheDrain(p_, d.k_.info());
@@ -205,8 +207,6 @@ void RenderEncoder::end()
         emitDrawStamp(p_, d.stamps_.va, candidate_.slot, true, candidate_.payload);
     const bool bodyShaderFlushed =
         attachmentWrites_.storage || cb_->passBufferWrites_ || passShaderWrites_ || planned_.shaderWrites;
-    if (bodyShaderFlushed)
-        p_.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
     checkRoom(p_, "a pass body");
     if (p_.at > bodyStart_)
         bodies_.push_back({bodyStart_, p_.at});
@@ -224,7 +224,7 @@ void RenderEncoder::end()
                           startStampCount_ * counters::kTimestampWords + kDrawStampWords +
                           (separate_.stencil ? 64 + 128 * layers : 0) + (zetaShadowOf_ ? zetaShadowWords(layers) : 0) +
                           (rasterSamples_ > samples_ ? 3 * kSampleWords + kTirWords + 16 : 0) + kTimedPassWords;
-    const uint32_t totalRoom = room + (uint32_t(cl.size()) + 3) * kTiledCacheSizeWords + 2 * kTiledCacheFlushWords;
+    const uint32_t totalRoom = room + (uint32_t(cl.size()) + 3) * kTiledCacheSizeWords + 4 * kTiledCacheFlushWords + 4;
     uint64_t va;
     uint32_t *start = reinterpret_cast<uint32_t *>(d.alloc(d.push_, totalRoom * 4, 256, va));
     Push p{start, start + totalRoom};
@@ -239,16 +239,28 @@ void RenderEncoder::end()
     cb_->passBufferWrites_ = false;
     cb_->inRender_ = false;
     const PassForm pass = forms.pass != PassForm::Rule ? forms.pass : passRule(before, uses);
+    const bool willDrain = before != BarrierEngine::None &&
+                           !(before == BarrierEngine::ThreeD && (pass == PassForm::PixelOrdered || pass == PassForm::None));
+    const bool needPixelFlush = before == BarrierEngine::ThreeD && pass == PassForm::PixelOrdered;
+    if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && (willDrain || needPixelFlush)) {
+        tiledCacheDrain(p, d.k_.info());
+        cb_->tiledCacheDirty_ = false;
+    }
     const bool alreadyIdle = forms.pass == PassForm::Rule && cb_->passShaderFlushed_;
+    const bool flushPriorShader = cb_->pendingShaderFlush_;
     const Opened opened = passOpening(p, pass, switchFormFor(forms.switchForm, before, BarrierEngine::ThreeD),
-                                      entryFormFor(forms.entry), before, cb_->prevBufferWrites_, alreadyIdle);
+                                      entryFormFor(forms.entry), before, cb_->prevBufferWrites_, alreadyIdle,
+                                      flushPriorShader);
     if (cb_->takeKindSwitch())
         kit(p, switch_gm20b_kind_switch);
     advanceChain(cb_->chain_, uses, opened != Opened::Pass);
-    if (opened != Opened::Pass)
+    if (opened != Opened::Pass) {
         cb_->prevBufferWrites_ = false;
+        cb_->pendingShaderFlush_ = false;
+    }
     cb_->prevBufferWrites_ |= hadBufferWrites;
-    cb_->passShaderFlushed_ = bodyShaderFlushed;
+    cb_->pendingShaderFlush_ |= bodyShaderFlushed;
+    cb_->passShaderFlushed_ = false;
     cb_->computeReleased_ = false;
     cb_->lastEngine_ = BarrierEngine::ThreeD;
     SWITCH_METAL_DIAGNOSTIC(cb_->taken_.count(opened));
@@ -387,7 +399,12 @@ void RenderEncoder::end()
             totalBpp += t->bpp * std::max<uint32_t>(t->samples, 1u);
     if (const Texture *z = zs.texture)
         totalBpp += z->bpp * std::max<uint32_t>(z->samples, 1u);
-    tiledCacheSetSize(p, d.k_.info(), tiledCacheTileSize(totalBpp), cb_->tiledCacheSize_);
+    const uint32_t nextTileSize = tiledCacheTileSize(totalBpp);
+    if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && nextTileSize != cb_->tiledCacheSize_) {
+        tiledCacheDrain(p, d.k_.info());
+        cb_->tiledCacheDirty_ = false;
+    }
+    tiledCacheSetSize(p, d.k_.info(), nextTileSize, cb_->tiledCacheSize_);
     // ahead of the depth clear, which sets the region, or the load of a stored one; over the plane the pass renders (a
     // turned drawable's own axes, zcullBegin)
     bool zcullAfterTir = false;
@@ -395,12 +412,14 @@ void RenderEncoder::end()
     zcullAfterTir = zcull_.candidate && (tirProbe_ & kTirProbeZcullAfter);
 #endif
     const auto zcullWords = [&] {
-        uint32_t criterion = 0, regionFormat = 0, zFormat = ~0u;
+        uint32_t criterion = (zcull_.criterionSeen && !zcull_.criterionConflict) ? zcull_.criterion : 0u;
+        uint32_t regionFormat = 0, zFormat = ~0u;
 #if SWITCH_METAL_DIAGNOSTICS
         if (const uint32_t c = d.probeZcullCriterion.load(std::memory_order_relaxed))
             criterion = zcullCriterion(c & 0xff, c >> 8 & 0xff, c >> 16 & 0xff);
-        nvnZcullFormats(p, zs, regionFormat, zFormat);
 #endif
+        [[maybe_unused]] const bool nvnFmt = nvnEmitZcullFormats(p, zs, zcull_.stencilOn, regionFormat, zFormat);
+        SWITCH_METAL_DIAGNOSTIC(d.stats.nvnFormatPasses += nvnFmt);
         zcullRegionWords(p, zcull_.region, zs.texture->format, zcull_.dir, zcull_.storage, zcull_.storageBytes,
                          criterion, regionFormat, zFormat);
         if (zcull_.load)
@@ -483,9 +502,8 @@ void RenderEncoder::end()
     }
     if (drew_) {
         cb_->tiledCacheDirty_ = !flush;
-    } else if (cleared && flush) {
-        tiledCacheDrain(p, d.k_.info());
-        cb_->tiledCacheDirty_ = false;
+    } else if (cleared) {
+        cb_->tiledCacheDirty_ = true;
     }
     if (measured)
         emitDrawStamp(p, d.stamps_.va, candidate_.slot, false, candidate_.payload);
@@ -506,9 +524,18 @@ void RenderEncoder::end()
     for (uint32_t j = 0; j < pass_.count && j < 8; j++)
         stores |= shadowOf_[j] && pass_.color[j].store;
     if (stores) {
-        const uint32_t room2 = 8 + 8 * 32 * layers + (zetaShadowOf_ ? zetaShadowWords(layers) : 0);
+        const uint32_t room2 =
+            16 + kTiledCacheFlushWords + 8 * 32 * layers + (zetaShadowOf_ ? zetaShadowWords(layers) : 0);
         uint32_t *at = reinterpret_cast<uint32_t *>(d.alloc(d.push_, room2 * 4, 256, va));
         Push q{at, at + room2};
+        if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_) {
+            tiledCacheDrain(q, d.k_.info());
+            cb_->tiledCacheDirty_ = false;
+        }
+        if (cb_->pendingShaderFlush_) {
+            q.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
+            cb_->pendingShaderFlush_ = false;
+        }
         for (uint32_t j = 0; j < pass_.count && j < 8; j++) {
             const Texture *o = shadowOf_[j];
             if (!o || !pass_.color[j].store)
@@ -539,9 +566,17 @@ void RenderEncoder::end()
     if (const uint8_t aspects =
             (separate_.storeDepth ? kShaderTestDepth : 0) | (separate_.storeStencil ? kShaderTestStencil : 0);
         separate_.stencil && aspects) {
-        const uint32_t room3 = 64 + 128 * std::max(pass_.layers, 1u);
+        const uint32_t room3 = 72 + kTiledCacheFlushWords + 128 * std::max(pass_.layers, 1u);
         uint32_t *at = reinterpret_cast<uint32_t *>(d.alloc(d.push_, room3 * 4, 256, va));
         Push q{at, at + room3};
+        if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_) {
+            tiledCacheDrain(q, d.k_.info());
+            cb_->tiledCacheDirty_ = false;
+        }
+        if (cb_->pendingShaderFlush_) {
+            q.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
+            cb_->pendingShaderFlush_ = false;
+        }
         copySeparateZeta(q, aspects, false);
         checkRoom(q, "a pass's separate depth and stencil stores");
         cb_->segment(at, q.at);

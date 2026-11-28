@@ -647,4 +647,62 @@ TEST(GM20BRegion, MeetsTilesGroupsSameTileWritesAndElidesDisjointTiles)
     EXPECT_FALSE(written.meetsTiles(outDisjoint));
 }
 
+TEST(GM20BRegion, NonOverlappingQuadsAcceptsDisjointMultiQuadBatchesAndRestartStrips)
+{
+    std::vector<float> v = positions({
+        {10, 10}, {90, 10}, {10, 90}, {90, 90},     // quad 0
+        {120, 10}, {200, 10}, {120, 90}, {200, 90}, // quad 1 (disjoint)
+        {50, 50}, {150, 50}, {50, 150}, {150, 150}, // quad 2 (overlaps quad 0 and quad 1)
+    });
+    std::vector<float> dummy;
+    gm20b::DrawGeometry g = quad(dummy, 0, 0, 10, 10);
+    g.positions.base = reinterpret_cast<const uint8_t *>(v.data());
+    g.positionBytes = v.size() * sizeof(float);
+
+    const uint16_t twoDisjointList[12] = {0, 1, 2, 1, 3, 2, 4, 5, 6, 5, 7, 6};
+    g.indices = reinterpret_cast<const uint8_t *>(twoDisjointList);
+    g.indexSize = 2;
+    g.count = 12;
+    g.strip = false;
+    gm20b::WrittenRegion::Analysis disjointList(g);
+    EXPECT_TRUE(gm20b::WrittenRegion::nonOverlappingQuads(disjointList, true));
+
+    const uint16_t twoOverlappingList[12] = {0, 1, 2, 1, 3, 2, 8, 9, 10, 9, 11, 10};
+    g.indices = reinterpret_cast<const uint8_t *>(twoOverlappingList);
+    gm20b::WrittenRegion::Analysis overlapList(g);
+    EXPECT_FALSE(gm20b::WrittenRegion::nonOverlappingQuads(overlapList, true));
+
+    const uint16_t restartStrips[9] = {0, 1, 2, 3, 0xffff, 4, 5, 6, 7};
+    g.indices = reinterpret_cast<const uint8_t *>(restartStrips);
+    g.count = 9;
+    g.strip = true;
+    gm20b::WrittenRegion::Analysis disjointStrips(g);
+    EXPECT_TRUE(gm20b::WrittenRegion::nonOverlappingQuads(disjointStrips, false));
+
+    const uint16_t indexedQuadStrip[4] = {0, 1, 2, 3};
+    g.indices = reinterpret_cast<const uint8_t *>(indexedQuadStrip);
+    g.count = 4;
+    gm20b::WrittenRegion::Analysis singleIndexedStrip(g);
+    EXPECT_TRUE(gm20b::WrittenRegion::nonOverlappingQuads(singleIndexedStrip, false));
+}
+
+TEST(GM20BRegion, RopLayersTrackDisjointRectanglesIndependently)
+{
+    gm20b::WrittenRegion written;
+    const gm20b::PixelBox left = {0, 0, 100, 100};
+    const gm20b::PixelBox right = {200, 0, 300, 100};
+    const gm20b::PixelBox overlapLeft = {50, 50, 150, 150};
+    written.addRopLayer(0, left);
+    written.addRopLayer(0, left);
+    EXPECT_EQ(written.ropLayersAt(0, left), 2u);
+    EXPECT_EQ(written.ropLayersAt(0, right), 0u);
+    EXPECT_EQ(written.ropLayersAt(0, overlapLeft), 2u);
+    written.addRopLayer(0, right);
+    EXPECT_EQ(written.ropLayersAt(0, right), 1u);
+    written.clear();
+    EXPECT_EQ(written.ropLayersAt(0, left), 2u) << "fetch barrier clears written boxes, not ROP layers";
+    written.clearRopLayers();
+    EXPECT_EQ(written.ropLayersAt(0, left), 0u);
+}
+
 }  // namespace

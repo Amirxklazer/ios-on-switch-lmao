@@ -379,8 +379,24 @@ private:
     bool passBufferWrites_ = false;
     bool prevBufferWrites_ = false;
     bool passShaderFlushed_ = false;
+    bool pendingShaderFlush_ = false;
     bool computeReleased_ = false;
     bool tiledCacheDirty_ = false;
+    uint64_t geometryRevision_ = 0;
+    uint64_t entryChannelGen_ = 0;
+    bool entryNeedsShaderData_ = true;
+    bool entryNeedsTexData_ = true;
+    uint64_t computeTicInvalidated_ = 0, computeTscInvalidated_ = 0, computeHeaderGen_ = 0;
+    uint64_t computeTicBefore_ = 0, computeTscBefore_ = 0, computeHeaderGenBefore_ = 0;
+    bool computeHeaderUpdated_ = false;
+#if !SWITCH_METAL_DIAGNOSTICS
+    BandRate *releaseRate_ = nullptr;
+    uint64_t releaseUnits_ = 0;
+    uint32_t releaseBands_ = 0;
+    uint32_t releaseSeq_ = 0;
+    uint64_t releaseSubmitNs_ = 0;
+    uint64_t releaseLastCheckNs_ = 0;
+#endif
     std::map<uint64_t, KindRanges> cbArenaKinds_;
     std::map<uint64_t, uint64_t> cbCrossSeen_;
     bool hasEncodedWork() const;
@@ -479,6 +495,7 @@ private:
     uint32_t *shaderInvalidate_ = nullptr;
     uint32_t *samplerInvalidate_ = nullptr;
     uint32_t *headerInvalidate_ = nullptr;
+    uint32_t *texDataInvalidate_ = nullptr;
     uint32_t prologueDwords_ = 0;
     // the split draws' prologues (RenderEncoder::launchSplit), launched in one compute segment after the submission prologue
     std::vector<SplitLaunch> splits_;

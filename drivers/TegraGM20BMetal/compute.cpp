@@ -16,6 +16,7 @@
 #include <os/log.h>
 #include "sampler_map.h"
 #include "slm.h"
+#include "tiled_cache.h"
 #include "view.h"
 
 #include <algorithm>
@@ -191,11 +192,37 @@ ComputeEncoder::ComputeEncoder(CommandBuffer &cb, Device &dev) : cb_(cb), dev_(d
     start_ = reinterpret_cast<uint32_t *>(dev_.alloc(dev_.push_, kEncoderWords * 4, 256, va));
     p_ = Push{start_, start_ + kEncoderWords};
     cb_.loops_.openSegment(stream());
+    if (tiledCache(dev_.k_.info()) && cb.tiledCacheDirty_) {
+        tiledCacheDrain(p_, dev_.k_.info());
+        cb.tiledCacheDirty_ = false;
+    }
     const BarrierForms forms = cb.barrierForms();
     const bool alreadyIdle = forms.switchForm == SwitchForm::Rule && cb.computeReleased_;
+    const uint64_t chGen = dev.channelGeneration();
+    if (!cb.computeHeaderUpdated_) {
+        cb.computeTicBefore_ = cb.computeTicInvalidated_;
+        cb.computeTscBefore_ = cb.computeTscInvalidated_;
+        cb.computeHeaderGenBefore_ = cb.computeHeaderGen_;
+        cb.computeHeaderUpdated_ = true;
+    }
+    if (cb.computeHeaderGen_ != chGen) {
+        cb.computeTicInvalidated_ = 0;
+        cb.computeTscInvalidated_ = 0;
+        cb.computeHeaderGen_ = chGen;
+    }
+    const uint64_t ticGen = dev.ticWritten_.load(std::memory_order_acquire);
+    const uint64_t tscGen = dev.tscWritten_.load(std::memory_order_acquire);
+    const bool invHeaders = ticGen != cb.computeTicInvalidated_;
+    const bool invSamplers = tscGen != cb.computeTscInvalidated_;
+    if (invHeaders)
+        cb.computeTicInvalidated_ = ticGen;
+    if (invSamplers)
+        cb.computeTscInvalidated_ = tscGen;
     [[maybe_unused]] const Opened opened =
         computeEncoderOpening(p_, switchFormFor(forms.switchForm, cb.lastEngine_, BarrierEngine::Compute),
-                              entryFormFor(forms.entry), cb.lastEngine_, alreadyIdle);
+                              entryFormFor(forms.entry), cb.lastEngine_, alreadyIdle, invSamplers, invHeaders,
+                              cb.pendingShaderFlush_);
+    cb.pendingShaderFlush_ = false;
     cb.lastEngine_ = BarrierEngine::Compute;
     cb.passShaderFlushed_ = false;
     cb.computeReleased_ = false;
@@ -906,6 +933,7 @@ bool ComputeEncoder::dispatchRegion(const ComputeRegion &part, const std::array<
     }
     bool selfMeasured = false;
     DrawTiming selfTiming;
+#if SWITCH_METAL_DIAGNOSTICS
     if (pieces > 1 && first && last && !looping && !dev_.compositorClass()) {
         dispatches_++;
         if (cb_.timings.size() < kMeasuredPerCommandBuffer && measure(state_->rate, units)) {
@@ -920,6 +948,9 @@ bool ComputeEncoder::dispatchRegion(const ComputeRegion &part, const std::array<
     } else if (first) {
         noteDispatch(units, looping, pieces);
     }
+#else
+    (void)units;
+#endif
     slotTableVa_ = 0;
     for (uint32_t i = 0; i < pieces; i++) {
         const DispatchPiece piece = dispatchPiece(grid, axis, i, pieces);
@@ -1023,6 +1054,7 @@ void ComputeEncoder::cutBatch()
 // dispatch leaves it unread. The pick is counted at the end whether or not a start stamp went out.
 void ComputeEncoder::noteDispatch(uint64_t units, bool looping, uint32_t pieces)
 {
+#if SWITCH_METAL_DIAGNOSTICS
     if (++dispatches_ != 1 || looping || dev_.compositorClass() || cb_.timings.size() >= kMeasuredPerCommandBuffer)
         return;
     candidate_ = {&state_->rate, units, 0, 0, state_->rec->keyHash, state_->instructions, pieces};
@@ -1033,6 +1065,11 @@ void ComputeEncoder::noteDispatch(uint64_t units, bool looping, uint32_t pieces)
     candidate_.payload = n + 1 ? n + 1 : 1;
     room(kStampWords);
     emitStamp(p_, dev_.stamps_.va + drawStampOffset(candidate_.slot, false), candidate_.payload);
+#else
+    (void)units;
+    (void)looping;
+    (void)pieces;
+#endif
 }
 
 // The root table words of the kernel's reads through argument buffers: the device's root table and ExecutionStatus
@@ -1084,11 +1121,13 @@ void ComputeEncoder::timestamp(uint64_t va)
 void ComputeEncoder::end()
 {
     room(8 + kStampWords);
+#if SWITCH_METAL_DIAGNOSTICS
     if (dispatches_ == 1 && candidate_.rate && measure(*candidate_.rate, candidate_.units) && candidate_.payload) {
         noteProbeBands(*candidate_.rate, candidate_.bands);
         emitStamp(p_, dev_.stamps_.va + drawStampOffset(candidate_.slot, true), candidate_.payload);
         cb_.timings.push_back(candidate_);
     }
+#endif
     if (dispatched_)
         computeRelease(p_);
     cb_.computeReleased_ = true;

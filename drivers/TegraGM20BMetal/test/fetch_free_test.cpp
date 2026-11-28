@@ -157,35 +157,45 @@ TEST(GM20BFetchFree, AFormKnowsTheFragmentTexturesItSamples)
     pp.entry[1] = {8, gm20b::EntryTexture, 1, 5, 0, 0, 0};
     pp.entry[2] = {16, gm20b::EntryUbo, 2, 0, 0, 0, 0};
     const gm20b::FetchFreeForm f = gm20b::fetchFreeForm(pp, nullptr);
-    EXPECT_EQ(f.sampledSlots, 1u << 3) << "the fragment stage's texture alone";
-    EXPECT_FALSE(f.samplesPast32);
+    EXPECT_EQ(f.sampledSlots[0], uint64_t(1) << 3) << "the fragment stage's texture alone";
+    EXPECT_EQ(f.sampledSlots[1], 0u);
 }
 
-// 24B119's fragment slots 32 to 127: a form sampling one is never a draw of eight-bit sources, whatever it binds there
-TEST(GM20BFetchFree, AFormSamplingAFragmentSlotPast31KnowsItSamplesOneSampledSlotsCannotName)
+TEST(GM20BFetchFree, AFormNamesFragmentSlotsAcrossAll128Slots)
 {
     gm20b::PackPipeline pp = formRecord(0, gm20b::FetchBlend);
-    gm20b::setEntryCount(pp, 3);
+    gm20b::setEntryCount(pp, 4);
     pp.entry[0] = {0, gm20b::EntryTexture, 2, 31, 0, 0, 0};
     pp.entry[1] = {8, gm20b::EntryTexture, 2, 64, 0, 0, 0};
-    pp.entry[2] = {16, gm20b::EntryTexture, 1, 127, 0, 0, 0};
+    pp.entry[2] = {16, gm20b::EntryTexture, 2, 127, 0, 0, 0};
+    pp.entry[3] = {24, gm20b::EntryTexture, 1, 90, 0, 0, 0};
     const gm20b::FetchFreeForm f = gm20b::fetchFreeForm(pp, nullptr);
-    EXPECT_EQ(f.sampledSlots, 1u << 31);
-    EXPECT_TRUE(f.samplesPast32);
+    EXPECT_EQ(f.sampledSlots[0], uint64_t(1) << 31);
+    EXPECT_EQ(f.sampledSlots[1], (uint64_t(1) << 0) | (uint64_t(1) << 63));
 }
 
 struct Image {
     uint32_t format = 0;
 };
 
-TEST(GM20BFetchFree, EightBitSourcesAreSamplesOfUnorm8ImagesOnly)
+TEST(GM20BFetchFree, EightBitSourcesAreSamplesOfUnorm8ImagesOrZeroTextures)
 {
     const Image bgra{80}, rgba{70}, srgb{81}, half{115};
-    const Image *bound[4] = {&bgra, &rgba, &srgb, &half};
+    const Image *bound[128] = {};
+    bound[0] = &bgra;
+    bound[1] = &rgba;
+    bound[2] = &srgb;
+    bound[3] = &half;
+    bound[64] = &bgra;
+    bound[127] = &half;
     EXPECT_TRUE(gm20b::eightBitSamples(0b11u, bound));
     EXPECT_FALSE(gm20b::eightBitSamples(0b101u, bound)) << "sRGB samples are decoded off the codes";
     EXPECT_FALSE(gm20b::eightBitSamples(0b1001u, bound));
-    EXPECT_FALSE(gm20b::eightBitSamples(0u, bound)) << "a colour no image gives";
+    EXPECT_TRUE(gm20b::eightBitSamples(0u, bound)) << "zero sampled textures is exact";
+    const uint64_t highOk[2] = {0b11u, uint64_t(1) << 0};
+    const uint64_t highBad[2] = {0b11u, uint64_t(1) << 63};
+    EXPECT_TRUE(gm20b::eightBitSamples(highOk, bound));
+    EXPECT_FALSE(gm20b::eightBitSamples(highBad, bound));
     const Image *none[1] = {nullptr};
     EXPECT_FALSE(gm20b::eightBitSamples(1u, none));
 }

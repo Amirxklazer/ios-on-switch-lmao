@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // See render_encoder.h (RenderEncoder's draws).
 #include "lock.h"
+#include "ca_catch_all.h"
+#include "clear_box.h"
 #include "icb.h"
 #include "gpu.h"
 #include "kit.h"
@@ -22,6 +24,26 @@ namespace gm20b {
 namespace {
 // An instance of a draw: BEGIN with INSTANCE_ID SUBSEQUENT (two words), the first vertex or index and the count (three), END
 constexpr uint32_t kInstanceWords = 6;
+
+struct DrawFormHint {
+    PixelBox ropBox;
+    bool hasRopBox = false;
+    bool disjointQuads = false;
+};
+
+thread_local const DrawFormHint *gDrawFormHint = nullptr;
+
+struct ScopedDrawFormHint {
+    const DrawFormHint *prev;
+    explicit ScopedDrawFormHint(const DrawFormHint &hint) : prev(gDrawFormHint)
+    {
+        gDrawFormHint = &hint;
+    }
+    ~ScopedDrawFormHint()
+    {
+        gDrawFormHint = prev;
+    }
+};
 
 // A split draw's samples 1-3 (mixed_samples.h splitsSamples): `again` drawn under their sample mask, colour writes off,
 // and the pixel stage off for MixedDraw::Split. `p` is the encoder's body, which `reserve` replaces when it runs short.
@@ -136,7 +158,33 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
             return draw(primitive, first, count, instances, baseInstance, why);
         });
     SWITCH_METAL_ENCODE_SPAN(Draw);
-    Pipeline *pl = formFor(pipeline_, {primitive, count, instances, false, false});
+    DrawFormHint hint;
+    if (pipeline_ && (pipeline_->fetchBits || pipeline_->storageBits) && count && instances) {
+        uint32_t x[2], y[2];
+        viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
+        const PixelBox limit = {x[0], y[0], x[1], y[1]};
+        hint.ropBox = limit;
+        hint.hasRopBox = true;
+        const bool wantDisjoint = pipeline_->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
+                                  count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
+        const bool wantTightBox = pipeline_->caTransform &&
+                                  __atomic_load_n(&pipeline_->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
+        if (wantDisjoint || wantTightBox) {
+            const DrawGeometry g = geometry(*pipeline_, primitive, first, count, limit);
+            if (g.bounded) {
+                WrittenRegion::Analysis analysis =
+                    geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->geometryPool_);
+                hint.ropBox = analysis.cachedBox();
+                if (wantDisjoint)
+                    hint.disjointQuads = WrittenRegion::nonOverlappingQuads(analysis, primitive == 3);
+            }
+        }
+    }
+    Pipeline *pl = nullptr;
+    {
+        const ScopedDrawFormHint scoped(hint);
+        pl = formFor(pipeline_, {primitive, count, instances, false, false});
+    }
     if (!pl)
         return true;  // m2v drops a draw without a pipeline (parity 0006) the same way
     called_ = true;
@@ -279,9 +327,16 @@ Pipeline *RenderEncoder::fetchFreeFor(const Pipeline &pl, [[maybe_unused]] Stora
         t = shadowOf_[f.colour];  // the texture the client holds, not the pool image the pass renders it through
     if (!t)
         return nullptr;
+    const PixelBox ropBox = [&]() -> PixelBox {
+        if (gDrawFormHint && gDrawFormHint->hasRopBox)
+            return gDrawFormHint->ropBox;
+        uint32_t x[2], y[2];
+        viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
+        return {x[0], y[0], x[1], y[1]};
+    }();
     const uint64_t blended = __atomic_load_n(&t->ropBlendSerial, __ATOMIC_RELAXED);
-    FetchFreeDraw draw = {t->format, t->storage.hostVisible && !t->import, ropLayers_[f.colour]};
-    draw.eightBitSources = !f.samplesPast32 && eightBitSamples(f.sampledSlots, textures_[1]);
+    FetchFreeDraw draw = {t->format, t->storage.hostVisible && !t->import, written_.ropLayersAt(f.colour, ropBox)};
+    draw.eightBitSources = eightBitSamples(f.sampledSlots, textures_[1]);
     draw.accumulates = pass_.color[f.colour].load == ColorAttachment::Load && !(covered_ >> f.colour & 1) && blended &&
                        blended != cb_->serial;
     uint8_t forced = 0;
@@ -295,9 +350,8 @@ Pipeline *RenderEncoder::fetchFreeFor(const Pipeline &pl, [[maybe_unused]] Stora
     if (!fetchFreeTaken(f, draw, forced))
         return nullptr;
     SWITCH_METAL_DIAGNOSTIC(if (route) route->free = FreeMiss::None);
-    if (f.rung == FetchBlend && fixedBlendCountsLayer(uint16_t(t->format), draw.eightBitSources) &&
-        ropLayers_[f.colour] < 255)
-        ropLayers_[f.colour]++;
+    if (f.rung == FetchBlend && fixedBlendCountsLayer(uint16_t(t->format), draw.eightBitSources))
+        written_.addRopLayer(f.colour, ropBox);
     if (f.rung == FetchBlend)
         __atomic_store_n(&t->ropBlendSerial, cb_->serial, __ATOMIC_RELAXED);
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetch.fetchFree[f.rung == FetchBlend ? 0 : 1]++);
@@ -342,7 +396,15 @@ Pipeline *RenderEncoder::formFor(Pipeline *pl, const FetchDraw &shape)
     const StorageFallback reason = storageFallback(*pl, barrierTwin);
     if (reason == StorageFallback::None) {
         Pipeline *twin = blendTwin ? blendTwin : barrierTwin;
-        if (forced || !twin || !twinTaken({shape, twin->primitiveId, uint64_t(areaW_) * areaH_, amplifications_ > 1})) {
+        const bool disjointQuads = gDrawFormHint && gDrawFormHint->disjointQuads;
+        const uint64_t areaPixels = uint64_t(areaW_) * areaH_;
+        const bool preferTwin =
+            twin &&
+            (twinTaken({shape, twin->primitiveId, areaPixels, amplifications_ > 1, disjointQuads}) ||
+             (__atomic_load_n(&pl->genericState, __ATOMIC_RELAXED) &&
+              caCatchAllPreferTwin({shape, twin->primitiveId, amplifications_ > 1, disjointQuads,
+                                    caHasBoundColorCube3d(textures_[1], fx::kTexThreeD), areaPixels})));
+        if (forced || !preferTwin) {
 #if SWITCH_METAL_STATS
             route.key = pl->rec ? pl->rec->keyHash : 0;
             route.twin = !twin ? TwinMiss::NoTwin : forced ? TwinMiss::Probe : TwinMiss::Shape;
@@ -389,14 +451,16 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
             return drawIndexed(primitive, count, indexSize, ib, offset, instances, baseVertex, baseInstance, why);
         });
     SWITCH_METAL_ENCODE_SPAN(Draw);
-    Pipeline *pl = formFor(pipeline_, {primitive, count, instances, false, true});
-    if (!pl)
+    if (!pipeline_)
         return true;
     called_ = true;
-    readBits_ |= pl->fetchBits;
-    if (!count || !instances)
+    if (!count || !instances) {
+        Pipeline *pl = formFor(pipeline_, {primitive, count, instances, false, true});
+        readBits_ |= pl->fetchBits;
         return true;
+    }
     if (!ib || (indexSize != 2 && indexSize != 4)) {
+        readBits_ |= pipeline_->fetchBits;
         cb_->skipped = {RefIndexedRange, uint32_t(offset), indexSize, 0};
         cb_->skips++;
         return true;
@@ -443,6 +507,34 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
     drawIndices_ = at;
     drawIndexSize_ = indexSize;
     drawIndexCount_ = count;
+    DrawFormHint hint;
+    if (pipeline_->fetchBits || pipeline_->storageBits) {
+        uint32_t x[2], y[2];
+        viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
+        const PixelBox limit = {x[0], y[0], x[1], y[1]};
+        hint.ropBox = limit;
+        hint.hasRopBox = true;
+        const bool wantDisjoint = pipeline_->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
+                                  count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
+        const bool wantTightBox = pipeline_->caTransform &&
+                                  __atomic_load_n(&pipeline_->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
+        if (wantDisjoint || wantTightBox) {
+            const DrawGeometry g = geometry(*pipeline_, primitive, baseVertex, count, limit);
+            if (g.bounded) {
+                WrittenRegion::Analysis analysis =
+                    geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->geometryPool_);
+                hint.ropBox = analysis.cachedBox();
+                if (wantDisjoint)
+                    hint.disjointQuads = WrittenRegion::nonOverlappingQuads(analysis, primitive == 3);
+            }
+        }
+    }
+    Pipeline *pl = nullptr;
+    {
+        const ScopedDrawFormHint scoped(hint);
+        pl = formFor(pipeline_, {primitive, count, instances, false, true});
+    }
+    readBits_ |= pl->fetchBits;
     const bool ordered = orderedFetch(*pl, {primitive, count, instances, false, true});
     const bool prepared = prepare(pl, primitive, baseVertex, 0, 0, true, why);
     drawIndices_ = nullptr;
@@ -544,7 +636,6 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
     const bool drain = cb_->bufferWrites_.meets(arguments->va + offset, bytes) ||
                        cb_->textureWrites_.meets(arguments->va + offset, bytes);
     if (drain) {
-        p_.m(WAIT_FOR_IDLE, 0);
         p_.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateConstant);
         p_.m(0x0050, 0);  // NV906F_SET_REFERENCE: pre-Turing MME command-fetch visibility (NVK indirect-read barrier)
     }
@@ -685,7 +776,6 @@ bool RenderEncoder::executeSlots(const IcbExecute &x, const char **why)
     if (p_.room() < 16)
         reserve();
     if (x.written || x.range) {
-        p_.m(WAIT_FOR_IDLE, 0);
         p_.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateConstant);
         p_.m(0x0050, 0);  // NV906F_SET_REFERENCE, as indirect(): the fetches wait for the writes before them
     }

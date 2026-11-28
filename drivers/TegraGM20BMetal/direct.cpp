@@ -637,8 +637,7 @@ CompileOutcome directRecord(const NmbDirectState &state, const StageCompile &com
         return CompileOutcome::Refused;
     }
     // a split prologue binds its own constant buffers, set 1 not among them
-    const bool splits = split && !storage.storageMask && !heap.arrays && !draw.spillWords[0] && !draw.spillWords[1] &&
-                        splitsFragment(state);
+    const bool splits = split && !heap.arrays && !draw.spillWords[0] && !draw.spillWords[1] && splitsFragment(state);
     Stages stages(compile, nakLayout, xrPlanes);
     if (const CompileOutcome compiled = stages.compile(state, outputTargets(key), splits, why, 0, kTexsF16Proven);
         compiled != CompileOutcome::Made)

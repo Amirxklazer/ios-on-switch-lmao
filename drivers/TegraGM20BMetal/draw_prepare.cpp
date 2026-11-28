@@ -389,27 +389,45 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         prepared = dev_->variant(*pl, variants, facts | (rot_.turned() ? AssumeTurned : 0u));
         SWITCH_METAL_ENCODE_END(lookupSpan);
     }
+    Pipeline *splitBase = pl;
+    if (rot_.turned()) {
+        if (pl->turnedSource) {
+            Pipeline *turned = __atomic_load_n(&pl->turnedTwin, __ATOMIC_ACQUIRE);
+            if (!turned && !(turned = dev_->makeTurned(*pl))) {
+                *why = rotatedRefusalText(RotatedRefusal::Variant);
+                cb_->refusal = {RefRotated, uint32_t(RotatedRefusal::Variant), rot_.turn};
+                return false;
+            }
+            splitBase = turned;
+            prepared = turned;
+        } else if (pl->turnedVariant) {
+            splitBase = prepared;
+        } else if (prepared != pl && __atomic_load_n(&prepared->splitSource, __ATOMIC_RELAXED) != nullptr) {
+            splitBase = prepared;
+        }
+    } else if (prepared != pl && __atomic_load_n(&prepared->splitSource, __ATOMIC_RELAXED) != nullptr) {
+        splitBase = prepared;
+    }
     SWITCH_METAL_ENCODE_BEGIN(geometrySpan, Geometry);
     const PixelBox limit = {x[0], y[0], x[1], y[1]};
     // splitTwin() re-loads splitSource with acquire before dereferencing; a relaxed null check avoids a per-draw barrier.
-    const bool hasSplit = !indirectGeometry_ && !(rot_.turned() && pl->turnedVariant) &&
-                          __atomic_load_n(&pl->splitSource, __ATOMIC_RELAXED) != nullptr;
-    const bool needGeometry = firstDraw || mayFetch_ || hasSplit || pl->fetchBits != 0;
+    const bool hasSplit = !indirectGeometry_ &&
+                          __atomic_load_n(&splitBase->splitSource, __ATOMIC_RELAXED) != nullptr;
+    const bool needGeometry = firstDraw || mayFetch_ || hasSplit || splitBase->fetchBits != 0;
     std::optional<WrittenRegion::Analysis> geometryAnalysis;
-    Pipeline *twin = pl;
+    Pipeline *twin = splitBase;
     if (needGeometry) {
         DrawGeometry g;
-        if (firstDraw || pl->writeBits || (pl->fetchBits & ~pl->storageBits))
-            g = geometry(*pl, primitive, first, indexed ? drawIndexCount_ : count, limit);
+        if (firstDraw || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits))
+            g = geometry(*splitBase, primitive, first, indexed ? drawIndexCount_ : count, limit);
         else
             g.limit = limit;
         geometryAnalysis.emplace(
             geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->geometryPool_));
     }
     SWITCH_METAL_ENCODE_BEGIN(variantSpan, Variant);
-    // a turned draw of a turned variant's state takes the variant over the generic program's split twin
     if (hasSplit)
-        twin = splitTwin(pl, *geometryAnalysis);
+        twin = splitTwin(splitBase, *geometryAnalysis);
     const Pipeline *launchOnly = nullptr;
     bool generic = false;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -417,18 +435,8 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         launchOnly = twin;
     generic = twin->splitOf && (cb_->splitProbe_ == SplitProbe::Generic || launchOnly);
 #endif
-    if (!generic)
-        pl = twin;
-    // a variant has no split of its own: a draw large enough for the generic program's split twin keeps the twin
-    if (rot_.turned() && pl->turnedSource) {
-        Pipeline *turned = __atomic_load_n(&pl->turnedTwin, __ATOMIC_ACQUIRE);
-        if (!turned && !(turned = dev_->makeTurned(*pl))) {
-            *why = rotatedRefusalText(RotatedRefusal::Variant);
-            cb_->refusal = {RefRotated, uint32_t(RotatedRefusal::Variant), rot_.turn};
-            return false;
-        }
-        pl = turned;
-    } else if (!pl->splitOf && !generic)
+    pl = generic ? splitBase : twin;
+    if (!pl->splitOf && !generic)
         pl = prepared;
     SWITCH_METAL_ENCODE_END(variantSpan);
     if (!whole_ && x[1] > x[0] && y[1] > y[0]) {
@@ -535,12 +543,11 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     if (zcull_.candidate && !zcull_.invalidated && (dsChanged || pl != zcullProgram_)) {
         zcullProgram_ = pl;
         const bool earlyTests = pl->writesMemory[1] && zcullEarlyFragmentTests(pl->methodWords(), pl->methodCount());
-        bool openBounds = false;
+        const bool openBounds = pl->fragmentDepth;
         uint32_t keep = 0;
         const bool depthOn = zeta && zetaHasDepth(zeta->format) && pass_.depthStencil.depthEnabled,
                    stencilOn = zeta && zetaHasStencil(zeta->format) && pass_.depthStencil.stencilEnabled;
 #if SWITCH_METAL_DIAGNOSTICS
-        openBounds = pl->fragmentDepth && (probeNvn_ & kNvnZcullBounds);
         if ((keep = probeZcullKeep_)) {
             ZcullPass without = zcull_, with = zcull_;
             const bool fragmentDepth = pl->fragmentDepth && !openBounds, shaderTests = shaderTestsActive_ != 0;
@@ -559,6 +566,11 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             zcull_.boundsOpen = openBounds;
             SWITCH_METAL_DIAGNOSTIC(d.stats.nvnBoundsOpened += openBounds);
         }
+    }
+    if (zcull_.candidate && !zcull_.invalidated && !zcull_.criterionConflict) {
+        const bool stencilOn = zeta && zetaHasStencil(zeta->format) && pass_.depthStencil.stencilEnabled;
+        zcullNoteStencilCriterion(zcull_, ds_, stencilRef_[0], stencilRef_[1], stencilOn, shaderTestsActive_ != 0,
+                                  raster_.cull);
     }
     uint32_t *root = cb_->rootPush_;
     const PackPipeline &r = *pl->rec;
@@ -911,8 +923,9 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     written_.setLastNonOverlappingQuad(
         !fetchedCompressed && fetchesOwnColor(pl->fetchBits, pl->writeBits, pl->storageBits) && !indirectGeometry_ &&
         !amplifies() && raster_.fill == 0 && (!pl->viewportIndex || views_.viewports <= 1) &&
-        (primitive == 3 || primitive == 4) && drawCount == (primitive == 3 ? 6u : 4u) &&
-        WrittenRegion::nonOverlappingQuad(*geometryAnalysis, primitive == 3));
+        (primitive == 3 || primitive == 4) && drawCount >= (primitive == 3 ? 6u : 4u) &&
+        drawCount <= WrittenRegion::kMaxVertices &&
+        WrittenRegion::nonOverlappingQuads(*geometryAnalysis, primitive == 3));
     SWITCH_METAL_ENCODE_END(barrierSpan);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.interlockDraws += pl->storageBits != 0);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.rasterOrderedDraws += pl->rec && (pl->rec->flags & PipelineRasterOrdered));

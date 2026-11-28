@@ -141,7 +141,11 @@ inline void drawInto(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLRenderPipe
 inline size_t jobsOfDrawn(id<MTLCommandQueue> queue, id<MTLTexture> t, id<MTLRenderPipelineState> state,
                           CountingDrawable *drawable)
 {
-    const size_t before = kernel_model::model.jobs.size();
+    const auto jobCount = [] {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        return kernel_model::model.jobs.size();
+    };
+    const size_t before = jobCount();
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     drawInto(cb, t, state);
     if (drawable)
@@ -149,7 +153,7 @@ inline size_t jobsOfDrawn(id<MTLCommandQueue> queue, id<MTLTexture> t, id<MTLRen
     [cb commit];
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
-    return kernel_model::model.jobs.size() - before;
+    return jobCount() - before;
 }
 
 }  // namespace drawn

@@ -195,9 +195,21 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
         if (!b.va)
             return whole(SplitWhole::Unbound);
         // the prologue's constant buffer of it (launchSplit): its first kMaxCbufBytes at most
-        if (b.buffer &&
-            cb_->bufferWrites_.meets(b.va, std::min<uint64_t>(b.size ? b.size : kMaxCbufBytes, kMaxCbufBytes)))
+        const uint64_t checkBytes = std::min<uint64_t>(b.size ? b.size : kMaxCbufBytes, kMaxCbufBytes);
+        if (b.buffer && (cb_->bufferWrites_.meets(b.va, checkBytes) || cb_->textureWrites_.meets(b.va, checkBytes)))
             return whole(SplitWhole::Written);
+        if (pl->storageBits) {
+            for (uint32_t c = 0; c < pass_.count && c < 8; c++) {
+                const Texture *t = pass_.color[c].texture;
+                if (!t || !(pl->storageBits >> c & 1))
+                    continue;
+                const auto range = t->storageRange();
+                const uint64_t tVa = range.va ? range.va : t->va;
+                const uint64_t tBytes = range.bytes ? range.bytes : 1;
+                if (tVa && b.va < tVa + tBytes && tVa < b.va + checkBytes)
+                    return whole(SplitWhole::Written);
+            }
+        }
     }
     SplitState *s = __atomic_load_n(&pl->split, __ATOMIC_ACQUIRE);
     if (!s)
@@ -325,7 +337,6 @@ void CommandBuffer::launchPrologues()
     if (relaxed(entryFormFor(barrierForms().entry))) {
         p.m(NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI, kNoWfiData | kNoWfiConstant, SUBC_COMPUTE);
     } else {
-        p.m(WAIT_FOR_IDLE, 0);
         p.m(INVALIDATE_SHADER_CACHES, kInvalidateData | kFlushData | kInvalidateConstant, SUBC_COMPUTE);
     }
     p.m(INVALIDATE_SKED_CACHES, 0, SUBC_COMPUTE);

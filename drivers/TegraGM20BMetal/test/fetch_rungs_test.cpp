@@ -81,7 +81,7 @@ TEST(GM20BFetchRungs, AnSrgbTargetTakesEightBitSourcesTwoLayersDeepAsComputedCol
 
 TEST(GM20BFetchRungs, DataTargetsKeepTheExactBlend)
 {
-    for (uint16_t format : {uint16_t(90), uint16_t(110), uint16_t(72), uint16_t(550), uint16_t(552), uint16_t(554)}) {
+    for (uint16_t format : {uint16_t(90), uint16_t(110), uint16_t(72)}) {
         gm20b::FixedBlendAsk a = screenLayer();
         a.format = format;
         EXPECT_FALSE(gm20b::fixedBlendAcceptable(a)) << format;
@@ -95,6 +95,18 @@ TEST(GM20BFetchRungs, DataTargetsKeepTheExactBlend)
     a = screenLayer();
     a.standardFactors = false;
     EXPECT_FALSE(gm20b::fixedBlendAcceptable(a));
+}
+
+TEST(GM20BFetchRungs, XrTargetsTakeRung2ThroughFloatStandIn)
+{
+    for (uint16_t format : {uint16_t(550), uint16_t(551), uint16_t(552), uint16_t(553), uint16_t(554), uint16_t(555)}) {
+        gm20b::FixedBlendAsk a = screenLayer();
+        a.format = format;
+        a.eightBitSources = false;
+        a.computedLayers = 8;
+        EXPECT_EQ(gm20b::fixedBlendAcceptable(a), gm20b::fixedBlendProven()) << format;
+        EXPECT_FALSE(gm20b::fixedBlendCountsLayer(format, false)) << format;
+    }
 }
 
 TEST(GM20BFetchRungs, IteratedBlendTakesTheProgramsWhosePassesBeatTheInterlockOnOneTarget)

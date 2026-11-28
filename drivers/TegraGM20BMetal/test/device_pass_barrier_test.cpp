@@ -793,31 +793,227 @@ TEST(DeviceTiledCacheTail, TailTiledCacheFlushRunsOnlyWhenDirty)
     {
         gm20b::Texture second;
         ASSERT_TRUE(dev.createTexture(128, 128, kBgra8, second, false, true));
-        cb = dev.begin();
-        ASSERT_NE(cb, nullptr);
         gm20b::PassDesc firstPass;
         firstPass.color[0].texture = &color;
         firstPass.color[0].load = gm20b::ColorAttachment::Clear;
         firstPass.count = 1;
-        cb->render(firstPass)->end();
         gm20b::PassDesc secondPass;
         secondPass.color[0].texture = &second;
         secondPass.color[0].load = gm20b::ColorAttachment::Clear;
         secondPass.count = 1;
+
+        // Unplanned clear pair drains between passes: lazy tiledCacheDirty_ flushes before the WFI
+        cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        cb->render(firstPass)->end();
         cb->render(secondPass)->end();
         ASSERT_TRUE(cb->commit(seqno));
         m = methods(kernel_model::model.jobs.back().words);
+        {
+            const auto firstFlush = std::find(m.begin(), m.end(), kTiledCacheFlush);
+            const auto drainWfi = std::find(m.begin(), m.end(), kWaitForIdle);
+            ASSERT_NE(firstFlush, m.end());
+            ASSERT_NE(drainWfi, m.end());
+            EXPECT_LT(firstFlush, drainWfi);
+            EXPECT_EQ(std::count(m.begin(), m.end(), kTiledCacheFlush), 2);
+        }
+
+        // Planned disjoint clear-only passes coalesce with 0 WFI and 1 trailing TILED_CACHE_FLUSH
+        cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::PassUses known;
+        known.known = true;
+        gm20b::RenderEncoder *p1 = cb->render(firstPass);
+        p1->plan(known);
+        p1->end();
+        gm20b::RenderEncoder *p2 = cb->render(secondPass);
+        p2->plan(known);
+        p2->end();
+        ASSERT_TRUE(cb->commit(seqno));
+        m = methods(kernel_model::model.jobs.back().words);
+        EXPECT_EQ(std::count(m.begin(), m.end(), kWaitForIdle), 0);
+        EXPECT_EQ(std::count(m.begin(), m.end(), kTiledCacheFlush), 1);
+
+        // Dependent pass sampling the first clear flushes tiled cache before its pixel barrier
+        cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::RenderEncoder *w1 = cb->render(firstPass);
+        w1->plan(known);
+        w1->end();
+        gm20b::PassUses readFirst;
+        readFirst.known = true;
+        readFirst.sample(gm20b::hazardImage(color), false);
+        gm20b::RenderEncoder *reader = cb->render(secondPass);
+        reader->plan(readFirst);
+        reader->end();
+        ASSERT_TRUE(cb->commit(seqno));
+        m = methods(kernel_model::model.jobs.back().words);
         const auto firstFlush = std::find(m.begin(), m.end(), kTiledCacheFlush);
-        const auto drainWfi = std::find(m.begin(), m.end(), kWaitForIdle);
+        const auto barrier = std::find(m.begin(), m.end(), kPixelShaderBarrier);
         ASSERT_NE(firstFlush, m.end());
-        ASSERT_NE(drainWfi, m.end());
-        EXPECT_LT(firstFlush, drainWfi);
+        ASSERT_NE(barrier, m.end());
+        EXPECT_LT(firstFlush, barrier);
         EXPECT_EQ(std::count(m.begin(), m.end(), kTiledCacheFlush), 2);
         dev.destroyTexture(second);
     }
 
     dev.destroyTexture(color);
     dev.destroyBuffer(buf);
+}
+
+TEST_F(DevicePassBarrier, DisjointDepthPassesSkipDrainWhileSameDepthDrains)
+{
+    constexpr uint32_t kDepth32Float = 252;
+    gm20b::Texture colorA, colorB, zetaA, zetaB;
+    ASSERT_TRUE(dev.createTexture(128, 128, kBgra8, colorA, false, true));
+    ASSERT_TRUE(dev.createTexture(128, 128, kBgra8, colorB, false, true));
+    ASSERT_TRUE(dev.createOwnedZeta(128, 128, kDepth32Float, 1, true, zetaA));
+    ASSERT_TRUE(dev.createOwnedZeta(128, 128, kDepth32Float, 1, true, zetaB));
+    const auto runPair = [&](gm20b::Texture &d1, gm20b::Texture &d2) {
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        gm20b::PassDesc p1 = cleared(colorA);
+        p1.depthStencil = {&d1, true, false, 1.0f, 0};
+        gm20b::PassUses u1;
+        u1.known = true;
+        gm20b::RenderEncoder *e1 = cb->render(p1);
+        e1->plan(u1);
+        e1->end();
+        gm20b::PassDesc p2 = cleared(colorB);
+        p2.depthStencil = {&d2, true, false, 1.0f, 0};
+        gm20b::PassUses u2;
+        u2.known = true;
+        gm20b::RenderEncoder *e2 = cb->render(p2);
+        e2->plan(u2);
+        e2->end();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        const std::vector<uint32_t> m = methods(kernel_model::model.jobs.back().words);
+        return size_t(std::count(m.begin(), m.end(), kWaitForIdle));
+    };
+    EXPECT_EQ(runPair(zetaA, zetaB), 0u);
+    EXPECT_EQ(runPair(zetaA, zetaA), 1u);
+    dev.destroyTexture(zetaB);
+    dev.destroyTexture(zetaA);
+    dev.destroyTexture(colorB);
+    dev.destroyTexture(colorA);
+}
+
+TEST_F(DevicePassBarrier, PureCopyBlitBarrierSkipsThreeDWfi)
+{
+    gm20b::Buffer a, b, c;
+    ASSERT_TRUE(dev.createBuffer(4096, a, true));
+    ASSERT_TRUE(dev.createBuffer(4096, b, true));
+    ASSERT_TRUE(dev.createBuffer(4096, c, true));
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    gm20b::BlitEncoder *bl = cb->blit();
+    ASSERT_NE(bl, nullptr);
+    cb->use(a, false);
+    cb->use(b, true);
+    bl->copyBytes(a.va, b.va, 1024);
+    bl->barrier();
+    cb->use(b, false);
+    cb->use(c, true);
+    bl->copyBytes(b.va, c.va, 1024);
+    bl->end();
+    uint32_t seqno = 0;
+    ASSERT_TRUE(cb->commit(seqno));
+    const std::vector<uint32_t> m = methods(kernel_model::model.jobs.back().words);
+    EXPECT_EQ(std::count(m.begin(), m.end(), kWaitForIdle), 0);
+    dev.destroyBuffer(c);
+    dev.destroyBuffer(b);
+    dev.destroyBuffer(a);
+}
+
+TEST_F(DevicePassBarrier, ComputeEncoderGatesTicAndTscInvalidatesOnDirtyPool)
+{
+    const auto computeInvalCounts = [&]() -> std::pair<size_t, size_t> {
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        gm20b::ComputeEncoder enc(*cb, dev);
+        enc.end();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        size_t tic = 0, tsc = 0;
+        const auto &words = kernel_model::model.jobs.back().words;
+        for (size_t at = 0; at < words.size();) {
+            const uint32_t h = words[at++], form = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
+                           method = (h & 0xfff) << 2;
+            if (!h)
+                continue;
+            if (form == 4) {
+                if (subc == gm20b::SUBC_COMPUTE) {
+                    tic += method == NVB1C0_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI;
+                    tsc += method == NVB1C0_INVALIDATE_SAMPLER_CACHE_NO_WFI;
+                }
+                continue;
+            }
+            for (uint32_t i = 0; i < count && at < words.size(); i++, at++) {
+                const uint32_t m = form == 3 ? method : form == 5 && i ? method + 4 : method + 4 * (form == 1 ? i : 0);
+                if (subc == gm20b::SUBC_COMPUTE) {
+                    tic += m == NVB1C0_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI;
+                    tsc += m == NVB1C0_INVALIDATE_SAMPLER_CACHE_NO_WFI;
+                }
+            }
+        }
+        return {tic, tsc};
+    };
+    const auto first = computeInvalCounts();
+    EXPECT_EQ(first.first, 1u);
+    EXPECT_EQ(first.second, 1u);
+    const auto steady = computeInvalCounts();
+    EXPECT_EQ(steady.first, 0u);
+    EXPECT_EQ(steady.second, 0u);
+    gm20b::Texture extra;
+    ASSERT_TRUE(dev.createTexture(32, 32, kBgra8, extra));
+    const auto afterTic = computeInvalCounts();
+    EXPECT_EQ(afterTic.first, 1u);
+    EXPECT_EQ(afterTic.second, 0u);
+    gm20b::Sampler sampler;
+    ASSERT_TRUE(dev.createSampler({}, sampler));
+    const auto afterTsc = computeInvalCounts();
+    EXPECT_EQ(afterTsc.first, 0u);
+    EXPECT_EQ(afterTsc.second, 1u);
+    dev.destroySampler(sampler);
+    dev.destroyTexture(extra);
+}
+
+TEST_F(DevicePassBarrier, SteadyStateRopEntrySkipsShaderDataAndConstInvalidates)
+{
+    const auto entryShaderBits = [&]() -> uint32_t {
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        gm20b::PassUses known;
+        known.known = true;
+        gm20b::RenderEncoder *e = cb->render(cleared(atlas));
+        e->plan(known);
+        e->end();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        const auto &words = kernel_model::model.jobs.back().words;
+        for (size_t at = 0; at < words.size();) {
+            const uint32_t h = words[at++], form = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
+                           method = (h & 0xfff) << 2;
+            if (!h)
+                continue;
+            if (form == 4) {
+                if (subc == 0 && method == kShaderCachesNoWfi)
+                    return count;
+                continue;
+            }
+            for (uint32_t i = 0; i < count && at < words.size(); i++, at++) {
+                const uint32_t m = form == 3 ? method : form == 5 && i ? method + 4 : method + 4 * (form == 1 ? i : 0);
+                if (subc == 0 && m == kShaderCachesNoWfi)
+                    return words[at];
+            }
+        }
+        return ~0u;
+    };
+    constexpr uint32_t kDataConst = NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE) |
+                                    NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE);
+    EXPECT_EQ(entryShaderBits() & kDataConst, kDataConst);
+    EXPECT_EQ(entryShaderBits() & kDataConst, 0u);
 }
 
 }  // namespace

@@ -62,6 +62,15 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
     const gm20b::SplitSource *lastSource = nullptr;
     bool haveLast = false;
     bool added = false;
+    const bool turned = encoder.turned();
+    const auto planCandidate = [&](gm20b::Pipeline *cand, uint32_t draws, uint64_t pixels) {
+        if (!cand)
+            return;
+        if (__atomic_load_n(&cand->splitSource, __ATOMIC_ACQUIRE)) {
+            encoder.addSplitCandidates(cand, draws, pixels);
+            added = true;
+        }
+    };
     cb->_plan.forEachRasterGroup(
         begin,
         [&](const gm20b::RasterState &state, uint32_t draws) {
@@ -74,10 +83,23 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
                 lastSource = lastDrawn ? __atomic_load_n(&lastDrawn->splitSource, __ATOMIC_ACQUIRE) : nullptr;
                 haveLast = true;
             }
-            if (lastSource) {
-                encoder.addSplitCandidates(lastDrawn, draws,
-                                           gm20b::rasterPixelLimit(state, encoder.areaWidth(), encoder.areaHeight()));
+            if (!lastDrawn)
+                return;
+            const uint64_t pixels = gm20b::rasterPixelLimit(state, encoder.areaWidth(), encoder.areaHeight());
+            if (lastSource && !(turned && lastDrawn->turnedVariant)) {
+                encoder.addSplitCandidates(lastDrawn, draws, pixels);
                 added = true;
+            }
+            if (turned) {
+                if (const gm20b::VariantTable *vt = __atomic_load_n(&lastDrawn->variantTable, __ATOMIC_ACQUIRE)) {
+                    for (const auto &vp : vt->pipelines)
+                        planCandidate(vp.get(), draws, pixels);
+                }
+            }
+            if (lastDrawn->storageBits) {
+                planCandidate(__atomic_load_n(&lastDrawn->fetchFree, __ATOMIC_ACQUIRE), draws, pixels);
+                planCandidate(__atomic_load_n(&lastDrawn->blendTwin, __ATOMIC_ACQUIRE), draws, pixels);
+                planCandidate(__atomic_load_n(&lastDrawn->barrierTwin, __ATOMIC_ACQUIRE), draws, pixels);
             }
         },
         own);

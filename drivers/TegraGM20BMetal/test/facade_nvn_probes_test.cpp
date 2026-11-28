@@ -80,11 +80,11 @@ TEST(GM20BFacadeNvnProbes, TheDiscardProbeDiscardsAColourNothingStores)
     id<MTLTexture> beside = scale_frames::scratch(device(), scale_frames::Shape{});
     const long long before = counter(@"nvn_discards");
     drawn(into, beside);
-    EXPECT_EQ(counter(@"nvn_discards"), before) << "a discard with the probe off";
+    EXPECT_EQ(counter(@"nvn_discards") - before, 1) << "colour 1 alone is discarded by default: colour 0 is stored";
     probe("switchMetalProbeNvn:", @(kNvnDiscard));
     drawn(into, beside);
     probe("switchMetalProbeNvn:", @0);
-    EXPECT_EQ(counter(@"nvn_discards") - before, 1) << "colour 1 alone: colour 0 is stored";
+    EXPECT_EQ(counter(@"nvn_discards") - before, 2);
 }
 
 TEST(GM20BFacadeNvnProbes, APrivateTexturesHeaderTakesThePromotionItWasMadeUnder)

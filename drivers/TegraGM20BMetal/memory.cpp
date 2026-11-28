@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <chrono>
 #include <iterator>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "gm20b_gpu_internal.h"
 
@@ -23,6 +25,22 @@ namespace gm20b {
 
 namespace {
 constexpr size_t kDedicatedSpares = 2;
+
+UnfairMutex gColdImportsLock;
+std::unordered_map<const Device *, std::unordered_set<const Import *>> gColdKeptImports;
+
+void markImportWarm(const Device *dev, const Import *imp)
+{
+    std::lock_guard<UnfairMutex> l(gColdImportsLock);
+    if (auto it = gColdKeptImports.find(dev); it != gColdKeptImports.end())
+        it->second.erase(imp);
+}
+
+void clearColdImports(const Device *dev)
+{
+    std::lock_guard<UnfairMutex> l(gColdImportsLock);
+    gColdKeptImports.erase(dev);
+}
 }  // namespace
 
 // ---- device: memory ----
@@ -367,7 +385,33 @@ Device::Trimmed Device::trim()
         DeferredFrees deferred(*this);
         std::lock_guard<gm20b::Mutex> l(lock_);
         retireScrubs(&deferred);
-        trimmed = dropKeptImports(deferred);
+        if (closing_) {
+            trimmed = dropKeptImports(deferred);
+        } else {
+            std::vector<Import *> evict;
+            {
+                std::lock_guard<UnfairMutex> cl(gColdImportsLock);
+                auto &cold = gColdKeptImports[this];
+                std::vector<Import *> remaining;
+                remaining.reserve(keptImports_.size());
+                for (Import *i : keptImports_) {
+                    if (cold.erase(i)) {
+                        trimmed.keptImports++;
+                        trimmed.keptImportBytes += i->bo.bytes;
+                        keptImportBytes_ -= i->bo.bytes;
+                        evict.push_back(i);
+                    } else {
+                        cold.insert(i);
+                        remaining.push_back(i);
+                    }
+                }
+                keptImports_.swap(remaining);
+                if (cold.empty())
+                    gColdKeptImports.erase(this);
+            }
+            for (Import *i : evict)
+                dropImport(i, deferred, true);
+        }
         std::vector<Bo> nativeBos;
         reapNativeSurfaces(nativeBos);
         for (const Bo &bo : nativeBos)
@@ -437,6 +481,7 @@ Import *Device::importSurface(std::unique_lock<gm20b::Mutex> &l, uint64_t id, vo
             if (!kept->refs++) {
                 keptImports_.erase(std::find(keptImports_.begin(), keptImports_.end(), kept));
                 keptImportBytes_ -= kept->bo.bytes;
+                markImportWarm(this, kept);
             }
             SWITCH_METAL_DIAGNOSTIC(stats.importHits++);
             return kept;
@@ -517,6 +562,7 @@ void Device::release(Import *i, DeferredFrees &deferred)
 
 void Device::keepImport(Import *i, DeferredFrees &deferred)
 {
+    markImportWarm(this, i);
     keptImports_.push_back(i);
     keptImportBytes_ += i->bo.bytes;
     while (keptImports_.size() > kKeptImports || keptImportBytes_ > kKeptImportBytes) {
@@ -536,6 +582,7 @@ Device::Trimmed Device::keptImports()
 Device::Trimmed Device::dropKeptImports(DeferredFrees &deferred)
 {
     const Trimmed trimmed = {keptImports_.size(), keptImportBytes_};
+    clearColdImports(this);
     for (Import *i : keptImports_)
         dropImport(i, deferred, true);
     keptImports_.clear();
@@ -545,6 +592,7 @@ Device::Trimmed Device::dropKeptImports(DeferredFrees &deferred)
 
 void Device::dropImport(Import *i, DeferredFrees &deferred, bool wasKept)
 {
+    markImportWarm(this, i);
     if (i->id)
         if (auto it = surfaces_.find(std::make_tuple(i->id, i->base, i->bytes));
             it != surfaces_.end() && it->second == i)
@@ -722,6 +770,8 @@ void Device::tiledFree(std::vector<Chunk> &chunks, Span &s, DeferredFrees &defer
 {
     if (!s.valid() || s.chunk >= chunks.size())
         return;
+    if (&chunks != &blChunks_)
+        zcullCarry_.noteRetiredRange(s.va, s.bytes);
     Chunk &ch = chunks[s.chunk];
     ch.used -= s.bytes;
     if (ch.dedicated) {

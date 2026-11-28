@@ -75,6 +75,9 @@ CommandBuffer *Device::begin()
     learnCompleted();
     set_.addPending(k_);
     if (zcullOn_) {
+        zcullCarry_.drainRetired(channelGeneration(), [this](int slot) {
+            zcullSlots_.release(slot);
+        });
         const uint64_t reserved = zcullCarry_.live(channelGeneration(), lastSubmitted()) ? zcullCarry_.owner : 0;
         zcullSlots_.makeAhead(reserved, ZcullSlots::slotBytes(zcullInfo_), [this](Bo &bo, uint64_t n) {
             return makeZcullSlot(bo, n);
@@ -126,8 +129,10 @@ CommandBuffer *Device::begin()
     cb.passBufferWrites_ = false;
     cb.prevBufferWrites_ = false;
     cb.passShaderFlushed_ = false;
+    cb.pendingShaderFlush_ = false;
     cb.computeReleased_ = false;
     cb.tiledCacheDirty_ = false;
+    cb.computeHeaderUpdated_ = false;
     cb.cbArenaKinds_.clear();
     cb.cbCrossSeen_.clear();
     cb.named_.clear();
@@ -214,11 +219,13 @@ CommandBuffer *Device::begin()
 #endif
     cb.samplerInvalidate_ = nullptr;
     cb.headerInvalidate_ = nullptr;
+    cb.texDataInvalidate_ = nullptr;
     const EntryForm askedEntry = cb.barrierForms().entry;
     if (const EntryForm entry = entryFormFor(askedEntry); relaxed(entry)) {
-        const bool gateHeaders = askedEntry == EntryForm::Rule;
-        cb.shaderInvalidate_ = entryOpening(p, entry, gateHeaders ? &cb.samplerInvalidate_ : nullptr,
-                                            gateHeaders ? &cb.headerInvalidate_ : nullptr);
+        const bool gateEntry = askedEntry == EntryForm::Rule;
+        cb.shaderInvalidate_ = entryOpening(p, entry, gateEntry ? &cb.samplerInvalidate_ : nullptr,
+                                            gateEntry ? &cb.headerInvalidate_ : nullptr,
+                                            gateEntry ? &cb.texDataInvalidate_ : nullptr);
         SWITCH_METAL_DIAGNOSTIC(cb.taken_.entries++);
     } else {
         p.m(INVALIDATE_SAMPLER_CACHE_NO_WFI, 0);
@@ -227,7 +234,6 @@ CommandBuffer *Device::begin()
         cb.shaderInvalidate_ = p.at - 1;
         p.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
         p.m(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
-        p.m(INVALIDATE_SHADER_CACHES_NO_WFI, kInvalidateData);
     }
     SWITCH_METAL_DIAGNOSTIC(beginDrawTimes(cb, p));
     checkRoom(p, "a submission prologue");
@@ -240,6 +246,7 @@ CommandBuffer *Device::begin()
     cb.textureWrites_.clear();
     cb.geometryBudget_ = {};
     cb.geometryPool_.clear();
+    cb.geometryRevision_ = 0;
     scrubInto(cb);
     return &cb;
 }
@@ -277,8 +284,19 @@ void CommandBuffer::timestamps(const counters::Stamp *stamps, size_t count)
 void CommandBuffer::releaseEvent(uint64_t va, uint32_t payload)
 {
     uint64_t pushVa;
-    auto *words = reinterpret_cast<uint32_t *>(dev_->alloc(dev_->push_, kEventReleaseWords * 4, 4, pushVa));
-    Push p{words, words + kEventReleaseWords};
+    const bool flushTiled = tiledCache(dev_->k_.info()) && tiledCacheDirty_;
+    const bool flushShader = pendingShaderFlush_;
+    const uint32_t wordsNeeded = kEventReleaseWords + (flushTiled ? kTiledCacheFlushWords : 0) + (flushShader ? 2 : 0);
+    auto *words = reinterpret_cast<uint32_t *>(dev_->alloc(dev_->push_, wordsNeeded * 4, 4, pushVa));
+    Push p{words, words + wordsNeeded};
+    if (flushTiled) {
+        p.at = tiledCacheFlush(p.at);
+        tiledCacheDirty_ = false;
+    }
+    if (flushShader) {
+        p.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
+        pendingShaderFlush_ = false;
+    }
     // a kernel without addressed jobs publishes DRAM at every job end, so its mid-job releases do as well
     const bool publish = publication_.take() || !dev_->k_.exactJobs();
     emitEventRelease(p, va, payload, publish);
@@ -402,6 +420,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
 
     struct RollbackInvalidation {
         Device &device;
+        CommandBuffer &cb;
         bool &invalidates, &published;
         uint64_t &before;
         bool &tables;
@@ -419,8 +438,15 @@ bool CommandBuffer::commit(uint32_t &seqno)
                 device.ticInvalidated_ = ticBefore;
             if (tsc && !published)
                 device.tscInvalidated_ = tscBefore;
+            if (cb.computeHeaderUpdated_ && !published) {
+                cb.computeTicInvalidated_ = cb.computeTicBefore_;
+                cb.computeTscInvalidated_ = cb.computeTscBefore_;
+                cb.computeHeaderGen_ = cb.computeHeaderGenBefore_;
+                cb.computeHeaderUpdated_ = false;
+            }
         }
     } rollback{d,
+               *this,
                invalidates,
                published,
                invalidatedBefore,
@@ -453,6 +479,20 @@ bool CommandBuffer::commit(uint32_t &seqno)
         ticBefore = d.ticInvalidated_;
         d.ticInvalidated_ = ticGen;
     }
+    if (texDataInvalidate_) {
+        constexpr uint32_t kEntryShaderData =
+            uint32_t(NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE) |
+                     NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE));
+        const bool newChannel = d.channelGeneration() != entryChannelGen_;
+        const bool tablesDirty = d.k_.exactJobs() && d.tablesWritten_.load(std::memory_order_acquire) != d.tablesInvalidated_;
+        const bool hostDirty = invalidates || memberHostWritten_ || tablesDirty || arenaKindInvalidate_ ||
+                               !dirty_.merged().empty() || !heaps_.empty();
+        const bool externalSurface = !surfaces_.uses().empty();
+        if (shaderInvalidate_ && (newChannel || entryNeedsShaderData_ || hostDirty || externalSurface))
+            *shaderInvalidate_ |= kEntryShaderData;
+        if (newChannel || entryNeedsTexData_ || hostDirty || externalSurface)
+            *texDataInvalidate_ = Push::hdr(4, SUBC_3D, NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
+    }
     if (const uint64_t perWarp = d.slmPerWarp_.load(std::memory_order_acquire); perWarp != d.slmChannel_) {
         slmGiven = perWarp;
         slmVa = d.slmVa_.load(std::memory_order_relaxed);
@@ -465,12 +505,20 @@ bool CommandBuffer::commit(uint32_t &seqno)
         emitSlm(p, slmVa, slmArea(slmGiven, d.k_.info().tpc_count));
         segments_.insert(0, {va, uint32_t(p.at - head), 0});
     }
+    const bool hadPendingShaderFlush = pendingShaderFlush_;
     if (!segments_.empty()) {
         uint64_t va;
-        auto *tail = reinterpret_cast<uint32_t *>(d.alloc(d.push_, (kTiledCacheFlushWords + kStampWords) * 4, 4, va));
-        Push p{tail, tail + kTiledCacheFlushWords + kStampWords};
-        if (tiledCache(d.k_.info()) && tiledCacheDirty_)
+        const uint32_t tailWords = kTiledCacheFlushWords + 2 + kStampWords;
+        auto *tail = reinterpret_cast<uint32_t *>(d.alloc(d.push_, tailWords * 4, 4, va));
+        Push p{tail, tail + tailWords};
+        if (tiledCache(d.k_.info()) && tiledCacheDirty_) {
             p.at = tiledCacheFlush(p.at);
+            tiledCacheDirty_ = false;
+        }
+        if (pendingShaderFlush_) {
+            p.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
+            pendingShaderFlush_ = false;
+        }
         emitEndStamp(p, d.stamps_.va, stamp);
         segment(tail, p.at);
     }
@@ -652,6 +700,17 @@ bool CommandBuffer::commit(uint32_t &seqno)
     dirtyHeaps_.clear();
     d.scrubsSubmitted(*this, seqno);
     parkZcull();
+    if (texDataInvalidate_) {
+        entryChannelGen_ = d.channelGeneration();
+        entryNeedsShaderData_ = hadPendingShaderFlush || bufferWrites_.meets(0, ~uint64_t(0)) || prevBufferWrites_ ||
+                                lastEngine_ == BarrierEngine::Compute;
+        entryNeedsTexData_ = textureWrites_.meets(0, ~uint64_t(0)) || blits > 0 ||
+                             lastEngine_ == BarrierEngine::Compute || hadPendingShaderFlush;
+    } else if (d.channelGeneration() != entryChannelGen_) {
+        entryNeedsShaderData_ = true;
+        entryNeedsTexData_ = true;
+    }
+    computeHeaderUpdated_ = false;
     if (slmGiven)
         d.slmChannel_ = slmGiven;
     d.retire(d.push_, seq);
@@ -710,13 +769,21 @@ bool CommandBuffer::commit(uint32_t &seqno)
 // slot given back
 void CommandBuffer::settleZcull()
 {
-    zcullPlanes_.settle(zcullTo_ ? zcullKept_ : 0, [this](int slot) {
-        dev_->zcullSlots_.release(slot);
+    uint32_t kept = zcullTo_ ? zcullKept_ : 0u;
+    if (!zcullTo_) {
+        const auto &regions = zcullPlanes_.regions();
+        for (size_t i = 0; i < regions.size() && i < 32; ++i)
+            if (regions[i].valid && (!regions[i].store || dev_->zcullCarry_.isWanted(regions[i].zetaVa)))
+                kept |= 1u << i;
+    }
+    zcullPlanes_.settle(kept, [this](int slot) {
+        if (!dev_->zcullCarry_.hasPersistentSlot(slot))
+            dev_->zcullSlots_.release(slot);
     });
 }
 
-// Once submitted: what settleZcull kept is parked for its command buffer's next range, in place of any earlier carry,
-// which this job's submission ended
+// Once submitted: what settleZcull kept is parked for its command buffer's next range, or persisted across command
+// buffers for depths known to be loaded across CB boundaries
 void CommandBuffer::parkZcull()
 {
     Device &d = *dev_;
@@ -727,14 +794,36 @@ void CommandBuffer::parkZcull()
     if (zcullResumed_)
         carry.to = nullptr;
     zcullResumed_ = false;
-    if (!zcullTo_ || zcullPlanes_.empty())
+    for (auto it = carry.persistent.begin(); it != carry.persistent.end();) {
+        const ZcullStored &s = it->stored;
+        if (textureWrites_.meets(s.memoryVa, s.memoryBytes) || bufferWrites_.meets(s.memoryVa, s.memoryBytes)) {
+            if (!zcullPlanes_.holdsSlot(s.slot))
+                d.zcullSlots_.release(s.slot);
+            it = carry.persistent.erase(it);
+            ++carry.writeGen;
+        } else {
+            ++it;
+        }
+    }
+    if (zcullTo_) {
+        if (zcullPlanes_.empty())
+            return;
+        carry.planes.carryFrom(zcullPlanes_);
+        carry.to = zcullTo_;
+        carry.from = zcullFrom_;
+        carry.owner = zcullOwner_;
+        carry.generation = d.channelGeneration();
+        carry.submitted = d.lastSubmitted();
         return;
-    carry.planes.carryFrom(zcullPlanes_);
-    carry.to = zcullTo_;
-    carry.from = zcullFrom_;
-    carry.owner = zcullOwner_;
-    carry.generation = d.channelGeneration();
-    carry.submitted = d.lastSubmitted();
+    }
+    if (!zcullPlanes_.empty()) {
+        const uint64_t chGen = d.channelGeneration();
+        for (const ZcullStored &s : zcullPlanes_.regions())
+            carry.persistRegion(s, chGen, [&d](int slot) {
+                d.zcullSlots_.release(slot);
+            });
+        d.zcullSlots_.keepFor(ZcullCarry::kPersistentOwner, carry.persistentPlanes());
+    }
 }
 
 void CommandBuffer::resumeZcull(const void *cb, uint64_t from)
@@ -811,9 +900,16 @@ void CommandBuffer::abandon()
     inRender_ = false;
     passBufferWrites_ = false;
     prevBufferWrites_ = false;
+    pendingShaderFlush_ = false;
     tiledCacheDirty_ = false;
     pendingKindSwitch_ = false;
     arenaKindInvalidate_ = false;
+    if (computeHeaderUpdated_) {
+        computeTicInvalidated_ = computeTicBefore_;
+        computeTscInvalidated_ = computeTscBefore_;
+        computeHeaderGen_ = computeHeaderGenBefore_;
+        computeHeaderUpdated_ = false;
+    }
 }
 
 }  // namespace gm20b

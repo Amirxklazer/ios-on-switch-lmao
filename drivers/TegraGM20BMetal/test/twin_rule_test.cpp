@@ -88,4 +88,22 @@ TEST(GM20BTwinRule, RefusedShapesKeepTheStorageForm)
     EXPECT_FALSE(gm20b::twinTaken(measured(0, 1, 64 * 64))) << "a point";
 }
 
+TEST(GM20BTwinRule, IndexedQuadStripAndDisjointMultiQuadsTakeTheTwinAtFullScreen)
+{
+    gm20b::TwinAsk stripQuad = measured(4, 4, 1280 * 720);
+    stripQuad.shape.indexed = true;
+    EXPECT_TRUE(gm20b::twinTaken(stripQuad));
+
+    gm20b::TwinAsk multi = measured(3, 6 * 8, 1280 * 720);
+    EXPECT_FALSE(gm20b::twinTaken(multi));
+    multi.disjointQuads = true;
+    EXPECT_TRUE(gm20b::twinTaken(multi));
+
+    gm20b::TwinAsk restartMulti = measured(4, 9, 1280 * 720);
+    restartMulti.shape.indexed = true;
+    EXPECT_FALSE(gm20b::twinTaken(restartMulti));
+    restartMulti.disjointQuads = true;
+    EXPECT_TRUE(gm20b::twinTaken(restartMulti));
+}
+
 }  // namespace

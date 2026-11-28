@@ -288,4 +288,62 @@ TEST_F(DeviceZcullCarry, APassThatRecordsNoRegionGivesItsSlotBack)
     EXPECT_EQ(values(ms, kStoreZcullMethod).size(), 1u);
 }
 
+TEST_F(DeviceZcullCarry, PersistentZcullSurvivesUnrelatedCbAndInvalidatesOnWriteOrDestroy)
+{
+    gm20b::Texture otherColour;
+    ASSERT_TRUE(dev.createTexture(32, 32, kRGBA8, otherColour, false, true));
+    // Frame 1: first load miss registers zeta as wanted for cross-CB persistence
+    ASSERT_FALSE(job({true}).empty());
+    ASSERT_FALSE(job({false}).empty());
+
+    // Frame 2: clear+store persists zeta across an unrelated color-only CB, then a third CB loads it
+    const auto stored = job({true});
+    ASSERT_FALSE(stored.empty());
+    EXPECT_EQ(values(stored, kStoreZcullMethod).size(), 1u);
+    const uint64_t storage = addressOf(stored, kStorageA);
+    ASSERT_NE(storage, 0u);
+
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::PassDesc colorOnly;
+        colorOnly.color[0] = kept(otherColour, gm20b::ColorAttachment::Clear);
+        colorOnly.count = 1;
+        cb->render(colorOnly)->end();
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+    }
+
+    const auto loaded = job({false});
+    ASSERT_FALSE(loaded.empty());
+    EXPECT_EQ(values(loaded, kLoadZcullMethod).size(), 1u);
+    EXPECT_EQ(addressOf(loaded, kStorageA), storage);
+
+    // Destroying the depth texture retires its persistent zcull slot on the next begin()
+    gm20b::Texture transient;
+    ASSERT_TRUE(dev.createOwnedZeta(32, 32, kDepth32Float, 1, true, transient));
+    auto depthJob = [&](bool clears) {
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        const size_t first = kernel_model::model.jobs.size();
+        gm20b::PassDesc p;
+        p.color[0] = kept(colour, gm20b::ColorAttachment::Load);
+        p.count = 1;
+        p.depthStencil = {&transient, clears, false, 1.0f, 0};
+        cb->render(p)->end();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        return submitted(first);
+    };
+    ASSERT_FALSE(depthJob(true).empty());
+    ASSERT_FALSE(depthJob(false).empty());
+    const auto persisted = depthJob(true);
+    EXPECT_EQ(values(persisted, kStoreZcullMethod).size(), 1u);
+    dev.destroyTexture(transient);
+    gm20b::CommandBuffer *afterFree = dev.begin();
+    ASSERT_NE(afterFree, nullptr);
+    afterFree->abandon();
+    dev.destroyTexture(otherColour);
+}
+
 }  // namespace

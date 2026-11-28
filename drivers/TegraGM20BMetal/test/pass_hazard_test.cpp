@@ -305,4 +305,32 @@ TEST(PassHazard, VolatilePitchTextureIsExcludedFromPlainAndPixelBarrier)
     EXPECT_EQ(gm20b::drainCause(after(volImg), volLevel), gm20b::DrainCause::Read);
 }
 
+TEST(PassHazard, DisjointDepthImagesStayIndependentWhileOverlappingDepthDrains)
+{
+    const HazardImage colorA = image(0x10000, gm20b::kHazardBgra8, 320, 180),
+                      colorB = image(0x900000, gm20b::kHazardBgra8, 320, 180),
+                      depthA = image(0x2000000, gm20b::kHazardBgra8, 320, 180),
+                      depthB = image(0x3000000, gm20b::kHazardBgra8, 320, 180);
+    PassUses first = pass(320, 180);
+    first.write(colorA);
+    first.depthStencil = true;
+    first.depth = depthA;
+    PassChain chain;
+    gm20b::advanceChain(chain, first, true);
+
+    PassUses disjoint = pass(320, 180);
+    disjoint.write(colorB);
+    disjoint.depthStencil = true;
+    disjoint.depth = depthB;
+    EXPECT_EQ(gm20b::drainCause(chain, disjoint), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::passesIndependent(chain, disjoint));
+
+    PassUses sameDepth = pass(320, 180);
+    sameDepth.write(colorB);
+    sameDepth.depthStencil = true;
+    sameDepth.depth = depthA;
+    EXPECT_EQ(gm20b::drainCause(chain, sameDepth), gm20b::DrainCause::Depth);
+    EXPECT_FALSE(gm20b::passesIndependent(chain, sameDepth));
+}
+
 }  // namespace

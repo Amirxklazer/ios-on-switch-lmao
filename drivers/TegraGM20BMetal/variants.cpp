@@ -28,7 +28,7 @@ uint32_t variantSetReads(const VariantTable &t, uint32_t v, uint32_t f)
 void attachVariantSplit(Device &dev, const Pack &pack, Pipeline &made, const PackPipeline &pp, const PlacedProgram &vs,
                         uint32_t fsIndex, void (Device::*offer)(Pipeline &, SplitSource &&))
 {
-    if (const PackSplit *split = pixelStage(pp) ? pack.split(fsIndex) : nullptr; split && !made.storageBits) {
+    if (const PackSplit *split = pixelStage(pp) ? pack.split(fsIndex) : nullptr; split) {
         SplitSource source;
         source.rec = *split;
         source.packed = true;
@@ -73,7 +73,12 @@ std::unique_ptr<VariantTable> packTable(const Pack &pack, Pipeline &pl, const Pa
         t->variants[s] = variants[s];
         t->count[s] = uint8_t(count[s]);
     }
-    pl.turnedVariant = count[1] && (variants[1][0].assume & AssumeTurned);
+    pl.turnedVariant = false;
+    for (uint32_t i = 0; i < count[1]; i++)
+        if (variants[1][i].assume & AssumeTurned) {
+            pl.turnedVariant = true;
+            break;
+        }
     t->chosen.assign((count[0] + 1) * (count[1] + 1), &pl);
     return t;
 }
