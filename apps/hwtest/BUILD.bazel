@@ -894,6 +894,8 @@ cc_library(
             "bench/compiler_compare.cpp",
             "bench/compiler_draw.h",
             "bench/compiler_handles.h",
+            "bench/compiler_input.cpp",
+            "bench/compiler_input.h",
             "bench/compiler_pixels.cpp",
             "bench/compiler_pixels.h",
             "bench/compiler_run.cpp",
@@ -951,6 +953,27 @@ host_test(
     srcs = [
         "bench/compiler_handles.h",
         "bench/compiler_handles_test.cpp",
+    ],
+    cxx_std = "c++17",
+)
+
+host_test(
+    name = "compiler_input_test",
+    srcs = [
+        "bench/compiler_input.cpp",
+        "bench/compiler_input.h",
+        "bench/compiler_input_test.cpp",
+        "//drivers/TegraGM20BMetal:cache_io.h",
+        "//drivers/TegraGM20BMetal:compute_record.h",
+        "//drivers/TegraGM20BMetal:gm20b_cache.cpp",
+        "//drivers/TegraGM20BMetal:gm20b_cache.h",
+        "//drivers/TegraGM20BMetal:kernel_cache.cpp",
+        "//drivers/TegraGM20BMetal:pack.cpp",
+        "//drivers/TegraGM20BMetal:pack.h",
+        "//drivers/TegraGM20BMetal:pack/probe_bind.h",
+        "//drivers/TegraGM20BMetal:record.h",
+        "//drivers/TegraGM20BMetal:set_entries.h",
+        "//kits/SwitchSeedPack:SwitchSeedPack.h",
     ],
     cxx_std = "c++17",
 )
