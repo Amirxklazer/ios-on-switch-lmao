@@ -40,7 +40,8 @@ struct BufferDescriptor;
 // its program never addresses: the translator places a bind offset for every slot the program reads, and a kernel
 // whose plan changes under a bind offset, whose record would hold no word at all, is refused at its compile
 // (direct_compute.cpp attachResiduals). It binds at its base rounded down to 16 bytes.
-void kernelBufferDescriptor(const PackKernelEntry &e, uint64_t va, uint32_t size, BufferDescriptor &d);
+void kernelBufferDescriptor(const PackKernelEntry &e, uint64_t va, uint32_t size, BufferDescriptor &d,
+                            bool storage = true);
 
 // A kernel ready to dispatch: its record and where its program lies in the heap
 struct ComputeState {
@@ -225,8 +226,10 @@ private:
                           uint32_t *root);
     static uint32_t activeRootBytes(const ComputeState &k, const PackKernel &r, uint32_t residualMask,
                                     bool indirectStageIn);
+    static uint32_t kernelUboOffsets(const ComputeState &k);
     static bool qmdWords(const ComputeState &k, const uint32_t groups[3], uint64_t rootVa, uint64_t setVa,
-                         uint32_t *qmd, const char **why, uint32_t rootBytes = 0x800);
+                         uint32_t *qmd, const char **why, uint32_t rootBytes = 0x800,
+                         const uint32_t *setWords = nullptr, uint32_t setBytes = 0);
     // Why an indirect dispatch command cannot carry kernel `k`, null where it can
     static const char *icbRefusal(const ComputeState &k);
     // The header index sampler entry `e`, whose record holds its pairs, binds: its own, where the address maps of the

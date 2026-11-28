@@ -37,8 +37,8 @@ struct FetchFreeForm {
     uint8_t rung = FetchNone;  // FetchBlend or FetchIteratedBlend; FetchNone: not a fetch-free form
     uint8_t colour = 0;        // the colour it blends
     uint8_t programWords = 0, constants = 0;
-    uint64_t program = 0;            // the iterated blend program's name (PackIteratedBlend::name)
-    uint64_t sampledSlots[2] = {};   // fragment texture slots 0..127 its program samples
+    uint64_t program = 0;           // the iterated blend program's name (PackIteratedBlend::name)
+    uint64_t sampledSlots[2] = {};  // fragment texture slots 0..127 its program samples
     // a colour matrix form's: the fragment buffer the matrix is in, its bytes from the bind offset and its words there,
     // which each draw's macro call reads (kNoUniform: the program is the record's)
     uint8_t matrixSlot = kNoUniform;
@@ -89,6 +89,40 @@ inline FetchFreeForm fetchFreeForm(const PackPipeline &pp, const PackIteratedBle
     return f;
 }
 
+// Matches pack/iterated/table.py NOOP_ZERO_SOURCE_EXCLUDED and its '.x' extended forms.
+inline constexpr std::array<std::string_view, 9> kIteratedNoopZeroSourceExcluded = {
+    "dlc", "dlc.u", "sds", "adc.f16", "cdg.x", "cbn.x", "sbt.x", "div.x", "llt.x",
+};
+
+constexpr bool iteratedNoopZeroSourceExcluded(uint64_t program)
+{
+    for (const std::string_view name : kIteratedNoopZeroSourceExcluded)
+        if (iteratedProgramName(name) == program)
+            return true;
+    return false;
+}
+
+constexpr bool iteratedProgramReadsDst(const uint32_t *program, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t w = program[i];
+        const uint32_t op = (w >> 3) & 7u;
+        const uint32_t a = (w >> 9) & 7u, b = (w >> 12) & 15u, c = (w >> 16) & 7u, d = (w >> 19) & 15u;
+        const bool usesA = op <= 4u;
+        const bool usesB = op <= 3u || op == 5u || op == 6u;
+        const bool usesCd = op <= 1u;
+        const bool usesD = usesCd || op == 5u || op == 6u;
+        if ((usesA && a == 1u) || (usesB && b == 5u) || (usesCd && c == 1u) || (usesD && d == 5u))
+            return true;
+    }
+    return false;
+}
+
+constexpr bool iteratedProgramNoopZeroSource(const PackIteratedBlend &b)
+{
+    return b.count > 0 && !iteratedNoopZeroSourceExcluded(b.name) && iteratedProgramReadsDst(b.program, b.count);
+}
+
 // A rung-3 form's iterated blend: `on` after its registers (the blend enabled on its colour, the program loaded and
 // enabled; a colour matrix form's program is each draw's), `off` where the next state's registers go (iterated blend off,
 // the per-target blend back as the context has it). `format` is the blended colour's MTLPixelFormat. Metal clamps the
@@ -106,6 +140,7 @@ inline void iteratedBlendWords(const PackIteratedBlend &b, uint8_t colour, uint3
     program.program = b.program;
     program.count = b.count;
     program.alpha = b.enable & 2;
+    program.noop_zero_source = !iteratedNoopZeroSourceExcluded(b.name);
     program.common.color_op = fetch_free::kOglFuncAdd;
     program.common.color_source = fetch_free::kOglOne;
     program.common.color_dest = fetch_free::kOglZero;

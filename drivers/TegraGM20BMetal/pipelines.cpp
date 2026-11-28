@@ -219,8 +219,7 @@ bool Device::rebindArguments(Pipeline &pl)
     bindArguments(pl, *pl.rec);
     const bool bound = !__atomic_load_n(&pl.heapMissing, __ATOMIC_RELAXED);
     if (!bound)
-        os_log_error(gm20b::log(),
-                     "SwitchMetal: no memory for a state's argument tables: this draw is refused");
+        os_log_error(gm20b::log(), "SwitchMetal: no memory for a state's argument tables: this draw is refused");
     return bound;
 }
 
@@ -669,28 +668,31 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
     uint32_t named[8];
     for (uint32_t c = 0; c < 8; c++)
         named[c] = keyTargets >> c & 1 ? writes[c] : 0;
+    const PackIteratedBlend *iterated = (pp.flags & PipelineFetchFreeForm) ? pack_.iterated(pp) : nullptr;
+    pl.freeForm = (pp.flags & PipelineFetchFreeForm) ? fetchFreeForm(pp, iterated, far) : FetchFreeForm();
+    const bool fixedBlendKill =
+        iteratedBlendNoop(blob, pp.blobDwords, named, keyString,
+                          (pp.flags & PipelineStorageMetadata) ? pp.storageMask : 0, blendPerTarget_,
+                          blendPerTargetSeen_, &parsedKey) == kNoopSourceRgba0000;
+    const bool expectedBlendKill = (pl.freeForm.rung == FetchIteratedBlend && iterated && iterated->count)
+                                       ? iteratedProgramNoopZeroSource(*iterated)
+                                       : fixedBlendKill;
     if (prebuilt) {
         // the GPU gets the word the pack's generator wrote into the segment, whatever this build's rule says: a card's pack
         // may predate it. Its flag (pack/segments.py FLAG_BLEND_KILL) is in the segment table tier 0 wires; the segment's
         // words are heap pages no process keeps resident, an SD read on the creating thread.
         const bool pushed = prebuilt->flags & kPackSegmentBlendKill;
 #if SWITCH_METAL_DIAGNOSTICS
-        const bool computed =
-            iteratedBlendNoop(blob, pp.blobDwords, named, keyString,
-                              (pp.flags & PipelineStorageMetadata) ? pp.storageMask : 0, blendPerTarget_,
-                              blendPerTargetSeen_, &parsedKey) == kNoopSourceRgba0000;
-        stats.blendKillPackDisagreements += pushed != computed;
+        stats.blendKillPackDisagreements += pushed != expectedBlendKill;
 #endif
         pl.blendKill = pushed;
     } else {
-        pl.blendKill = iteratedBlendNoop(blob, pp.blobDwords, named, keyString,
-                                         (pp.flags & PipelineStorageMetadata) ? pp.storageMask : 0, blendPerTarget_,
-                                         blendPerTargetSeen_, &parsedKey) == kNoopSourceRgba0000;
+        pl.blendKill = expectedBlendKill;
     }
     if (!prebuilt) {
         w.m(PIXEL_SHADER_INTERLOCK_CONTROL, legalInterlockControl(interlockControl, sampleControl));
         w.m(HYBRID_ANTI_ALIAS_CONTROL, sampleControl);
-        w.m(kIteratedBlendOptimization, pl.blendKill ? kNoopSourceRgba0000 : kNoopNever);
+        w.m(kIteratedBlendOptimization, fixedBlendKill ? kNoopSourceRgba0000 : kNoopNever);
         SWITCH_METAL_DIAGNOSTIC(stats.blendKillStates += pl.blendKill);
     }
     for (uint32_t c = 0; c < 8; c++)
@@ -785,8 +787,8 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
     }
     // attribute 0 ("a0=<MTLVertexFormat>:<offset>:<buffer>:<stride>:<step function>:..."): MTLVertexFormatFloat2, Float3
     // or Float4, per vertex, from the stream's buffer
-    if (parsedKey.hasA0 && parsedKey.a0Format >= 29 && parsedKey.a0Format <= 31 && parsedKey.a0Buffer == pp.vertexSlot &&
-        parsedKey.a0Stride == pp.vertexStride && parsedKey.a0Step == 1) {
+    if (parsedKey.hasA0 && parsedKey.a0Format >= 29 && parsedKey.a0Format <= 31 &&
+        parsedKey.a0Buffer == pp.vertexSlot && parsedKey.a0Stride == pp.vertexStride && parsedKey.a0Step == 1) {
         pl.positionComponents = uint8_t(parsedKey.a0Format - 27);
         pl.positionOffset = uint16_t(parsedKey.a0Offset);
     }
@@ -820,7 +822,6 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
         memcpy(pl.storageTic, pp.storageTic, sizeof pl.storageTic);
         pl.readBits &= ~pl.storageBits;
     }
-    pl.freeForm = (pp.flags & PipelineFetchFreeForm) ? fetchFreeForm(pp, pack_.iterated(pp), far) : FetchFreeForm();
     if (pl.freeForm.rung != FetchNone) {
         pl.readBits |= uint8_t(1u << pl.freeForm.colour);
         if (pl.freeForm.rung == FetchIteratedBlend) {
@@ -828,8 +829,8 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
             if (prebuilt)
                 iteratedBlendRestore(pl.colorFormats[pl.freeForm.colour], pl.restore);
             else
-                iteratedBlendWords(*pack_.iterated(pp), pl.freeForm.colour, pl.colorFormats[pl.freeForm.colour],
-                                   pl.methods, pl.restore);
+                iteratedBlendWords(*iterated, pl.freeForm.colour, pl.colorFormats[pl.freeForm.colour], pl.methods,
+                                   pl.restore);
         }
     }
     pl.turnRefused = pp.flags & PipelineTurnRefused;

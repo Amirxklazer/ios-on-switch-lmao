@@ -2,6 +2,7 @@
 // See compute.h. Method numbers are NVIDIA's (kits/SwitchGM20B: Mesa's clb1c0.h, clb1c0qmd.h, MIT).
 #include "lock.h"
 #include "compute.h"
+#include "cbuf.h"
 #include "compute_slot.h"
 #include "compute_opening.h"
 #include "../../kits/SwitchGM20B/SwitchGM20B.h"
@@ -92,14 +93,23 @@ const ComputeState *computeState(Device &dev, uint64_t keyHash)
 
 // as the bind macro makes an inherited buffer's (switch_gm20b_macros.c build_icb_bind): the range of a base off 16 bytes
 // runs from the rounded-down base, the residual word or none
-void kernelBufferDescriptor(const PackKernelEntry &e, uint64_t va, uint32_t size, BufferDescriptor &d)
+void kernelBufferDescriptor(const PackKernelEntry &e, uint64_t va, uint32_t size, BufferDescriptor &d, bool storage)
 {
     const int word = kernelResidualWord(e);
-    bufferDescriptor(true, kernelBufferWindow(e), word < 0 ? 0 : word, va, size, d);
+    bufferDescriptor(storage, kernelBufferWindow(e), word < 0 ? 0 : word, va, size, d);
     if (word < 0) {
         d.word = -1;
         d.residual = 0;
     }
+}
+
+uint32_t ComputeEncoder::kernelUboOffsets(const ComputeState &k)
+{
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < 8; i++)
+        if (cbufKind(k.cbufType[i]) == CbufUbo)
+            mask |= 1u << (k.cbufType[i] >> 3);
+    return mask;
 }
 
 const ComputeState *placeCompute(Device &dev, const ComputeRecord &r)
@@ -218,10 +228,9 @@ ComputeEncoder::ComputeEncoder(CommandBuffer &cb, Device &dev) : cb_(cb), dev_(d
         cb.computeTicInvalidated_ = ticGen;
     if (invSamplers)
         cb.computeTscInvalidated_ = tscGen;
-    [[maybe_unused]] const Opened opened =
-        computeEncoderOpening(p_, switchFormFor(forms.switchForm, cb.lastEngine_, BarrierEngine::Compute),
-                              entryFormFor(forms.entry), cb.lastEngine_, alreadyIdle, invSamplers, invHeaders,
-                              cb.pendingShaderFlush_);
+    [[maybe_unused]] const Opened opened = computeEncoderOpening(
+        p_, switchFormFor(forms.switchForm, cb.lastEngine_, BarrierEngine::Compute), entryFormFor(forms.entry),
+        cb.lastEngine_, alreadyIdle, invSamplers, invHeaders, cb.pendingShaderFlush_);
     cb.pendingShaderFlush_ = false;
     cb.lastEngine_ = BarrierEngine::Compute;
     cb.passShaderFlushed_ = false;
@@ -525,6 +534,7 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
                 other |= !samplesLevelZeroAlone(t);
             }
         }
+    const uint32_t uboMask = kernelUboOffsets(*state_);
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
         const bool writes = kernelEntryWrites(r, i);
@@ -538,8 +548,9 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
                 cb_.useAddress(b.va, b.size, writes);
                 noteAccess(writes, b.va, b.size);
             }
+            const bool ubo = e.offset < kInlineUboBytes && (e.offset % 16) == 0 && (uboMask >> (e.offset / 16) & 1u);
             BufferDescriptor desc;
-            kernelBufferDescriptor(e, b.va, b.size, desc);
+            kernelBufferDescriptor(e, b.va, b.size, desc, !ubo);
             if (spilledWord(desc.word)) {
                 spilled_.set(desc.word, desc.residual);
             } else if (desc.word >= 0) {
@@ -776,11 +787,16 @@ bool ComputeEncoder::icbBinds(const ComputeState &k, uint64_t va, std::vector<ic
         return false;
     }
     const PackKernel &r = *k.rec;
+    const uint32_t uboMask = kernelUboOffsets(k);
     const uint64_t rootVa = va + icb::kComputeQmdBytes, setVa = rootVa + icb::kComputeRootBytes;
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
         if (e.kind != KernelBuffer || e.slot >= 31)
             continue;
+        if (e.offset < kInlineUboBytes && (e.offset % 16) == 0 && (uboMask >> (e.offset / 16) & 1u)) {
+            *why = "an indirect command buffer inheriting a kernel's constant-buffer uniform";
+            return false;
+        }
         const int word = kernelResidualWord(e);
         const bool spilled = spilledWord(word);
         // a spilled residual goes to its word of the region's argument table (icbRegionLayout), as composeSpill places
@@ -829,7 +845,8 @@ uint32_t ComputeEncoder::activeRootBytes(const ComputeState &k, const PackKernel
 }
 
 bool ComputeEncoder::qmdWords(const ComputeState &k, const uint32_t groups[3], uint64_t rootVa, uint64_t setVa,
-                              uint32_t *qmd, const char **why, uint32_t rootBytes)
+                              uint32_t *qmd, const char **why, uint32_t rootBytes, const uint32_t *setWords,
+                              uint32_t setBytes)
 {
     memcpy(qmd, k.rec->qmd, sizeof k.rec->qmd);
     qmd[kQmdProgramOffset] = k.program;
@@ -839,10 +856,12 @@ bool ComputeEncoder::qmdWords(const ComputeState &k, const uint32_t groups[3], u
         if (!(qmd[kQmdCbufValid] >> i & 1))
             continue;
         uint64_t va = 0;
+        uint32_t size = 0;
         const uint8_t kind = cbufKind(k.cbufType[i]);
         switch (kind) {
         case CbufRoot:
             va = rootVa;
+            size = rootBytes;
             break;
         case CbufSet:
             va = k.cbufType[i] == kCbufHeapSet ? (k.heapSet ? k.heapSet->memory.va : 0) : setVa;
@@ -850,14 +869,37 @@ bool ComputeEncoder::qmdWords(const ComputeState &k, const uint32_t groups[3], u
         case CbufShaderData:
             va = k.data;
             break;
+        case CbufUbo: {
+            const uint32_t offset = cbufUboOffset(k.cbufType, nullptr, i);
+            if (!setWords || offset + 12 > setBytes) {
+                *why = "a kernel reading a set-0 uniform buffer past its set";
+                return false;
+            }
+            const uint32_t *desc = setWords + offset / 4;
+            const uint64_t uboVa = uint64_t(desc[1]) << 32 | desc[0];
+            const uint32_t uboRange = desc[2];
+            if (!uboRange) {
+                qmd[kQmdCbufValid] &= ~(1u << i);
+                qmd[qmdCbufLo(i)] = 0;
+                qmd[qmdCbufLo(i) + 1] &= ~0xffu;
+                continue;
+            }
+            if (uboVa & (kCbufUnit - 1)) {
+                *why = "a kernel uniform buffer off 256-byte alignment";
+                return false;
+            }
+            va = uboVa;
+            size = cbufBindBytes(uboRange);
+            break;
+        }
         default:
             *why = "a kernel reading a constant buffer the driver does not bind";
             return false;
         }
         qmd[qmdCbufLo(i)] = uint32_t(va);
         uint32_t hi = (qmd[qmdCbufLo(i) + 1] & ~0xffu) | uint32_t(va >> 32);
-        if (kind == CbufRoot)
-            hi = (hi & ~(0x1ffffu << kQmdCbufSizeShift)) | (rootBytes << kQmdCbufSizeShift);
+        if (kind == CbufRoot || kind == CbufUbo)
+            hi = (hi & ~(0x1ffffu << kQmdCbufSizeShift)) | (size << kQmdCbufSizeShift);
         qmd[qmdCbufLo(i) + 1] = hi;
     }
     return true;
@@ -1015,7 +1057,8 @@ bool ComputeEncoder::launch(const std::array<uint32_t, 3> &grid, const DispatchP
     }
     uint64_t qmdVa = 0;
     uint32_t qmd[kQmdWords];
-    if (!qmdWords(*state_, piece.groups.data(), rootVa_, setVa_, qmd, why, rootBytes_))
+    if (!qmdWords(*state_, piece.groups.data(), rootVa_, setVa_, qmd, why, rootBytes_, descriptorWords_.data(),
+                  uint32_t(descriptorWords_.size() * sizeof(uint32_t))))
         return false;
 #if defined(SWITCH_METAL_HARNESS_MARKS)
     if (benchQmd && !benchQmd(qmd))

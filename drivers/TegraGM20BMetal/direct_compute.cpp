@@ -302,12 +302,25 @@ CompileOutcome directKernel(const NmbDirectKernel &k, const StageCompile &compil
         why = "a kernel reading a constant buffer the driver does not bind";
         return CompileOutcome::Refused;
     }
-    for (uint32_t c = 0; c < made.stage.cbufCount && c < 16; c++)
+    for (uint32_t c = 0; c < made.stage.cbufCount && c < 16; c++) {
         if (cbufKind(made.stage.cbufTypes[c]) == CbufSet && made.stage.cbufTypes[c] != CbufSet &&
             !(made.stage.cbufTypes[c] == kCbufHeapSet && r.heapArrays)) {
             why = "a kernel reading a descriptor set past set 0";
             return CompileOutcome::Refused;
         }
+        if (cbufKind(made.stage.cbufTypes[c]) == CbufUbo) {
+            const uint32_t offset = cbufUboOffset(made.stage.cbufTypes, nullptr, c);
+            const bool named =
+                std::any_of(entries.entries.begin(), entries.entries.end(), [&](const PackKernelEntry &e) {
+                    return e.offset == offset && (e.kind == KernelBuffer || e.kind == KernelSpillTable ||
+                                                  e.kind == KernelTextureTable || e.kind == KernelSamplerTable);
+                });
+            if (!named) {
+                why = "a kernel reading a set-0 uniform buffer its record does not name";
+                return CompileOutcome::Refused;
+            }
+        }
+    }
     clearDispatchWords(r.qmd);
     r.keyHash = computeKeyHash(key);
     r.regionWord = int8_t(k.regionWord);

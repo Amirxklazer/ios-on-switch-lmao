@@ -82,13 +82,15 @@ bool ComputeEncoder::icbRegion(Device &dev, const ComputeState &k, const Compute
     std::array<uint32_t, 32> residuals{};
     uint32_t residualMask = 0;
     SpillResiduals spilled;
+    const uint32_t uboMask = kernelUboOffsets(k);
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
         uint32_t *at = set + e.offset / 4;
         if (e.kind == KernelBuffer) {
             const IcbBuffer &b = e.slot < 31 ? buffers[e.slot] : IcbBuffer{};
+            const bool ubo = e.offset < kInlineUboBytes && (e.offset % 16) == 0 && (uboMask >> (e.offset / 16) & 1u);
             BufferDescriptor desc;
-            kernelBufferDescriptor(e, b.va, b.size, desc);
+            kernelBufferDescriptor(e, b.va, b.size, desc, !ubo);
             if (spilledWord(desc.word)) {
                 spilled.set(desc.word, desc.residual);
             } else if (desc.word >= 0) {
@@ -137,7 +139,7 @@ bool ComputeEncoder::icbRegion(Device &dev, const ComputeState &k, const Compute
         spillDescriptor(va + layout.spill, r.spillWords, set + r.entry[r.spillEntry - 1].offset / 4);
     }
     stageInWords(r, stageIn, root + kRootPush / 4);
-    return qmdWords(k, slice.groups.data(), rootVa, setVa, qmd, why);
+    return qmdWords(k, slice.groups.data(), rootVa, setVa, qmd, why, icb::kComputeRootBytes, set, setBytes);
 }
 
 ComputeEncoder::IcbRegionLayout ComputeEncoder::icbRegionLayout(const PackKernel &r)

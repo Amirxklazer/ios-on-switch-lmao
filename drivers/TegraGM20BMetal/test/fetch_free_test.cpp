@@ -221,6 +221,48 @@ TEST(GM20BFetchFree, EightBitSourcesTakeRung2AtAnyDepthUnlessTheTargetAccumulate
     EXPECT_FALSE(gm20b::fetchFreeTaken(f, halfTarget));
 }
 
+uint32_t iterOptAfter(const std::vector<uint32_t> &words)
+{
+    for (size_t i = 0; i < words.size(); i++) {
+        const uint32_t h = words[i], op = h >> 29, subc = h >> 13 & 7, m = (h & 0xfff) << 2;
+        if (subc != gm20b::SUBC_3D)
+            continue;
+        if (op == 4 && m == 0x02f4)
+            return h >> 16 & 0x1fff;
+        if ((op == 1 || op == 3) && m == 0x02f4 && i + 1 < words.size())
+            return words[i + 1];
+    }
+    return ~0u;
+}
+
+TEST(GM20BFetchFree, IteratedNoopZeroSourceActivatesForEligibleProgramsOnly)
+{
+    const gm20b::PackIteratedBlend mpy = multiply();
+    EXPECT_TRUE(gm20b::iteratedProgramNoopZeroSource(mpy));
+    std::vector<uint32_t> on, off;
+    gm20b::iteratedBlendWords(mpy, 0, 80, on, off);
+    EXPECT_EQ(iterOptAfter(on), 1u);
+
+    for (const char *excluded : {"dlc", "dlc.u", "sds", "adc.f16", "cdg.x", "cbn.x", "sbt.x", "div.x", "llt.x"}) {
+        gm20b::PackIteratedBlend b = mpy;
+        b.name = gm20b::iteratedProgramName(excluded);
+        EXPECT_FALSE(gm20b::iteratedProgramNoopZeroSource(b)) << excluded;
+        on.clear();
+        off.clear();
+        gm20b::iteratedBlendWords(b, 0, 80, on, off);
+        EXPECT_EQ(iterOptAfter(on), 0u) << excluded;
+    }
+
+    gm20b::PackIteratedBlend noDst = mpy;
+    noDst.program[0] = 0x00000011;
+    noDst.program[1] = 0x00000022;
+    EXPECT_FALSE(gm20b::iteratedProgramNoopZeroSource(noDst));
+    on.clear();
+    off.clear();
+    gm20b::iteratedBlendWords(noDst, 0, 80, on, off);
+    EXPECT_EQ(iterOptAfter(on), 0u);
+}
+
 TEST(GM20BFetchFree, Rung3WaitsForItsPassesToBeProvenUnlessAProbeForcesIt)
 {
     const gm20b::PackIteratedBlend b = multiply();

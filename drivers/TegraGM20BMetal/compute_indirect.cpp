@@ -117,7 +117,8 @@ bool ComputeEncoder::dispatchIndirect(const Buffer *arguments, uint64_t offset, 
     memcpy(dev_.alloc(dev_.upload_, rootBytes, 256, rootVa), root, rootBytes);
     rootVa_ = 0;
     uint32_t qmd[kQmdWords];
-    if (!qmdWords(*state_, none, rootVa, setVa_, qmd, why, rootBytes))
+    if (!qmdWords(*state_, none, rootVa, setVa_, qmd, why, rootBytes, descriptorWords_.data(),
+                  uint32_t(descriptorWords_.size() * sizeof(uint32_t))))
         return false;
     memcpy(dev_.alloc(dev_.upload_, sizeof qmd, 256, qmdVa), qmd, sizeof qmd);
     SWITCH_METAL_DIAGNOSTIC(dev_.stats.uploadBytes += rootBytes + sizeof qmd);

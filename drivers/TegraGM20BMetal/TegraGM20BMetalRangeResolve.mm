@@ -109,8 +109,9 @@ static ResolveEnd standInResolve(gm20b::Device &d, gm20b::CommandBuffer &rc, Swi
         return ResolveEnd::Done;
     }
     const char *own = gm20b::formatResolveState(t.format);
-    if (!own && gm20b::resolveRoute(resolveAsk(owner, *s, from, width, height)) != gm20b::ResolveByPass &&
-        rc.resolveTwod(from, *s, false, false))
+    if (!own && width && height &&
+        gm20b::resolveRoute(resolveAsk(owner, *s, from, width, height)) != gm20b::ResolveByPass &&
+        rc.resolveTwod(from, *s, false, false, width, height))
         return ResolveEnd::Done;
     gm20b::Pipeline *state = own ? d.ownPipeline(own) : d.resolvePipeline(s->format, from.samples);
     if (!state) {
@@ -238,8 +239,8 @@ bool SwitchMetalRangeEncode::resolvePasses()
                 return ended(ResolveEnd::Internal, target->format, r.attachment);
             }
             done = true;
-        } else if (!turned && source.format == target->format && route != gm20b::ResolveByPass) {
-            done = rc->resolveTwod(source, *target, route == gm20b::ResolveByComplement, r.keepSamples);
+        } else if (!turned && width && height && source.format == target->format && route != gm20b::ResolveByPass) {
+            done = rc->resolveTwod(source, *target, route == gm20b::ResolveByComplement, r.keepSamples, width, height);
         }
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
         if (!done && !turned && rc->probeForms().resolveTwoD) {

@@ -83,7 +83,7 @@ TEST(ResolveRule, TakenForScreenBoundUnorm8Only)
     EXPECT_FALSE(gm20b::twodResolveAcceptable(a));
     a.readable = false;
     a.wholeTarget = false;
-    EXPECT_FALSE(gm20b::twodResolveAcceptable(a));
+    EXPECT_TRUE(gm20b::twodResolveAcceptable(a));
     a.wholeTarget = true;
     a.samples = 8;
     EXPECT_FALSE(gm20b::twodResolveAcceptable(a));
