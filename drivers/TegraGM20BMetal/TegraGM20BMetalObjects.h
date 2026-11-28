@@ -742,8 +742,8 @@ struct SwitchMetalRenderSlots {
     uint32_t _handedCommands;
     bool _handedOnce;  // the worker was handed it (its one SwitchMetalScheduleChange::Encoded)
     bool _directIneligible;
-    bool _queuedCounted;
-    bool _uncommittedCounted;
+    std::atomic<bool> _queuedCounted;
+    std::atomic<bool> _uncommittedCounted;
     // the worker's (the caller reads it): it gave up encoding this one ahead; and how many of its encoders it encoded so
     // (of how many)
     std::atomic<bool> _pipelineDeclined;

@@ -21,7 +21,7 @@ void enqueueBuffer(SwitchMetalCommandBuffer *cb)
     uint8_t none = 0;
     if (!cb->_enqueueState.compare_exchange_strong(none, 2, std::memory_order_acq_rel))
         return;
-    cb->_queuedCounted = true;
+    cb->_queuedCounted.store(true, std::memory_order_release);
     cb->_queue->_queuedOnSubmit.fetch_add(1, std::memory_order_acq_rel);
     cb->_before = (__bridge_transfer SwitchMetalCommandBuffer *)cb->_queue->_last.exchange((__bridge_retained void *)cb,
                                                                                            std::memory_order_acq_rel);
@@ -391,10 +391,8 @@ void commitBuffer(SwitchMetalCommandBuffer *cb)
     }
     if (tryCommitDirect(cb))
         return;
-    if (!cb->_queuedCounted) {
-        cb->_queuedCounted = true;
+    if (!cb->_queuedCounted.exchange(true, std::memory_order_acq_rel))
         cb->_queue->_queuedOnSubmit.fetch_add(1, std::memory_order_acq_rel);
-    }
     planSegments(cb);
     r.committed.fetch_add(1, std::memory_order_relaxed);
     if (r.raw->purgedArenas())
@@ -1013,9 +1011,9 @@ void submitLoop()
             r.waiting.release(ticket.key, marked);
             if (submitted) {
                 cb->_submitOwner.clearIf(selfPort);
-                r.waiting.retire(ticket);
-                if (std::exchange(cb->_queuedCounted, false))
+                if (cb->_queuedCounted.exchange(false, std::memory_order_acq_rel))
                     cb->_queue->_queuedOnSubmit.fetch_sub(1, std::memory_order_release);
+                r.waiting.retire(ticket);
                 markQueueScheduled(cb);
                 releaseEarlyPromised(cb);
             } else

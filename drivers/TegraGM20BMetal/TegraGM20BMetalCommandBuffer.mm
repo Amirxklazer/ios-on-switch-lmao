@@ -115,9 +115,9 @@ static void commandBufferDropped(void *object)
         e->_cb = nil;
     b->_active = nil;
     b->_recycledRenderEncoder = nil;
-    if (std::exchange(b->_uncommittedCounted, false))
+    if (b->_uncommittedCounted.exchange(false, std::memory_order_acq_rel))
         gRM->uncommittedCBs.fetch_sub(1, std::memory_order_acq_rel);
-    if (std::exchange(b->_queuedCounted, false) && b->_queue)
+    if (b->_queuedCounted.exchange(false, std::memory_order_acq_rel) && b->_queue)
         b->_queue->_queuedOnSubmit.fetch_sub(1, std::memory_order_release);
     if (!completed) {
         b->_deferredPresents.clear();
@@ -701,7 +701,7 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
 {
     if (_committed.exchange(true, std::memory_order_acq_rel))
         return;
-    if (std::exchange(_uncommittedCounted, false))
+    if (_uncommittedCounted.exchange(false, std::memory_order_acq_rel))
         gRM->uncommittedCBs.fetch_sub(1, std::memory_order_acq_rel);
     gm20bClaimCommitSlot(self);
     _status.store(MTLCommandBufferStatusCommitted, std::memory_order_release);
@@ -946,7 +946,7 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
     b->_device = _device;
     b->_queue = self;
     b->_status.store(MTLCommandBufferStatusNotEnqueued, std::memory_order_relaxed);
-    b->_uncommittedCounted = true;
+    b->_uncommittedCounted.store(true, std::memory_order_release);
     gRM->uncommittedCBs.fetch_add(1, std::memory_order_relaxed);
     gm20bTakeRecording(b);
 #if SWITCH_FRAME_TIMELINE

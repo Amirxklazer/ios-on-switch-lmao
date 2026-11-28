@@ -5,6 +5,7 @@
 struct SwitchMetalRecording {
     SwitchMetalCommandPlan plan;
     gm20b::GrowList<SwitchMetalPass> passes;
+    std::vector<SwitchMetalSegment> segs;
     SwitchMetalBytes bytes;
     std::deque<gm20b::RetirementWrites> retirements;
     gm20b::GrowList<uint8_t> shadow;
@@ -27,6 +28,7 @@ static void swapRecording(SwitchMetalCommandBuffer *b, SwitchMetalRecording &r)
 {
     b->_plan.swapClean(r.plan);
     b->_passes.swap(r.passes);
+    b->_segs.swap(r.segs);
     b->_bytes.chunks.swap(r.bytes.chunks);
     std::swap(b->_bytes.at, r.bytes.at);
     std::swap(b->_bytes.used, r.bytes.used);
@@ -218,8 +220,8 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
     uint64_t bytes = 0;
     for (const gm20b::Buffer &k : b->_bytes.chunks)
         bytes += k.va ? k.length : kKeptBytes;  // (heap chunks are not kept)
-    bytes += b->_plan.storageBytes() + b->_extra.capacity() * 8 + b->_shadow.capacity() +
-             b->_ownerStamps.capacity() * sizeof(uint32_t);
+    bytes += b->_plan.storageBytes() + b->_segs.capacity() * sizeof(SwitchMetalSegment) + b->_extra.capacity() * 8 +
+             b->_shadow.capacity() + b->_ownerStamps.capacity() * sizeof(uint32_t);
     if (bytes > kKeptBytes) {
         SWITCH_METAL_RECORDING_COUNT(gRecordingDropsLarge);
         b->_plan.clear();
@@ -245,6 +247,7 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
     swapRecording(b, *r);
     r->kept = bytes;
     r->passes.clear();
+    r->segs.clear();
     r->bytes.at = 0;
     r->bytes.used = 0;
     r->shadow.clear();
