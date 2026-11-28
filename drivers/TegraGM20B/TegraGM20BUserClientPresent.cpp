@@ -126,19 +126,6 @@ uint64_t presentTarget(uint64_t pa, uint64_t bytes)
 	return kPresentTarget + slot * kPresentTargetSpan;
 }
 
-uint32_t presentCompressedKind(IOMemoryDescriptor *memory)
-{
-	if (!memory || memory->prepare(kIODirectionOut) != kIOReturnSuccess)
-		return 0;
-	IOByteCount len = 0;
-	const addr64_t first = memory->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
-	memory->complete(kIODirectionOut);
-	if (!first)
-		return 0;
-	const uint32_t kind = tegra_gm20b_surface_kind(first & ~0xfffULL);
-	return switch_gpu_surface_kind_compressed(kind) ? kind : 0;
-}
-
 // The GPU address of the surface, imported on first use (or again after it fell out of the four, or became block-linear);
 // *pa its first page. A block-linear surface is mapped with its decided kind (compressed kinds non-volatile at 64 KiB
 // via switch_gpu_vm_map so L2/CBC decompresses and unmap tears down LPT PTEs and flushes LTC).
@@ -156,9 +143,9 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 					: 0u;
 			const uint32_t cachedCompKind =
 				switch_gpu_surface_kind_compressed(rawKind) ? rawKind : 0u;
-			const uint32_t cachedKind =
-				cachedCompKind ? cachedCompKind
-					       : (blockLinear ? TGM_LAYOUT_KIND : 0u);
+			const uint32_t cachedKind = cachedCompKind
+							    ? cachedCompKind
+							    : (blockLinear ? TGM_LAYOUT_KIND : 0u);
 			bool staleAlias = false;
 			if (gSurfaces[i].ownsMemory && gSurfaces[i].backing) {
 				tgm_mem *canonical = nullptr;
@@ -184,28 +171,22 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 	const uint64_t fullBytes = (memory->getLength() + 0xfff) & ~0xfffULL;
 	if (bytes > kPresentSurfaceSpan || bytes > fullBytes)
 		return 0;
-	const uint32_t compKind = blockLinear ? presentCompressedKind(memory) : 0u;
-	bool compressed = compKind != 0u;
-	uint32_t kind = compressed ? compKind : (blockLinear ? TGM_LAYOUT_KIND : 0);
 	PresentSurface &s = gSurfaces[slot];
 	dropSurface(s);
 	if (memory->prepare(kIODirectionOut) != kIOReturnSuccess)
 		return 0;
 	memory->retain();
-	if (blockLinear && !compressed) {
-		const uint32_t preparedKind = presentCompressedKind(memory);
-		if (preparedKind) {
-			compressed = true;
-			kind = preparedKind;
-		}
-	}
+	IOByteCount firstLen = 0;
+	const addr64_t firstPa = memory->getPhysicalSegment(0, &firstLen, kIOMemoryMapperNone);
+	const uint32_t rawKind =
+		blockLinear && firstPa ? tegra_gm20b_surface_kind(firstPa & ~0xfffULL) : 0u;
+	const uint32_t compKind = switch_gpu_surface_kind_compressed(rawKind) ? rawKind : 0u;
+	const bool compressed = compKind != 0u;
+	const uint32_t kind = compressed ? compKind : (blockLinear ? TGM_LAYOUT_KIND : 0u);
+	s.backing = firstPa ? switch_gpu_backing_find_pa(firstPa & ~0xfffULL) : nullptr;
 	uint64_t mapBytes = bytes;
 	uint32_t mapPages = static_cast<uint32_t>(bytes >> 12);
 	if (compressed) {
-		IOByteCount firstLen = 0;
-		const addr64_t firstPa =
-			memory->getPhysicalSegment(0, &firstLen, kIOMemoryMapperNone);
-		s.backing = firstPa ? switch_gpu_backing_find_pa(firstPa & ~0xfffULL) : nullptr;
 		switch_gpu_backing_info info = {};
 		if (s.backing)
 			switch_gpu_backing_describe(s.backing, &info);
@@ -248,18 +229,33 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 			return 0;
 		}
 	} else {
-		memory->retain();
-		if (memory->prepare(kIODirectionOut) != kIOReturnSuccess) {
-			memory->release();
-			dropSurface(s);
-			return 0;
+		bool reuseBacking = false;
+		if (s.backing) {
+			switch_gpu_backing_info info = {};
+			switch_gpu_backing_describe(s.backing, &info);
+			if (info.page_count >= mapPages && info.pages &&
+			    memcmp(s.pas, info.pages,
+				   static_cast<size_t>(mapPages) * sizeof(uint64_t)) == 0) {
+				reuseBacking = true;
+			} else {
+				switch_gpu_backing_release(s.backing);
+				s.backing = nullptr;
+			}
 		}
-		s.backing = switch_gpu_backing_register(s.pas, s.npages, 0, memory,
-							releasePresentBacking);
-		if (!s.backing) {
-			releasePresentBacking(memory);
-			dropSurface(s);
-			return 0;
+		if (!reuseBacking) {
+			memory->retain();
+			if (memory->prepare(kIODirectionOut) != kIOReturnSuccess) {
+				memory->release();
+				dropSurface(s);
+				return 0;
+			}
+			s.backing = switch_gpu_backing_register(s.pas, s.npages, 0, memory,
+								releasePresentBacking);
+			if (!s.backing) {
+				releasePresentBacking(memory);
+				dropSurface(s);
+				return 0;
+			}
 		}
 		if (switch_gpu_surface_adopt(memory, s.backing)) {
 			dropSurface(s);

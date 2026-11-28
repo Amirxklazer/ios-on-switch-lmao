@@ -24,7 +24,6 @@ template <typename Memory> struct SwitchGpuUseCache {
 	uint32_t named =
 		0;  // the shared uses the saved job named (TegraGM20BAbiJob.shared_count): a reuse's count
 	bool unlockedWrites = false;
-	bool hostWritten = false;
 	bool valid = false;
 
 	void invalidate()
@@ -85,8 +84,7 @@ template <typename Memory> struct SwitchGpuUseCache {
 		  const switch_gpu_backing_use *srcUses, uint32_t nUses,
 		  const switch_gpu_backing_write_range *srcWrites, uint32_t nWrites,
 		  const SwitchGpuSurfaceRefresh *srcSurfaces, uint32_t nSurfaces,
-		  tgm_coh *const *srcWritten, uint32_t nWritten, uint32_t ranged, bool unlocked,
-		  bool host)
+		  tgm_coh *const *srcWritten, uint32_t nWritten, uint32_t ranged, bool unlocked)
 	{
 		uint32_t maxCount = nUses;
 		if (nWrites > maxCount)
@@ -118,15 +116,14 @@ template <typename Memory> struct SwitchGpuUseCache {
 		writtenCount = nWritten;
 		rangedUses = ranged;
 		unlockedWrites = unlocked;
-		hostWritten = host;
 		valid = true;
 	}
 
 	void restore(switch_gpu_backing_use *dstUses, uint32_t &nUses,
 		     switch_gpu_backing_write_range *dstWrites, uint32_t &nWrites,
 		     SwitchGpuSurfaceRefresh *dstSurfaces, uint32_t &nSurfaces,
-		     tgm_coh **dstWritten, uint32_t &nWritten, uint32_t &ranged, bool &unlocked,
-		     bool &host) const
+		     tgm_coh **dstWritten, uint32_t &nWritten, uint32_t &ranged,
+		     bool &unlocked) const
 	{
 		if (useTotal)
 			memcpy(dstUses, uses, useTotal * sizeof(*uses));
@@ -142,6 +139,5 @@ template <typename Memory> struct SwitchGpuUseCache {
 		nWritten = writtenCount;
 		ranged = rangedUses;
 		unlocked = unlockedWrites;
-		host |= hostWritten;
 	}
 };

@@ -228,7 +228,7 @@ void AGXDeviceUserClient::installPendingBinds()
 		return;
 	bindDone_ = done;
 	__atomic_store_n(fence_va_ + kBindEpochWord, bindDone_, __ATOMIC_RELEASE);
-	__asm__ volatile("dsb sy" ::: "memory");
+	__asm__ volatile("dsb oshst" ::: "memory");
 }
 
 // lock_ held. A channel killed for an MMU fault gets one line naming the binding over its fault address, after the kill's
@@ -261,7 +261,7 @@ void AGXDeviceUserClient::logFaultBindings()
 	}
 }
 
-#if TGM_DEBUG_PROBES
+#if defined(SWITCH_GPU_FAULT_HISTORY) && SWITCH_GPU_FAULT_HISTORY
 static_assert(kMaxChannels == TGM_BIND_CHANNELS, "a note keeps each slot's submitted seqno");
 
 void AGXDeviceUserClient::noteBind(uint8_t op, uint64_t va, uint64_t range, const Bo *bo,

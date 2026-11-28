@@ -138,6 +138,8 @@ struct tgm_vm {
 	list_head kmaps;
 	tgm_tlb_space tlb;
 	const void *owner;
+	u32 raw_l2_writable = 0;
+	u64 pd_inval_addr = 0;
 };
 
 struct Mmu {
@@ -307,6 +309,11 @@ void mmu_invalidate_all()
 	EXPECT_GT(gateDepth, 0u);
 	EXPECT_FALSE(ordered.active(owner()));
 	++invalidations;
+}
+
+void mmu_invalidate_pdb(u64)
+{
+	mmu_invalidate_all();
 }
 
 int nvif_mem_ctor_type(Mmu *, const char *, int, unsigned, u8 shift, u64 bytes, nvif_mem_ram_v0 *,

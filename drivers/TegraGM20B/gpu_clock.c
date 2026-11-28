@@ -253,7 +253,9 @@ static int pl_switch(u32 pl)
 		/* NOLINTNEXTLINE(bugprone-signed-bitwise,readability-isolate-declaration) */
 		nvkm_mask(device, GPC2CLK_OUT_R, 0x3f00, 2 << 8);
 		nvkm_rd32(device, GPC2CLK_OUT_R);
+		preempt_enable();
 		udelay(2);
+		preempt_disable();
 		if (!(old & pl)) { /* an interim PL that shares a set bit with both ends */
 			u32 a = old | (1u << (unsigned int)(__builtin_ffs((int)pl) - 1));
 			u32 b = pl | (1u << (unsigned int)(__builtin_ffs((int)old) - 1));
@@ -261,7 +263,9 @@ static int pl_switch(u32 pl)
 				  (coeff & ~(0x3fu << 16)) | ((a < b ? a : b) << 16));
 		}
 		nvkm_wr32(device, GPCPLL_COEFF_R, (coeff & ~(0x3fu << 16)) | (pl << 16));
+		preempt_enable();
 		udelay(2);
+		preempt_disable();
 		/* nouveau's nvkm_mask computes in int and declares two locals. */
 		/* NOLINTNEXTLINE(bugprone-signed-bitwise,readability-isolate-declaration) */
 		nvkm_mask(device, GPC2CLK_OUT_R, 0x3f00, 0);

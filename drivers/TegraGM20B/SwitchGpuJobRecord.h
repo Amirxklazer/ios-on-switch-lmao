@@ -132,4 +132,13 @@ struct alignas(uint64_t) SwitchGpuJobBuffer {
 			return {};
 		return SwitchGpuJobRecord::parse(bytes, size);
 	}
+
+	template <typename CopyAll> SwitchGpuJobRecord stageFull(size_t size, CopyAll &&copyAll)
+	{
+		if (size < sizeof(TegraGM20BAbiJob) || size > sizeof(bytes))
+			return {};
+		if (!copyAll(bytes, size))
+			return {};
+		return SwitchGpuJobRecord::parse(bytes, size);
+	}
 };

@@ -321,7 +321,8 @@ int begin(switch_gpu_backing_use *uses, uint32_t count, switch_gpu_cpu_lease *co
 			result = switch_gpu_backing_writer_prepare_locked(backing, *completion);
 		if (result)
 			break;
-		if (backing->dirty & SWITCH_GPU_BACKING_CPU_DIRTY) {
+		if (__atomic_load_n(&backing->dirty, __ATOMIC_RELAXED) &
+		    SWITCH_GPU_BACKING_CPU_DIRTY) {
 			transaction->host_written = 1;
 			const uint64_t size = uint64_t(backing->pages->count) << 12;
 			if (!(uses[i].reserved & kUseCleaned) && backing->clean_start < size) {
@@ -338,7 +339,9 @@ int begin(switch_gpu_backing_use *uses, uint32_t count, switch_gpu_cpu_lease *co
 			// A CPU writer still holding the backing (a submission proceeds beside it) may write more before the
 			// next job reads it: that job cleans again.
 			if (!backing->cpu_writers)
-				backing->dirty &= ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY);
+				__atomic_fetch_and(&backing->dirty,
+						   ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY),
+						   __ATOMIC_RELEASE);
 			backing->initial_clean = true;
 		}
 	}
@@ -348,10 +351,6 @@ int begin(switch_gpu_backing_use *uses, uint32_t count, switch_gpu_cpu_lease *co
 		result = retain_completion(transaction, refs, replaced);
 	if (result)
 		switch_gpu_backing_abort(transaction);
-#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-	else
-		transaction->uses_check = uses_digest(transaction->uses, transaction->count);
-#endif
 	return result;
 }
 }  // namespace

@@ -170,7 +170,8 @@ bool switch_gpu_pack_alloc_tier0(uint64_t tier0Bytes, IOMemoryDescriptor **multi
 	// Cached kernel allocations come zeroed through CPU caches; clean and invalidate once
 	// before CE writes so no dirty CPU lines can later evict over CE-written program bytes.
 	for (uint32_t c = 0; c < chunkCount; ++c)
-		switch_dcache_clean_invalidate(chunkCpu[c], size_t(kSwitchGpuPackTierAlign));
+		switch_dcache_clean_invalidate_lines(chunkCpu[c], size_t(kSwitchGpuPackTierAlign));
+	switch_dcache_sync();
 	*multiOut = multi;
 	*chunkCpuOut = chunkCpu;
 	*pasOut = pas;
@@ -302,11 +303,12 @@ bool switch_gpu_pack_stream_tier0(vnode_t vp, uint64_t heapOff, uint64_t tier0By
 					ok = false;
 					break;
 				}
-				switch_dcache_clean_invalidate(chunkCpu[firstChunk + c],
-							       size_t(kSwitchGpuPackTierAlign));
+				switch_dcache_clean_lines(chunkCpu[firstChunk + c],
+							  size_t(kSwitchGpuPackTierAlign));
 			}
 			if (!ok)
 				break;
+			switch_dcache_sync();
 			off += chunkBytes;
 			if (frontier)
 				switch_gpu_pack_raise(frontier, ++landed);
@@ -329,8 +331,9 @@ bool switch_gpu_pack_stream_tier0(vnode_t vp, uint64_t heapOff, uint64_t tier0By
 			break;
 		}
 		for (uint32_t c = 0; c < chunks; ++c)
-			switch_dcache_invalidate(chunkCpu[firstChunk + c],
-						 size_t(kSwitchGpuPackTierAlign));
+			switch_dcache_invalidate_lines(chunkCpu[firstChunk + c],
+						       size_t(kSwitchGpuPackTierAlign));
+		switch_dcache_sync();
 		off += chunkBytes;
 		if (frontier)
 			switch_gpu_pack_raise(frontier, ++landed);

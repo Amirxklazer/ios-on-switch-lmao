@@ -17,12 +17,14 @@ uint64_t completion_generation, scan_generation, armed_deadline;
 constexpr uint32_t kRetirementBatch = 64;
 constexpr uint32_t kRetireWatch = 32;
 constexpr uint64_t kRetirementTimeoutNs = 10000000000ULL;
+
 struct RetireWatch {
 	uint32_t seq;
 	uint32_t valid;
 	uint32_t count;
 	switch_gpu_backing_token tokens[kRetireWatch];
 } retire_watch;
+
 switch_gpu_backing_engine engines[SWITCH_GPU_ENGINE_COUNT];
 uint32_t engine_ready[SWITCH_GPU_ENGINE_COUNT];
 switch_gpu_backing_visibility visibility[SWITCH_GPU_ENGINE_COUNT];
@@ -287,7 +289,8 @@ extern "C" switch_gpu_backing *switch_gpu_backing_register(const uint64_t *pages
 			if (cpu_current)
 				found->cpu_current_content = found->content;
 			++found->host_epoch;
-			found->dirty |= SWITCH_GPU_BACKING_CPU_DIRTY;
+			__atomic_fetch_or(&found->dirty, SWITCH_GPU_BACKING_CPU_DIRTY,
+					  __ATOMIC_RELEASE);
 			found->initial_clean = false;
 			old_owner = found->owner;
 			old_release = found->release_owner;
@@ -654,7 +657,7 @@ extern "C" void switch_gpu_backing_describe(switch_gpu_backing *backing,
 		 backing->pages->count,
 		 backing->surface_id,
 		 backing->cpu_readers + backing->cpu_writers,
-		 backing->dirty,
+		 __atomic_load_n(&backing->dirty, __ATOMIC_RELAXED),
 		 backing->layout};
 	switch_gpu_backing_leave(backing, claimed);
 }

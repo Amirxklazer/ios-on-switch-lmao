@@ -43,7 +43,7 @@ TEST(GM20BQuietSource, TheFenceInterruptsOnlyWhenItAnnounces)
 			       "semanticBound = events->semanticFence();"));
 	EXPECT_TRUE(job.before("semanticBound = events->semanticFence();",
 			       "switch_gpu_quiet_end(quiet, semanticBound,"));
-	EXPECT_TRUE(job.before("scanoutWrites |= switch_gpu_backing_scanned(bo->backing) != 0;",
+	EXPECT_TRUE(job.before("scanoutWrites |= switch_gpu_backing_scanned(backing) != 0;",
 			       "switch_gpu_quiet_end(quiet, semanticBound,"));
 	EXPECT_TRUE(job.has("scanoutWrites, closesGroup);"));
 	EXPECT_TRUE(job.has("!(head.flags & TegraGM20BJobAdmission) || (head.flags & "
@@ -137,7 +137,7 @@ TEST(GM20BQuietSource, WakeEntriesKeepTheSubmissionOrder)
 	EXPECT_TRUE(Block(quiet, "void tgm_chan_quiet_wake(")
 			    .before("tgm_gate_enter();", "tgm_chan_wake_push(chan);"));
 	const CodeText push = Block(quiet, "void tgm_chan_wake_push(");
-	EXPECT_TRUE(push.before("NON_STALL_INTERRUPT", "PUSH_KICK(push);"));
+	EXPECT_TRUE(push.before("NON_STALL_INTERRUPT", "gm20b_push_kick(&chan->chan);"));
 	EXPECT_TRUE(push.has("nvxnu_panic("));
 	EXPECT_TRUE(Block(unit("TegraGM20BUserClientChannel.cpp"),
 			  "IOReturn AGXDeviceUserClient::channelCreate(")
@@ -196,8 +196,8 @@ TEST(GM20BPromiseSource, PresentsAndJobsOrderBehindWriterPromises)
 	const CodeText kick =
 		Block(exec, "static inline __attribute__((always_inline)) int chan_exec_body(");
 	EXPECT_TRUE(kick.before("backing_waits(chan, dependencies, dependency_count, unsettled);",
-				"PUSH_KICK(&chan->chan.push);"));
-	EXPECT_TRUE(kick.before("PUSH_KICK(&chan->chan.push);",
+				"gm20b_push_kick(&chan->chan);"));
+	EXPECT_TRUE(kick.before("gm20b_push_kick(&chan->chan);",
 				"switch_gpu_chan_park_promises_locked(chan, dependencies, "
 				"dependency_count, unsettled);"));
 	const CodeText copy = Block(unit("gpu_present.c"), "static int present_copy(");

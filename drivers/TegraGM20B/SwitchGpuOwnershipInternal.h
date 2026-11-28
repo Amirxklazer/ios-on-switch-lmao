@@ -53,7 +53,8 @@ inline bool host_acquire_wanted(const switch_gpu_backing &backing,
 }
 
 // Marks in a transaction's uses' reserved words (zero again when it ends): lock/clean state and cached prepare slot.
-constexpr uint32_t kUseLocked = 1, kUseHasSlot = 2, kUseCleaned = 8, kUseSlotShift = 4;
+constexpr uint32_t kUseLocked = 1, kUseHasSlot = 2, kUseFastLocked = 4, kUseCleaned = 8,
+		   kUseSlotShift = 4;
 
 void hold_ordered(switch_gpu_backing_transaction *transaction);
 void hold_claimed(switch_gpu_backing_transaction *transaction);
@@ -61,38 +62,5 @@ void hold_claimed(switch_gpu_backing_transaction *transaction);
 inline bool holds(const switch_gpu_backing_transaction *transaction)
 {
 	return transaction->ordered || transaction->locked == transaction->count;
-}
-
-#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-inline uint64_t uses_digest(const switch_gpu_backing_use *uses, uint32_t count)
-{
-	uint64_t digest = 0xcbf29ce484222325ull ^ uintptr_t(uses);
-	for (uint32_t i = 0; i < count; ++i) {
-		digest = (digest ^ uintptr_t(uses[i].backing)) * 0x100000001b3ull;
-		digest = (digest ^ uses[i].access) * 0x100000001b3ull;
-	}
-	return digest | 1;
-}
-#endif
-
-// Debug kernels: the use array still holds what begin left in it, or the transaction is not touched (its backings stay
-// locked) rather than unlocked and recorded through whatever the array now holds.
-inline bool uses_intact(switch_gpu_backing_transaction *transaction, const char *step)
-{
-#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-	if (!transaction->uses_check ||
-	    uses_digest(transaction->uses, transaction->count) == transaction->uses_check)
-		return true;
-	transaction->ordered = 0;
-	IOLog("SwitchGpu: engine %u queue %u job %llu: its %u uses changed between begin and %s "
-	      "(the caller's array went "
-	      "away); nothing is recorded or unlocked\n",
-	      transaction->completion.engine, transaction->completion.queue,
-	      transaction->completion.value, transaction->count, step);
-	return false;
-#else
-	(void)transaction, (void)step;
-	return true;
-#endif
 }
 }  // namespace switch_gpu_ownership

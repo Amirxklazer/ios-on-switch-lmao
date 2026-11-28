@@ -219,6 +219,9 @@ void AGXDeviceUserClient::retireBatch()
 		release = bo;
 	}
 	Left left = {release, boIndex_.takeRetired(), bindTable_.takeRetired()};
+#ifdef KERNEL
+	BoIndex::Table *retiredTokens = tokenIndex_.takeRetired();
+#endif
 	const bool mutation = submitGate_.mutating();
 	__atomic_store_n(&retirementPending_, unsigned(retired_ || readyBos_), __ATOMIC_RELEASE);
 	const bool again = readyBos_ || retireRemaining_ ||
@@ -227,8 +230,15 @@ void AGXDeviceUserClient::retireBatch()
 		thread_call_enter(retireCall_);
 	IOLockWakeup(lock_, &retired_, false);
 	IOLockUnlock(lock_);
-	if (!left.bos && !left.indexes && !left.bindings)
+	if (!left.bos && !left.indexes && !left.bindings) {
+#ifdef KERNEL
+		BoIndex::releaseRetired(retiredTokens);
+#endif
 		return;
+	}
+#ifdef KERNEL
+	BoIndex::releaseRetired(retiredTokens);
+#endif
 	if (!mutation && passSubmitters(false)) {
 		dropLeft(left);
 		return;
@@ -446,6 +456,10 @@ void AGXDeviceUserClient::drainResources()
 	while (nbinds_)
 		unbindOverlaps(binds_[0].va, binds_[0].range, nullptr);
 	boIndex_.clear();
+#ifdef KERNEL
+	tokenIndex_.clear();
+	parkedCount_ = 0;
+#endif
 	bumpBoGen();
 	bumpBindGen();
 	while (bos_) {
@@ -508,7 +522,14 @@ IOReturn AGXDeviceUserClient::freeBo(Bo **p)
 	*p = bo->next;
 #ifdef KERNEL
 	parkUnlinkLocked(bo, false);
+	if (bo->parkState != SwitchGpuParkState::Live) {
+		if (parkedCount_)
+			--parkedCount_;
+		dropParkedMappingLocked(bo->token);
+	}
 	bo->parkedVa = 0;
+	if (bo->token)
+		tokenIndex_.erase(bo->token);
 #endif
 	switch_gpu_backing_member_freed(bo->backing);
 	boIndex_.erase(bo->handle);

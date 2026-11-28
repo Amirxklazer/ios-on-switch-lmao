@@ -32,6 +32,20 @@ using namespace tgm_layout_decision;
 namespace
 {
 uint32_t gTiledLive;  // atomic: surfaces block-linear now
+constexpr uint32_t kNoTileSlots = 64;
+uint32_t gNoTileIds[kNoTileSlots];
+uint32_t gNoTileCursor;
+
+bool surfaceForbidden(uint32_t surfaceId)
+{
+	if (!surfaceId)
+		return false;
+	for (uint32_t i = 0; i < kNoTileSlots; ++i) {
+		if (__atomic_load_n(&gNoTileIds[i], __ATOMIC_RELAXED) == surfaceId)
+			return true;
+	}
+	return false;
+}
 
 #if TGM_STATS
 uint64_t gDecisions[Decisions], gLive, gLiveBytes;  // atomic
@@ -64,6 +78,8 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 		uint32_t bytesPerRow, bool writes, bool samples, bool fit, bool compress)
 {
 	if (!writes && !samples)
+		return PitchSampledFirst;
+	if (surfaceForbidden(tgm_coh_surface_id(c)))
 		return PitchSampledFirst;
 	if (!tgm_coh_unshared(c) || !tgm_coh_pinned(c))
 		return PitchShared;
@@ -105,7 +121,7 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 	tgm_relayout_writer writers[TGM_RELAYOUT_MAX_WAITS];
 	const uint32_t n = tgm_coh_writers(c, writers, TGM_RELAYOUT_MAX_WAITS);
 	if (scratch)
-		tgm_cpu_clean_pages(rows.pas, rows.npages);
+		tgm_cpu_clean_inval_pages(rows.pas, rows.npages);
 	const int ret = scratch ? tgm_relayout(&pages, &rows, &t.layout, bytesPerRow,
 					       TGM_RELAYOUT_TILE_IN_PLACE, writers, n)
 				: -12;
@@ -144,8 +160,8 @@ int askLayout(struct tgm_coh *c, uint32_t width, uint32_t height, uint32_t bpp,
 	tgm_tiled **slot = tgm_coh_tiled(c);
 	tgm_tiled *t = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 	const bool fresh = t == nullptr;
-	const bool again = t && t->retry && !t->tiled && (writes & TGM_LAYOUT_ASK_FIRST) &&
-			   tgm_coh_unshared(c);
+	const bool again = t && t->retry && !t->tiled && !t->noRetile &&
+			   (writes & TGM_LAYOUT_ASK_FIRST) && tgm_coh_unshared(c);
 	if (fresh)
 		t = IONew(tgm_tiled, 1);
 	if ((fresh || again) && t) {
@@ -162,6 +178,7 @@ int askLayout(struct tgm_coh *c, uint32_t width, uint32_t height, uint32_t bpp,
 		if (t->tiled) {
 			const tgm_relayout_pages pages = tgm_coh_pages(c);
 			__atomic_add_fetch(&gTiledLive, 1, __ATOMIC_ACQ_REL);
+			tgm_coh_tiled_index_add(c);
 			// Mark and publish before disconnecting PTEs so any concurrent fault sees the tiled state.
 			tgm_tiled_mark_pages(pages.pas, pages.npages);
 			tgm_cpu_disconnect_pages(pages.pas, pages.npages);
@@ -212,7 +229,7 @@ int untileLocked(tgm_coh *c, tgm_tiled *t)
 	tgm_relayout_writer writers[TGM_RELAYOUT_MAX_WAITS];
 	const uint32_t n = tgm_coh_writers(c, writers, TGM_RELAYOUT_MAX_WAITS);
 	if (scratch)
-		tgm_cpu_clean_pages(rows.pas, rows.npages);
+		tgm_cpu_clean_inval_pages(rows.pas, rows.npages);
 	const int ret = scratch ? tgm_relayout(&pages, &rows, &t->layout, t->bytes_per_row,
 					       TGM_RELAYOUT_UNTILE_IN_PLACE, writers, n)
 				: -12;
@@ -224,7 +241,7 @@ int untileLocked(tgm_coh *c, tgm_tiled *t)
 		      tgm_coh_surface_id(c), ret);
 		return ret;
 	}
-	tgm_cpu_clean_pages(pages.pas, pages.npages);
+	tgm_cpu_inval_pages(pages.pas, pages.npages);
 	tgm_coh_clear_gpu_dirty(c);
 	tgm_tiled_count(TGM_RELAYOUT_MOVED);
 #if TGM_STATS
@@ -232,6 +249,7 @@ int untileLocked(tgm_coh *c, tgm_tiled *t)
 	__atomic_fetch_sub(&gLiveBytes, t->layout.bytes, __ATOMIC_RELAXED);
 #endif
 	__atomic_store_n(&t->tiled, 0, __ATOMIC_RELEASE);
+	tgm_coh_tiled_index_remove(c);
 	tgm_tiled_unmark_pages(pages.pas, pages.npages);
 	__atomic_sub_fetch(&gTiledLive, 1, __ATOMIC_ACQ_REL);
 	tgm_views_untile_finish(c, t);
@@ -258,6 +276,15 @@ extern "C" int tgm_tiled_untile_deferred(struct tgm_coh *c)
 	if (!ret)
 		tgm_tiled_count(TGM_RELAYOUT_LAZY);
 	return ret;
+}
+
+extern "C" void tgm_tiled_forbid_surface(uint32_t surface_id)
+{
+	if (!surface_id || surfaceForbidden(surface_id))
+		return;
+	const uint32_t slot =
+		__atomic_fetch_add(&gNoTileCursor, 1u, __ATOMIC_RELAXED) % kNoTileSlots;
+	__atomic_store_n(&gNoTileIds[slot], surface_id, __ATOMIC_RELEASE);
 }
 
 extern "C" int tgm_tiled_any(void)

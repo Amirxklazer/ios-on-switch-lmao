@@ -204,6 +204,9 @@ void switch_gpu_mapping_describe(const struct switch_gpu_mapping *mapping, char 
 /* A zero-bandwidth-clear entry (ds, l2 as TegraGM20BAbiZbc has them): its table index, or -EINVAL (format), -ENOSPC
  * (table full), -ENODEV (no compression). */
 int tgm_zbc_add(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4]);
+int tgm_zbc_add_ex(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4],
+		   int critical, int32_t owner_pid);
+void tgm_zbc_release_owner(int32_t owner_pid);
 /* The ZBC tables' occupancy and entries as TegraGM20BPathsOpZbc's line (debug kernels). */
 void tgm_zbc_line(char *line, size_t size);
 /* Zcull's layout (TegraGM20BZcullABI.h method 'ZC'), or -EOPNOTSUPP where the GPU reported no zcull RAM. */
@@ -568,6 +571,12 @@ void tgm_present_filter(void);
 /* Clean+invalidate the CPU caches over pages of ordinary RAM (by physical address), so the GPU, which does not snoop
  * them, reads what the CPU wrote and no dirty line is later written back over what the GPU wrote. */
 void tgm_cpu_clean_pages(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_inval_pages(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_clean_inval_pages(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_clean_pages_lines(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_inval_pages_lines(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_clean_inval_pages_lines(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_cache_sync(void);
 
 /* Host-import coherency registry (TegraGM20BCoherency.cpp), kept coherent at every process's IOSurfaceLock/Unlock of
  * an imported surface (tegra_gm20b_iosurface_trap). add at import, with the first page, the IOSurface ID (0: not an
@@ -851,8 +860,6 @@ void tgm_spare_counts(uint64_t *kept_bytes, uint64_t *ready, uint64_t *pool_zero
  * it, and the window's such cleans with their lock holders */
 void switch_gpu_concurrent_clean_note(uint32_t surface, uint64_t bytes);
 unsigned long switch_gpu_concurrent_clean_line(char *out, unsigned long size);
-/* debug kernels: the classes this boot's spare demand record seeded, appended to `line` */
-void tgm_spare_seeds_line(char *line, unsigned long size);
 /* Where the pool is (TegraGM20BUserClient.cpp, for the stats2 line): pool BOs of clients other than the compositor, pool
  * pages freed but still behind their view's release (orphans: a task still maps the view, or an import of it is live),
  * every client's compressible BOs with their count, and coherent BOs served from system memory instead

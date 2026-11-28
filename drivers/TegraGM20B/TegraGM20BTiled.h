@@ -56,6 +56,9 @@ struct tgm_tiled {
 	uint64_t
 		window_ns; /* debug: locks this second, and whether the surface was named for them */
 	uint32_t window_locks;
+	uint32_t window_moves;
+	int untileRequested;
+	int noRetile;
 	int named;
 	int slow_fill_named; /* debug: whether a first lock's slow fill was named for the surface */
 };
@@ -91,6 +94,9 @@ void tgm_coh_for_each_unlocked_write(void (*fn)(struct tgm_coh *));
 void *tgm_coh_surface(const struct tgm_coh *c);
 int tgm_coh_is_deferred(struct tgm_coh *c);
 void tgm_coh_clear_gpu_dirty(struct tgm_coh *c);
+void tgm_coh_tiled_index_add(struct tgm_coh *c);
+void tgm_coh_tiled_index_remove(struct tgm_coh *c);
+void tgm_tiled_forbid_surface(uint32_t surface_id);
 void tgm_tiled_mark_pages(const uint64_t *pas, uint32_t npages);
 void tgm_tiled_unmark_pages(const uint64_t *pas, uint32_t npages);
 void tgm_cpu_disconnect_pages(const uint64_t *pas, uint32_t npages);

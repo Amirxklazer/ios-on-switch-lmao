@@ -67,21 +67,6 @@ static int sync_wait(u64 id, u32 seqno, u64 end)
 	}
 }
 
-static unsigned int live_count(void)
-{
-	struct tgm_chan *chan = NULL;
-	unsigned int n = 0;
-
-	mutex_lock(&tgm_live_lock);
-	list_for_each_entry(chan, &tgm_live_chans, live)
-	{
-		if (n < TGM_SYNC_MAX)
-			n++;
-	}
-	mutex_unlock(&tgm_live_lock);
-	return n;
-}
-
 /* Each caller's own snapshot: no lock is held while it sleeps, and a sync never waits for work submitted after it
  * started. Channels are appended to tgm_live_chans, so every channel counted and still live is among the first `n`. */
 int tegra_gm20b_sync_for_cpu(const void *va, uint64_t bytes, uint64_t timeout_ns)
@@ -89,33 +74,50 @@ int tegra_gm20b_sync_for_cpu(const void *va, uint64_t bytes, uint64_t timeout_ns
 	struct sync_want {
 		u64 id;
 		u32 seqno;
-	} *want = NULL;
+	} stack_want[32];
+	struct sync_want *want = stack_want;
 	struct tgm_chan *chan = NULL;
 	enum tgm_hang verdict = TGM_HANG_STUCK;
-	unsigned int capacity = live_count();
+	unsigned int total = 0;
 	unsigned int n = 0;
 	unsigned int i = 0;
 	int ret = 0;
 	u64 end = 0;
 
-	if (!capacity)
-		return 0;
-	want = kmalloc_array(capacity, sizeof(*want), GFP_KERNEL);
-	if (!want) {
-		nvxnu_log("tegra-gm20b: CPU sync refused: no memory for %u channels' seqnos\n",
-			  capacity);
-		return -ENOMEM;
-	}
 	mutex_lock(&tgm_live_lock);
 	list_for_each_entry(chan, &tgm_live_chans, live)
 	{
-		if (n < capacity) {
-			want[n].id = chan->id;
-			want[n].seqno = READ_ONCE(chan->submitted);
+		if (n < (unsigned int)(sizeof(stack_want) / sizeof(stack_want[0]))) {
+			stack_want[n].id = chan->id;
+			stack_want[n].seqno = READ_ONCE(chan->submitted);
 			n++;
 		}
+		if (total < TGM_SYNC_MAX)
+			total++;
 	}
 	mutex_unlock(&tgm_live_lock);
+	if (!total)
+		return 0;
+	if (total > (unsigned int)(sizeof(stack_want) / sizeof(stack_want[0]))) {
+		want = kmalloc_array(total, sizeof(*want), GFP_KERNEL);
+		if (!want) {
+			nvxnu_log("tegra-gm20b: CPU sync refused: no memory for %u channels' "
+				  "seqnos\n",
+				  total);
+			return -ENOMEM;
+		}
+		n = 0;
+		mutex_lock(&tgm_live_lock);
+		list_for_each_entry(chan, &tgm_live_chans, live)
+		{
+			if (n < total) {
+				want[n].id = chan->id;
+				want[n].seqno = READ_ONCE(chan->submitted);
+				n++;
+			}
+		}
+		mutex_unlock(&tgm_live_lock);
+	}
 	end = nvxnu_nanotime() + timeout_ns;
 	for (i = 0; i < n && !ret; i++) {
 		ret = sync_wait(want[i].id, want[i].seqno, end);
@@ -128,15 +130,16 @@ int tegra_gm20b_sync_for_cpu(const void *va, uint64_t bytes, uint64_t timeout_ns
 		chan = live_by(want[i].id, 0);
 		if (chan)
 			verdict = tgm_hang_recover(chan, "sync_for_cpu", want[i].seqno, timeout_ns);
+		mutex_unlock(&tgm_live_lock);
 		if (verdict == TGM_HANG_STUCK)
 			tgm_chan_hung(chan, "sync_for_cpu", want[i].seqno, timeout_ns);
-		mutex_unlock(&tgm_live_lock);
 		if (verdict == TGM_HANG_RECOVERING) {
 			ret = sync_wait(want[i].id, want[i].seqno,
 					nvxnu_nanotime() + 2 * TGM_ISOLATE_NS);
 		}
 	}
-	kfree(want);
+	if (want != stack_want)
+		kfree(want);
 	nvxnu_dcache_clean_inval(va, bytes);
 	return ret;
 }
@@ -218,9 +221,9 @@ static void writer_wait(u32 uid, u32 seqno, const struct tgm_relayout_writer *ac
 		if (chan)
 			verdict = tgm_hang_recover(chan, "IOSurface lock", late,
 						   nvxnu_nanotime() - start);
+		mutex_unlock(&tgm_live_lock);
 		if (verdict == TGM_HANG_STUCK)
 			tgm_chan_hung(chan, "IOSurface lock", late, nvxnu_nanotime() - start);
-		mutex_unlock(&tgm_live_lock);
 	}
 }
 
@@ -278,5 +281,35 @@ void tgm_writers_wait_all(void)
 
 void tgm_cpu_clean_pages(const uint64_t *pas, uint32_t npages)
 {
+	nvxnu_dcache_clean_pages(pas, npages);
+}
+
+void tgm_cpu_inval_pages(const uint64_t *pas, uint32_t npages)
+{
+	nvxnu_dcache_inval_pages(pas, npages);
+}
+
+void tgm_cpu_clean_inval_pages(const uint64_t *pas, uint32_t npages)
+{
 	nvxnu_dcache_clean_inval_pages(pas, npages);
+}
+
+void tgm_cpu_clean_pages_lines(const uint64_t *pas, uint32_t npages)
+{
+	nvxnu_dcache_clean_pages_lines(pas, npages);
+}
+
+void tgm_cpu_inval_pages_lines(const uint64_t *pas, uint32_t npages)
+{
+	nvxnu_dcache_inval_pages_lines(pas, npages);
+}
+
+void tgm_cpu_clean_inval_pages_lines(const uint64_t *pas, uint32_t npages)
+{
+	nvxnu_dcache_clean_inval_pages_lines(pas, npages);
+}
+
+void tgm_cpu_cache_sync(void)
+{
+	nvxnu_dcache_sync();
 }

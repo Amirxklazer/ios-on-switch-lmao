@@ -369,8 +369,7 @@ TEST_F(ResourceSet, ACpuLockOnASharedUseKeepsItsExclusion)
 
 // An Internal set job leaves its writes in the GPU L2 when it completes: a CPU reader of a member it may have written
 // still waits for them to reach DRAM.
-// A CPU lease or CpuComplete takes a member out for good: its generation ends, and making the set again refuses it by name
-TEST_F(ResourceSet, ACpuAccessTakesAMemberOutForGood)
+TEST_F(ResourceSet, ACpuAccessEvictsWhileLeasedAndReAdmitsOnceReleased)
 {
 	auto *member = backing(), *other = backing();
 	Set set;
@@ -382,12 +381,20 @@ TEST_F(ResourceSet, ACpuAccessTakesAMemberOutForGood)
 	EXPECT_EQ(switch_gpu_backing_set(member), nullptr);
 	EXPECT_EQ(switch_gpu_backing_set(other), set.set);
 	EXPECT_EQ(outside_waits(member, kRead).size(), 1u);
+	complete(job);
+	ASSERT_EQ(switch_gpu_backing_cpu_acquire(member, 0, 4096, kWrite), 0);
 	uint32_t next = 0;
 	switch_gpu_backing *refused = nullptr;
 	const switch_gpu_set_member again[] = {{member, kWrite, 0}, {other, kRead, 0}};
 	EXPECT_EQ(switch_gpu_set_attach(set.set, again, 2, &next, &refused), -22);
 	EXPECT_EQ(refused, member);
 	EXPECT_EQ(switch_gpu_backing_set(other), set.set) << "a refused attach changed the set";
+	ASSERT_EQ(switch_gpu_backing_cpu_release(member, 0, 4096, kWrite), 0);
+	refused = nullptr;
+	EXPECT_EQ(switch_gpu_set_attach(set.set, again, 2, &next, &refused), 0);
+	EXPECT_EQ(refused, nullptr);
+	EXPECT_EQ(switch_gpu_backing_set(member), set.set);
+	EXPECT_EQ(switch_gpu_backing_set(other), set.set);
 	switch_gpu_backing_release(member);
 	switch_gpu_backing_release(other);
 }

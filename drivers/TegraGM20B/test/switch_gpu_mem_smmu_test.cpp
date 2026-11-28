@@ -242,6 +242,14 @@ extern "C" void switch_gpu_smmu_release_ram(const uint64_t *pages, uint32_t npag
 #define TGM_STATS 1
 u64 tgm_retire_invalidates, tgm_retire_objects, tgm_retire_invalidate_ns;
 
+void tgm_gate_enter(void)
+{
+}
+
+void gate_leave(void)
+{
+}
+
 #include "drivers/TegraGM20B/test/switch_gpu_mem_smmu_source.h"
 
 class GpuMemSmmuTest : public testing::Test

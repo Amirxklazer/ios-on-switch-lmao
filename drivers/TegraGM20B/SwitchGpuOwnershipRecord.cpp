@@ -89,7 +89,10 @@ void unlock_transaction(switch_gpu_backing_transaction *transaction)
 		transaction->uses[i - 1].reserved = 0;
 		if (!(flags & kUseLocked))
 			continue;
-		IOLockUnlock(transaction->uses[i - 1].backing->lock);
+		if (flags & kUseFastLocked)
+			switch_gpu_backing_fast_unclaim(transaction->uses[i - 1].backing);
+		else
+			switch_gpu_backing_unclaim(transaction->uses[i - 1].backing);
 		--transaction->locked;
 	}
 	for (uint32_t i = 0; !transaction->held && i < transaction->count; ++i)
@@ -215,8 +218,7 @@ namespace
 {
 bool publish_transaction(switch_gpu_backing_transaction *transaction)
 {
-	if (!transaction || !holds(transaction) || transaction->prepared != transaction->count ||
-	    !uses_intact(transaction, "commit"))
+	if (!transaction || !holds(transaction) || transaction->prepared != transaction->count)
 		return false;
 	const auto *timeline = transaction->timeline;
 	uint32_t used = 0;
@@ -264,7 +266,8 @@ bool publish_transaction(switch_gpu_backing_transaction *transaction)
 			++backing->content;
 			if (transaction->completion.engine != SWITCH_GPU_ENGINE_GM20B)
 				++backing->host_epoch;
-			backing->dirty |= SWITCH_GPU_BACKING_GPU_DIRTY;
+			__atomic_fetch_or(&backing->dirty, SWITCH_GPU_BACKING_GPU_DIRTY,
+					  __ATOMIC_RELEASE);
 		}
 	}
 	if (timeline)
@@ -295,7 +298,7 @@ extern "C" void switch_gpu_backing_commit(switch_gpu_backing_transaction *transa
 
 extern "C" void switch_gpu_backing_abort(switch_gpu_backing_transaction *transaction)
 {
-	if (!transaction || !uses_intact(transaction, "abort"))
+	if (!transaction)
 		return;
 	while (transaction->prepared) {
 		switch_gpu_backing_writer_abort_locked(
@@ -338,11 +341,12 @@ int switch_gpu_backing_adopt_locked(switch_gpu_backing *backing,
 		else
 			++backing->access_count;
 		const bool write = kind & SWITCH_GPU_BACKING_WRITE;
-		backing->accesses[slot] = {job, write ? backing->content + 1 : 0, kind, 0, {}, false,
-					   nullptr};
+		backing->accesses[slot] = {
+			job, write ? backing->content + 1 : 0, kind, 0, {}, false, nullptr};
 		if (write) {
 			++backing->content;
-			backing->dirty |= SWITCH_GPU_BACKING_GPU_DIRTY;
+			__atomic_fetch_or(&backing->dirty, SWITCH_GPU_BACKING_GPU_DIRTY,
+					  __ATOMIC_RELEASE);
 		}
 	}
 	return 0;

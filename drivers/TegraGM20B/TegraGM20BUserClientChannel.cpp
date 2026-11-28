@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // VM binds, surface layouts, channels, and the hung submission's interlocks (the push scan: TegraGM20BPushScanRun.cpp).
 #include "TegraGM20BUserClientInternal.h"
+#include "SwitchGpuChannelEpoch.h"
 #include "SwitchGpuSurfaceComp.h"
 #include "TegraGM20BFencePageABI.h"
 #include "TegraGM20BLayoutAsk.h"
@@ -446,6 +447,7 @@ IOReturn AGXDeviceUserClient::channelDestroy(const TegraGM20BAbiChannel *in)
 	admissionCookies_[slot] = 0;
 	submitGate_.endMutation(lock_);
 	IOLockUnlock(lock_);
+	switch_gpu_channel_epoch_move();
 	thread_call_enter(chanRetireCall_);
 	return kIOReturnSuccess;
 }

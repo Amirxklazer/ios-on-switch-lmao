@@ -43,6 +43,8 @@ int tgm_vm_map_raw(struct tgm_vm *vm, uint64_t va, uint64_t range, struct tgm_me
 	}
 	if (gpu_ordered)
 		nvxnu_gpu_ordered_end(ordered_scope);
+	if (!ret && !read_only && !vol && l2_on())
+		vm->raw_l2_writable++;
 	if (gpu_ordered && !ret)
 		tgm_tlb_mapped(&vm->tlb);
 	if (ret) {
@@ -50,7 +52,7 @@ int tgm_vm_map_raw(struct tgm_vm *vm, uint64_t va, uint64_t range, struct tgm_me
 		if (got) {
 			nvif_vmm_raw_put(&vm->vmm, va, range, shift);
 		} else if (gpu_ordered) {
-			mmu_invalidate_all();
+			mmu_invalidate_pdb(vm->pd_inval_addr);
 		}
 	}
 	mutex_unlock(&vm->map_lock);
@@ -87,7 +89,7 @@ int tgm_vm_unmap_pages(struct tgm_vm *vm, uint64_t va, uint64_t range, uint8_t p
 		return -EINVAL;
 	tgm_gate_enter();
 	mutex_lock(&vm->map_lock);
-	if (l2_on())
+	if (l2_on() && vm->raw_l2_writable)
 		nvkm_ltc_flush(tgm_gpu.device->ltc);
 	ret = nvif_vmm_raw_unmap(&vm->vmm, va, range, page_shift, false);
 	nvif_vmm_raw_put(&vm->vmm, va, range, page_shift);
@@ -292,7 +294,7 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, u64 va, u64 range, struct tgm_
 			nvif_vmm_raw_put(&vm->vmm, entry->va, entry->bytes, entry->shift);
 		}
 		if (failed_get)
-			mmu_invalidate_all();
+			mmu_invalidate_pdb(vm->pd_inval_addr);
 	} else {
 		tgm_tlb_mapped(&vm->tlb);
 	}
@@ -575,7 +577,7 @@ int switch_gpu_vm_install(struct tgm_vm *vm, struct switch_gpu_mapping *mapping,
 	}
 	/* a failed get may have dropped page tables it made, with nvkm's flush skipped in the ordered scope */
 	if (failed_get)
-		mmu_invalidate_all();
+		mmu_invalidate_pdb(vm->pd_inval_addr);
 	mutex_unlock(&vm->map_lock);
 	gate_leave();
 	return failed ? -ENOMEM : 0;

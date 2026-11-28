@@ -202,6 +202,14 @@ extern "C" void tgm_cpu_clean_pages(const uint64_t *, uint32_t)
 {
 }
 
+extern "C" void tgm_cpu_inval_pages(const uint64_t *, uint32_t)
+{
+}
+
+extern "C" void tgm_cpu_clean_inval_pages(const uint64_t *, uint32_t)
+{
+}
+
 extern "C" int switch_gpu_chan_exec_visibility(tgm_chan *chan, const tgm_push *, uint32_t count,
 					       const switch_gpu_backing_token *, uint32_t,
 					       uint32_t *seqno, const tgm_prof *,

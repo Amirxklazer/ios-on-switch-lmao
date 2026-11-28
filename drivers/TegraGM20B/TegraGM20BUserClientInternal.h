@@ -13,7 +13,6 @@
 #include <kern/thread_call.h>
 #include <mach/vm_region.h>
 #include "SwitchGpuSpareBooks.h"
-#include "SwitchGpuSpareRecord.h"
 #include "SwitchGpuParked.h"
 #include "SwitchGpuCachedBuffer.h"
 #include "SwitchGpuMethodGate.h"
@@ -206,7 +205,6 @@ struct SparePool {
 	thread_call_t call;
 	thread_call_t recycleCall;
 	thread_call_t reclaimCall;
-	thread_call_t recordCall;
 	Spare *dirty;                          // freed, not yet zeroed
 	PoolZero *poolDirty;                   // freed pool BOs, not yet zeroed
 	Spare *ready[SWITCH_GPU_SPARE_SLOTS];  // zeroed and clean, by slot (SwitchGpuSpareBooks.h)
@@ -215,23 +213,15 @@ struct SparePool {
 	uint64_t poolZeroing;  // pool bytes waiting for the scrub
 	// a copy-engine fill failed: no spare is made until the next BoAlloc asks
 	bool fillFailed;
-	bool recordRead;                                // spareWork's alone
-	uint8_t record[SWITCH_GPU_SPARE_RECORD_BYTES];  // the record last read or set
-	uint32_t recordLength;
 #if TGM_STATS
 	OwnerStat owners[kOwners];
 	uint32_t misses[SWITCH_GPU_SPARE_MISSES], zeroBusy, zeroFailed, refillRefused, notUnits;
-#endif
-#if TGM_DEBUG_PROBES
-	uint16_t seeded[SWITCH_GPU_SPARE_SLOTS];  // the depths this boot's record seeded
 #endif
 };
 
 void cleanZeros(void *va, uint64_t bytes);
 SparePool *spares();
 SparePool *sparesExisting();
-void sparesSeed(SparePool *p);
-void spareRecordWork(thread_call_param_t param, thread_call_param_t);
 Spare *spareTake(uint64_t bytes, switch_gpu_spare_kind kind, bool critical);
 void spareIneligible();
 bool spareKeep(const SwitchGpuCachedBuffer &buffer, uint64_t *pas, uint64_t bytes,
@@ -423,6 +413,7 @@ class AGXDeviceUserClient : public IOUserClient
 		uint64_t bytes;
 		bool overwrite;
 		bool readOnly;
+		bool parked;
 	};
 
 	struct CpuLease {
@@ -476,7 +467,6 @@ class AGXDeviceUserClient : public IOUserClient
 		SwitchGpuEventJob *events;
 		SubmitPhases phases;
 		SwitchGpuUseCache<KernelMemory> useCache;
-		uint32_t roleChecks;
 		bool gateHeld, setHeld, roomRetry, pushesPrepared, carryHostWritten;
 	};
 
@@ -500,11 +490,15 @@ class AGXDeviceUserClient : public IOUserClient
 	IOReturn externalCall(uint32_t selector, IOExternalMethodArguments *arguments,
 			      SwitchGpuAsyncReference &asyncReference);
 	IOReturn memoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);
+	IOReturn resolveMapTokenLocked(uint32_t token, bool holdMapRef, IOOptionBits *options,
+				       IOMemoryDescriptor **memory, uint64_t *boHandle);
 	SwitchGpuMethodGate methods_;
 	JobScratch channelJobs_[kMaxChannels] = {};
-	IOLock *submitLocks_[kMaxChannels] = {};
+	alignas(64) IOLock *submitLocks_[kMaxChannels] = {};
 	SwitchGpuSubmitGate submitGate_;
 	CpuLease *cpuLeases_ = nullptr;
+	CpuLease *freeCpuLeases_ = nullptr;
+	uint32_t freeCpuLeaseCount_ = 0;
 
 	IOLock *lock_ = nullptr;
 	task_t task_ = nullptr;
@@ -514,6 +508,7 @@ class AGXDeviceUserClient : public IOUserClient
 	uint64_t fence_pa_ = 0, fence_gpu_ = 0;
 	tgm_mem *fence_mem_ = nullptr;
 	IOMemoryDescriptor *fence_view_ = nullptr;
+
 	struct RetiringChannel {
 		tgm_chan *chan;
 		uint32_t queue;
@@ -521,7 +516,7 @@ class AGXDeviceUserClient : public IOUserClient
 		bool active;
 	};
 
-	tgm_chan *chans_[kMaxChannels] = {};
+	alignas(64) tgm_chan *chans_[kMaxChannels] = {};
 	RetiringChannel retiringChans_[kMaxChannels] = {};
 	bool slotCreating_[kMaxChannels] = {};
 	uint32_t channelLevels_[kMaxChannels] = {};
@@ -529,6 +524,7 @@ class AGXDeviceUserClient : public IOUserClient
 	Bo *bos_ = nullptr, *zombies_ = nullptr, *readyBos_ = nullptr;
 	using BoIndex = SwitchGpuBoIndex<Bo, KernelMemory>;
 	BoIndex boIndex_;
+	BoIndex tokenIndex_;
 	using BindingTable = SwitchGpuBindingTable<Bo, KernelMemory>;
 	BindingTable bindTable_;
 
@@ -540,6 +536,7 @@ class AGXDeviceUserClient : public IOUserClient
 	};
 
 	Left left_ = {};  // lock_: for releaseCall_
+	uint32_t parkedCount_ = 0;
 	uint32_t reclaimDeferredCount_ = 0;
 	uint64_t reclaimSeq_ = 0;
 	thread_call_t releaseCall_ = nullptr;
@@ -552,7 +549,7 @@ class AGXDeviceUserClient : public IOUserClient
 	// its word in the fence page
 	static constexpr uint32_t kBindEpochWord = TegraGM20BFencePageBindEpochFirst / 4;
 	uint32_t bindIssued_ = 0, bindDone_ = 0;
-#if TGM_DEBUG_PROBES
+#if defined(SWITCH_GPU_FAULT_HISTORY) && SWITCH_GPU_FAULT_HISTORY
 	// NVK's own heap is the client window's lower half (its replay heap and the driver's quarter lie above): its maps
 	// and unmaps are kept apart from the driver's
 	tgm_bind_history *bindHistory_[2] = {};
@@ -583,6 +580,7 @@ class AGXDeviceUserClient : public IOUserClient
 	bool counted_ = false;
 	char owner_[17] = {};  // the opening process
 	int32_t ownerPid_ = 0;
+	int32_t zbcOwnerId_ = 0;
 	SwitchGpuOwnerMemory ownerMemory_ = {};  // debug kernels: what its BOs hold, under lock_
 	uint32_t pushSubmits_ =
 		0;  // the stats: its submissions (tgm_scan::scanWeight picks those read)
@@ -712,12 +710,14 @@ class AGXDeviceUserClient : public IOUserClient
 	void releaseReclaimedList(ReclaimedBacking *list);
 	void parkUnlinkAllLocked();
 	void parkSettledLocked(Bo *bo);
+	void dropParkedMappingLocked(uint32_t token);
 	void drainParkedRanges();
 	Bo **findLink(uint64_t handle);
 	IOReturn freeBo(Bo **p);
 	IOReturn cpuComplete(const TegraGM20BAbiCpuComplete *, TegraGM20BAbiCpuCompleteReply *);
 	IOReturn cpuAccess(const TegraGM20BAbiCpuAccess *in, bool release);
 	void releaseCpuLeases();
+	void drainCpuLeaseSlab();
 	static bool reserveJob(JobScratch &job, uint32_t uses);
 	static void freeJob(JobScratch &job);
 	IOReturn vmBind(const TegraGM20BAbiVmBind *in, uint32_t count);
@@ -735,6 +735,7 @@ class AGXDeviceUserClient : public IOUserClient
 				   TegraGM20BAbiSurfaceLayoutInfo *out, bool canonical);
 	void applyLevel();
 	void syncChannelLevel(uint32_t slot, tgm_chan *chan, bool force);
+	IOReturn zbcAdd(const TegraGM20BAbiZbc *in, TegraGM20BAbiZbcReply *out) const;
 	IOReturn setPriority(const TegraGM20BAbiPriority &asked, TegraGM20BAbiPriorityReply *reply);
 	IOReturn resourceSetCreate(const TegraGM20BAbiResourceSetCreate *in,
 				   TegraGM20BAbiResourceSetCreateReply *out);
@@ -745,7 +746,8 @@ class AGXDeviceUserClient : public IOUserClient
 	IOReturn submitJob(const TegraGM20BAbiSubmitAddress *in, TegraGM20BAbiExecReply *out);
 	IOReturn takeJob(const TegraGM20BAbiSubmitAddress *in, TegraGM20BAbiExecReply *out,
 			 SwitchGpuRefusalNote &why, uint32_t &channel);
-	static SwitchGpuRefusal useRefusal(const Bo *bo, const BindingTable::Entry *binding,
+	static SwitchGpuRefusal useRefusal(const Bo *bo, switch_gpu_backing *backing,
+					   const BindingTable::Entry *binding,
 					   const TegraGM20BAbiSurfaceUse &use, uint64_t bytes,
 					   uint64_t &offset);
 	void logRefusal(const char *call, uint32_t channel, IOReturn ret,

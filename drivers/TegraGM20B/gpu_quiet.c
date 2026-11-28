@@ -73,8 +73,7 @@ void tgm_chan_wake_push(struct tgm_chan *chan)
 		switch_gpu_quiet_announce(&chan->quiet, chan->submitted);
 		return;
 	}
-	if (!tgm_chan_room(chan, CHAN_WAKE_ENTRIES, CHAN_WAKE_DWORDS) ||
-	    nvif_chan_gpfifo_wait(&chan->chan, CHAN_WAKE_ENTRIES, CHAN_WAKE_DWORDS))
+	if (gm20b_ring_reserve(&chan->chan, CHAN_WAKE_ENTRIES, CHAN_WAKE_DWORDS))
 		nvxnu_panic("tegra-gm20b: %s channel %u: no room for the wake entry its "
 			    "submissions left room for",
 			    chan->owner, chan->chid);
@@ -84,7 +83,7 @@ void tgm_chan_wake_push(struct tgm_chan *chan)
 	switch_gpu_jobs_announce_newest(&chan->jobs);
 	if (stats_on())
 		__atomic_fetch_add(&tgm_wstat.pushed, 1, __ATOMIC_RELAXED);
-	PUSH_KICK(push);
+	gm20b_push_kick(&chan->chan);
 }
 
 void tgm_chan_quiet_wake(struct tgm_chan *chan)

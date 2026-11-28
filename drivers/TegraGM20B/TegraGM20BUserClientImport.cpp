@@ -325,8 +325,12 @@ IOReturn AGXDeviceUserClient::boImport(const TegraGM20BAbiBoImport *in,
 	// clean of a fresh surface's pages, wired and unwritten since, already did that (TegraGM20BSurfacePrefault.cpp).
 	const bool cleans =
 		tegra_gm20b_import_cleans(covered, creation.held(), fresh != 0, gpuWrites != 0);
-	if (cleans)
-		tgm_cpu_clean_pages(bo->pas, bo->npages);
+	if (cleans) {
+		if (bo->readOnly)
+			tgm_cpu_clean_pages(bo->pas, bo->npages);
+		else
+			tgm_cpu_clean_inval_pages(bo->pas, bo->npages);
+	}
 	if (!covered)
 		tgm_coherency_cleaned(bo->coh);
 	lap(3);

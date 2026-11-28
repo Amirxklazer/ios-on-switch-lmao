@@ -57,22 +57,31 @@ void tgm_chan_on_fence(struct tgm_chan *chan, void (*fenced)(void *arg), void *a
 	__atomic_store_n(&chan->fenced, fenced, __ATOMIC_RELEASE);
 }
 
-static void chan_free(struct tgm_chan *chan)
+static void chan_free_tail(struct tgm_chan *chan)
 {
-	int i = 0;
-	tgm_fault_unpublish(chan);
 	if (chan->high || chan->tracked)
 		tgm_sched_forget(tgm_gpu.device, chan->chid);
-	nvif_event_dtor(&chan->kill);
-	for (i = chan->nobj - 1; i >= 0; i--)
-		nvif_object_dtor(&chan->obj[i]);
-	nvif_object_unmap(&chan->user);
-	nvif_object_dtor(&chan->user);
 	/* After the channel: until the teardown above took it off the runlist, the channel could still execute a job's
 	 * increments (one whose fence never landed). Only now can the timeline's close hand its syncpoint on
 	 * (SwitchGpuTimelineInternal.h syncpt_return_locked), so none of them lands on the next owner's. */
 	switch_gpu_timeline_close(chan->timeline);
 	chan->timeline = NULL;
+	if (chan->ring)
+		dma_free_attrs(&tgm_gpu_pdev.dev, CHAN_BYTES, chan->ring, chan->ring_pa, 0);
+	kfree(chan->ring_pas);
+	kfree(chan);
+}
+
+static void chan_free_nvif_locked(struct tgm_chan *chan)
+{
+	int i = 0;
+
+	tgm_fault_unpublish(chan);
+	nvif_event_dtor(&chan->kill);
+	for (i = chan->nobj - 1; i >= 0; i--)
+		nvif_object_dtor(&chan->obj[i]);
+	nvif_object_unmap(&chan->user);
+	nvif_object_dtor(&chan->user);
 	/* the channel is gone: unmap its ring (TLB invalidated) before the ring's pages go back to the pool */
 	nvif_vmm_put(&chan->vm->vmm, &chan->ring_vma);
 	if (chan->ring_mem) {
@@ -80,7 +89,41 @@ static void chan_free(struct tgm_chan *chan)
 		mem_big_views_drop(m);
 		nvif_mem_dtor(&m->mem);
 		kfree(m);
+		chan->ring_mem = NULL;
 	}
+}
+
+static void chan_free(struct tgm_chan *chan)
+{
+	u64 held = 0;
+	int i = 0;
+
+	tgm_fault_unpublish(chan);
+	tgm_gpu_lock();
+	held = stats_on() ? nvxnu_nanotime() : 0;
+	nvif_event_dtor(&chan->kill);
+	for (i = chan->nobj - 1; i >= 0; i--)
+		nvif_object_dtor(&chan->obj[i]);
+	nvif_object_unmap(&chan->user);
+	nvif_object_dtor(&chan->user);
+	nvif_vmm_put(&chan->vm->vmm, &chan->ring_vma);
+	if (chan->ring_mem) {
+		struct tgm_mem *m = chan->ring_mem;
+		mem_big_views_drop(m);
+		nvif_mem_dtor(&m->mem);
+		kfree(m);
+		chan->ring_mem = NULL;
+	}
+	if (stats_on()) {
+		__atomic_fetch_add(&tgm_stats.lock_free, 1, __ATOMIC_RELAXED);
+		stats_add(&tgm_stats.lock_free_sum, &tgm_stats.lock_free_max,
+			  nvxnu_nanotime() - held);
+	}
+	mutex_unlock(&tgm_gpu.lock);
+	if (chan->high || chan->tracked)
+		tgm_sched_forget(tgm_gpu.device, chan->chid);
+	switch_gpu_timeline_close(chan->timeline);
+	chan->timeline = NULL;
 	if (chan->ring)
 		dma_free_attrs(&tgm_gpu_pdev.dev, CHAN_BYTES, chan->ring, chan->ring_pa, 0);
 	kfree(chan->ring_pas);
@@ -151,7 +194,9 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 	chan->ring_pas = kcalloc(npages, sizeof(u64), GFP_KERNEL);
 	chan->ring_mem = kzalloc(sizeof(*chan->ring_mem), GFP_KERNEL);
 	if (!chan->ring || !chan->ring_pas || !chan->ring_mem) {
-		chan_free(chan);
+		kfree(chan->ring_mem);
+		chan->ring_mem = NULL;
+		chan_free_tail(chan);
 		return -ENOMEM;
 	}
 	for (i = 0; i < npages; i++)
@@ -292,8 +337,9 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 	return 0;
 
 fail:
+	chan_free_nvif_locked(chan);
 	mutex_unlock(&tgm_gpu.lock);
-	chan_free(chan);
+	chan_free_tail(chan);
 	return ret;
 }
 
@@ -444,20 +490,16 @@ void tgm_chan_del(struct tgm_chan **pchan)
 	mutex_unlock(&tgm_live_lock);
 	switch_gpu_chan_table_set(&tgm_chan_table, chan->chid, NULL);
 	nvxnu_pass_barrier();
-	tgm_gpu_lock();
-	held = stats_on() ? nvxnu_nanotime() : 0;
 	/* A closing user channel leaves binding retirement unable to check its visibility word
 	 * later, so flush L2 once here if its last work did not end externally visible. */
 	if (tgm_gpu.stage >= 3 && !chan->kernel && tgm_gpu.device && tgm_gpu.device->ltc &&
-	    !tgm_chan_visible_at(chan, chan->submitted))
+	    !tgm_chan_visible_at(chan, chan->submitted)) {
+		tgm_gate_enter();
 		nvkm_ltc_flush(tgm_gpu.device->ltc);
-	chan_free(chan);
-	if (stats_on()) {
-		__atomic_fetch_add(&tgm_stats.lock_free, 1, __ATOMIC_RELAXED);
-		stats_add(&tgm_stats.lock_free_sum, &tgm_stats.lock_free_max,
-			  nvxnu_nanotime() - held);
+		gate_leave();
 	}
-	mutex_unlock(&tgm_gpu.lock);
+	chan_free(chan);
+	(void)held;
 	*pchan = NULL;
 	switch_gpu_channel_epoch_move();
 	nvxnu_wword_wake(&tgm_waiter_words[waiter], 0);

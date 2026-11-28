@@ -46,7 +46,7 @@ void tgm_pool_free_zeroed(void *va, uint64_t bytes, uint64_t pa)
 	}
 	memset(va, 0, bytes);
 	/* the write-combining buffers drained before the pages are handed out again */
-	__asm__ volatile("dsb sy" ::: "memory");
+	__asm__ volatile("dsb oshst" ::: "memory");
 	nvxnu_pool_free_zeroed(pa, bytes);
 }
 
@@ -182,6 +182,7 @@ int tgm_vm_new(struct tgm_vm **pvm)
 				vm->tlb_mem_op_c = (u32)(pd->addr & 0xfffff000u) | (target << 10);
 				vm->tlb_mem_op_d = (u32)((pd->addr >> 32) & 0xffu) |
 						   NVB06F_MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE;
+				vm->pd_inval_addr = (u32)((pd->addr >> 12) << 4) | target;
 			}
 			nvkm_vmm_unref(&vmm);
 		}
@@ -203,9 +204,10 @@ int tgm_vm_new(struct tgm_vm **pvm)
 }
 
 /* The caller holds tgm_gpu.lock or the SC7 gate. LTC/MMU locks serialize hardware maintenance. */
-static void mmu_invalidate_all(void)
+static void mmu_invalidate_pdb(u32 pd_inval_addr)
 {
 	struct nvkm_device *device = tgm_gpu.device;
+	u32 type = 0x00000001; /* PAGE_ALL */
 
 	nvkm_ltc_invalidate(device->ltc);
 	mutex_lock(&device->mmu->mutex);
@@ -215,7 +217,11 @@ static void mmu_invalidate_all(void)
 		nvxnu_panic("tegra-gm20b: MMU invalidate: no free slot after 2 s (0x100c80 %08x)",
 			    nvkm_rd32(device, 0x100c80));
 	}
-	nvkm_wr32(device, 0x100cbc, 0x80000000 | 0x00000003); /* PAGE_ALL | ALL_PDB */
+	if (pd_inval_addr)
+		nvkm_wr32(device, 0x100cb8, pd_inval_addr);
+	else
+		type |= 0x00000002; /* ALL_PDB */
+	nvkm_wr32(device, 0x100cbc, 0x80000000 | type);
 	/* nouveau's nvkm_msec assigns in its polling loop's condition. */
 	/* NOLINTNEXTLINE(bugprone-assignment-in-if-condition) */
 	if (nvkm_msec(device, 2000, if (nvkm_rd32(device, 0x100c80) & 0x00008000) break;) < 0) {
@@ -232,18 +238,23 @@ void tgm_vm_del(struct tgm_vm **pvm)
 	struct tgm_vm *vm = *pvm;
 	struct tgm_kmap *k = NULL;
 	struct tgm_kmap *t = NULL;
+	u32 pd_addr = 0;
 	if (!vm)
 		return;
+	pd_addr = vm->pd_inval_addr;
 	tgm_gpu_lock();
-	nvkm_ltc_flush(tgm_gpu.device->ltc);
 	list_for_each_entry_safe(k, t, &vm->kmaps, head)
 	{
 		nvif_vmm_put(&vm->vmm, &k->vma);
 		list_del(&k->head);
 		kfree(k);
 	}
+	mutex_unlock(&tgm_gpu.lock);
+	tgm_gate_enter();
+	mmu_invalidate_pdb(pd_addr); /* invalidate before freeing the page directory so another VM cannot reuse it first */
+	gate_leave();
+	tgm_gpu_lock();
 	nvif_vmm_dtor(&vm->vmm);
-	mmu_invalidate_all(); /* a later space may reuse this one's page directory page */
 	mutex_unlock(&tgm_gpu.lock);
 	mutex_destroy(&vm->map_lock);
 	kfree(vm);
@@ -487,19 +498,24 @@ int tgm_mem_is_smmu(const struct tgm_mem *mem)
 void tgm_mem_del(struct tgm_mem **pmem)
 {
 	struct tgm_mem *mem = *pmem;
+	u64 smmu_iova = 0;
 	if (!mem)
 		return;
+	smmu_iova = mem->smmu_iova;
 	tgm_gpu_lock();
 	mem_big_views_drop(mem);
 	nvif_mem_dtor(&mem->mem);
+	mutex_unlock(&tgm_gpu.lock);
 	/* L2 lines are tagged by the pre-SMMU address: none may outlive the IOVA's mapping. nvkm_ltc_invalidate flushes
 	 * first. */
-	if (mem->smmu_iova && l2_on())
+	if (smmu_iova && l2_on()) {
+		tgm_gate_enter();
 		nvkm_ltc_invalidate(tgm_gpu.device->ltc);
-	mutex_unlock(&tgm_gpu.lock);
+		gate_leave();
+	}
 	mem_release_ram(mem->smmu_pages, mem->npages);
-	if (mem->smmu_iova)
-		switch_gpu_smmu_unmap(mem->smmu_iova, mem->smmu_npages);
+	if (smmu_iova)
+		switch_gpu_smmu_unmap(smmu_iova, mem->smmu_npages);
 	kfree(mem->smmu_pages);
 	kfree(mem);
 	*pmem = NULL;
@@ -544,17 +560,18 @@ void tgm_mem_del_finish(struct tgm_mem *later)
 {
 	if (!later)
 		return;
-	tgm_gpu_lock();
 	if (l2_on()) {
 		const u64 began = TGM_STATS ? nvxnu_nanotime() : 0;
+
+		tgm_gate_enter();
 		nvkm_ltc_invalidate(tgm_gpu.device->ltc);
+		gate_leave();
 		if (TGM_STATS) {
 			__atomic_fetch_add(&tgm_retire_invalidates, 1, __ATOMIC_RELAXED);
 			__atomic_fetch_add(&tgm_retire_invalidate_ns, nvxnu_nanotime() - began,
 					   __ATOMIC_RELAXED);
 		}
 	}
-	mutex_unlock(&tgm_gpu.lock);
 	tgm_mem_del_release(later);
 }
 

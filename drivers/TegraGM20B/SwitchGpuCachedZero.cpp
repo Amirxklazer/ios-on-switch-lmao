@@ -94,11 +94,17 @@ void retire(thread_call_param_t, thread_call_param_t)
 	if (count)
 		IOLockWakeup(queue.sync->lock, &queue.jobs, false);
 	IOLockUnlock(queue.sync->lock);
+	bool anyCpu = false;
 	for (uint32_t i = 0; i < count; ++i) {
-		if (finished[i].cpu)
-			switch_dcache_invalidate(finished[i].cpu, size_t(finished[i].bytes));
-		finished[i].completed(finished[i].context, failed ? -5 : 0);
+		if (finished[i].cpu) {
+			switch_dcache_invalidate_lines(finished[i].cpu, size_t(finished[i].bytes));
+			anyCpu = true;
+		}
 	}
+	if (anyCpu)
+		switch_dcache_sync();
+	for (uint32_t i = 0; i < count; ++i)
+		finished[i].completed(finished[i].context, failed ? -5 : 0);
 }
 
 // A scrub not back a second after it was queued has the GPU's hang recovery look at its channel; later checks come only

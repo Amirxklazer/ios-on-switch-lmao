@@ -6,12 +6,13 @@
 #include "TegraGM20BZcullABI.h"
 #include "../TegraHost1x/TegraHost1x.h"
 
-static IOReturn zbcAdd(const TegraGM20BAbiZbc *in, TegraGM20BAbiZbcReply *out)
+IOReturn AGXDeviceUserClient::zbcAdd(const TegraGM20BAbiZbc *in, TegraGM20BAbiZbcReply *out) const
 {
 	if (in->type != TegraGM20BZbcColor && in->type != TegraGM20BZbcDepth)
 		return kIOReturnBadArgument;
-	const int index = tgm_zbc_add(static_cast<int>(in->type == TegraGM20BZbcDepth), in->format,
-				      in->ds, in->l2);
+	const bool critical = __atomic_load_n(&critical_, __ATOMIC_RELAXED);
+	const int index = tgm_zbc_add_ex(static_cast<int>(in->type == TegraGM20BZbcDepth),
+					 in->format, in->ds, in->l2, critical ? 1 : 0, zbcOwnerId_);
 	if (index < 0)
 		return ioreturn(index);
 	out->index = static_cast<uint32_t>(index);

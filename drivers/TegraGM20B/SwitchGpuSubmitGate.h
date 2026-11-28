@@ -18,9 +18,8 @@ public:
 	{
 		if (__atomic_load_n(&blocked_, __ATOMIC_RELAXED))
 			return false;
-		__atomic_store_n(&slotActive_[slot], 1u, __ATOMIC_RELEASE);
-		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		if (!__atomic_load_n(&blocked_, __ATOMIC_ACQUIRE))
+		__atomic_store_n(&slotActive_[slot], 1u, __ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&blocked_, __ATOMIC_SEQ_CST))
 			return true;
 		__atomic_store_n(&slotActive_[slot], 0u, __ATOMIC_RELEASE);
 		return false;
@@ -39,9 +38,8 @@ public:
 
 	void leaveFast(uint32_t slot, IOLock *lock)
 	{
-		__atomic_store_n(&slotActive_[slot], 0u, __ATOMIC_RELEASE);
-		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		if (!__atomic_load_n(&blocked_, __ATOMIC_RELAXED) || fast())
+		__atomic_store_n(&slotActive_[slot], 0u, __ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&blocked_, __ATOMIC_SEQ_CST) || fast())
 			return;
 		IOLockLock(lock);
 		wake(lock);
@@ -158,21 +156,20 @@ private:
 
 	void block()
 	{
-		__atomic_store_n(&blocked_, closed_ || mutations_ || mutating_, __ATOMIC_RELEASE);
-		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		__atomic_store_n(&blocked_, closed_ || mutations_ || mutating_, __ATOMIC_SEQ_CST);
 	}
 
 	bool anySlotActive() const
 	{
 		for (uint32_t i = 0; i < kSlots; ++i)
-			if (__atomic_load_n(&slotActive_[i], __ATOMIC_ACQUIRE))
+			if (__atomic_load_n(&slotActive_[i], __ATOMIC_SEQ_CST))
 				return true;
 		return false;
 	}
 
 	unsigned fast() const
 	{
-		return __atomic_load_n(&fast_, __ATOMIC_ACQUIRE) || anySlotActive();
+		return __atomic_load_n(&fast_, __ATOMIC_SEQ_CST) || anySlotActive();
 	}
 
 	unsigned mutations_ = 0, sleepers_ = 0;

@@ -413,6 +413,8 @@ nvkm_chan_new_(const struct nvkm_chan_func *func, struct nvkm_runl *runl, int ru
 		RUNL_DEBUG(runl, "inst %d", ret);
 		return ret;
 	}
+	if (chan->inst->memory)
+		chan->inst->memory->switch_wo = true;
 
 	/* Initialise virtual address-space. */
 	if (func->inst->vmm) {

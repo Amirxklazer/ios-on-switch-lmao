@@ -97,7 +97,7 @@ struct nvkm_device;
 struct nvkm_fifo;
 
 struct nvkm_memory {
-	int unused;
+	bool switch_wo;
 };
 
 struct nvkm_timer {
@@ -221,6 +221,7 @@ int nvkm_chan_preempt_locked(struct nvkm_chan *chan, bool wait);
 u32 nvkm_rd32(struct nvkm_device *device, u32 addr);
 void nvkm_wr32(struct nvkm_device *device, u32 addr, u32 value);
 u64 nvkm_timer_read(struct nvkm_timer *timer);
+u64 tgm_clock_ptimer_now(void);
 #define nvkm_wait_msec(device, ms, addr, mask, value) ((void)(device), (void)(ms), 0)
 #define nvkm_kmap(mem) ((void)(mem))
 #define nvkm_done(mem) ((void)(mem))

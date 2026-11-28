@@ -11,8 +11,10 @@ using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 constexpr int kIOReturnSuccess = 0;
 constexpr IOOptionBits kIOMemoryMapperNone = 0, kIOMapAnywhere = 1, kIOMapOverwrite = 2,
-		       kIOMapUnique = 4, kIOMapPrefault = 8;
+		       kIOMapUnique = 4, kIOMapPrefault = 8, kIOMapReadOnly = 0x1000,
+		       kIOMapCacheShift = 8;
 #define PAGE_SIZE 16384
+#define PAGE_MASK (PAGE_SIZE - 1)
 #define OSSafeReleaseNULL(x)            \
 	do {                            \
 		if (x)                  \
@@ -221,3 +223,31 @@ public:
 		memory->release();
 	}
 };
+
+extern "C" {
+inline void switch_vm_tiled_mark_pages(const uint64_t *, uint32_t, int)
+{
+}
+
+inline void switch_vm_disconnect_pages(const uint64_t *, uint32_t)
+{
+}
+
+inline void switch_vm_protect_ro(void *, uint64_t, uint64_t)
+{
+}
+
+inline int switch_vm_mapping_bounds(void *, uint64_t, uint64_t *, uint64_t *, uint32_t *, int *)
+{
+	return -1;
+}
+
+inline int switch_vm_task_active(void *)
+{
+	return 1;
+}
+
+inline void switch_vm_task_hold(void *, int)
+{
+}
+}

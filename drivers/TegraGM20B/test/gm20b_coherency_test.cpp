@@ -49,6 +49,16 @@ extern "C" void tgm_cpu_clean_pages(const uint64_t *pas, uint32_t npages)
 		gCpuLines.erase(pas[i]);
 }
 
+extern "C" void tgm_cpu_inval_pages(const uint64_t *pas, uint32_t npages)
+{
+	tgm_cpu_clean_pages(pas, npages);
+}
+
+extern "C" void tgm_cpu_clean_inval_pages(const uint64_t *pas, uint32_t npages)
+{
+	tgm_cpu_clean_pages(pas, npages);
+}
+
 FakeGpu gGpu;
 
 extern "C" int tgm_writer_done(uint32_t uid, uint32_t seqno)
@@ -273,7 +283,12 @@ extern "C" int tgm_cpu_view_at(void *task, struct tgm_coh *c, uint64_t fault_va,
 			const uint64_t base = (fault_va & ~0xfffULL) - (page_offset & ~0xfffULL);
 			if (base != v.address)
 				return 0;
-			*out = {nullptr, task, v.address, v.length, v.offset, v.options,
+			*out = {nullptr,
+				task,
+				v.address,
+				v.length,
+				v.offset,
+				v.options,
 				ViewModel::surface(id)};
 			return 1;
 		}
@@ -882,7 +897,8 @@ TEST_F(Coherency, AKilledWritersChannelCountsAsComplete)
 	tgm_coherency_put(c);
 }
 
-// A later submission of the same channel takes its writer's slot; more channels than slots make a lock wait for all.
+// A later submission of the same channel takes its writer's slot; >8 concurrent writer channels spill into overflow
+// chunks and wait per channel without falling back to a global waitAll.
 TEST_F(Coherency, WritersPerChannelAndTooManyChannels)
 {
 	const auto p = pages(0x9e000000, 2);
@@ -893,14 +909,16 @@ TEST_F(Coherency, WritersPerChannelAndTooManyChannels)
 	EXPECT_EQ(tegra_gm20b_iosurface_lock_will(75, 0), 0);
 	ASSERT_EQ(gGpu.waits.size(), 1u);
 	EXPECT_EQ(gGpu.waits[0].second, 3u);
-	for (uint32_t uid = 10; uid < 16; uid++) {
+	gGpu.waits.clear();
+	for (uint32_t uid = 10; uid < 22; uid++) {
 		gGpu.completed[uid] = 0;
 		tgm_coherency_wrote(c, uid, 1);
 	}
 	gGpu.allDone = false;
 	EXPECT_NE(tegra_gm20b_iosurface_lock_will(75, kAvoidSync), 0);
 	EXPECT_EQ(tegra_gm20b_iosurface_lock_will(75, 0), 0);
-	EXPECT_EQ(gGpu.waitAll, 1);
+	EXPECT_EQ(gGpu.waitAll, 0);
+	EXPECT_EQ(gGpu.waits.size(), 12u);
 	tgm_coherency_put(c);
 }
 
@@ -971,4 +989,41 @@ TEST_F(Coherency, ScannedOrNoSmmuSurfaceRefusesCompression)
 	EXPECT_EQ(tegra_gm20b_surface_compressed(b[0]), 0);
 	gSmmuReady = 1;
 	tgm_coherency_put(noSmmu);
+}
+
+TEST_F(Coherency, TiledInteriorPageLookupIsIndexedAndClearedOnUntile)
+{
+	const auto p = pages(0x9fc00000, 16);
+	tgm_coh *c = add(p[0], 80, p.data(), 16, 1);
+	uint64_t offset = 0;
+	EXPECT_EQ(tgm_coh_find_tiled_pa(p[7], &offset), nullptr);
+	ASSERT_EQ(tgm_coherency_layout_fitted(c, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	tgm_coh *hit = tgm_coh_find_tiled_pa(p[7], &offset);
+	ASSERT_EQ(hit, c);
+	EXPECT_EQ(offset, 7u * 4096u);
+	tgm_coherency_put(hit);
+	EXPECT_EQ(tgm_tiled_untile(c), 0);
+	EXPECT_EQ(tgm_coh_find_tiled_pa(p[7], &offset), nullptr);
+	tgm_coherency_put(c);
+}
+
+TEST_F(Coherency, FrequentCpuMovesForbidRetilingAndUntileOnRelease)
+{
+	const auto p = pages(0x9fe00000, 16);
+	tgm_coh *c = add(p[0], 8101, p.data(), 16, 1);
+	ASSERT_EQ(tgm_coherency_layout_fitted(c, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	void *client = reinterpret_cast<void *>(0x1010);
+	void *task = reinterpret_cast<void *>(0x2010);
+	gViews.mappings[{client, 8101}] = {client, task, 0x200000, 16 * 4096, 0, 0, nullptr};
+	for (int i = 0; i < 3; ++i) {
+		tgm_coherency_wrote(c, 1, uint32_t(i + 1));
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, 8101, 0), 0);
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kUnlock, 8101, 0), 0);
+	}
+	tgm_coherency_put(c);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
+	tgm_coh *re = add(p[0], 8101, p.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(re, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
+	tgm_coherency_put(re);
 }

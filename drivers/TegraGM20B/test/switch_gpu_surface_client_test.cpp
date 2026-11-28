@@ -37,6 +37,21 @@ struct switch_gpu_backing {
 };
 
 extern "C" {
+struct tgm_relayout_pages tgm_coh_pages(const struct tgm_coh *)
+{
+	return {nullptr, 0};
+}
+
+void *tgm_coh_surface(const struct tgm_coh *)
+{
+	return nullptr;
+}
+
+uint32_t tgm_coh_surface_id(const struct tgm_coh *)
+{
+	return 0;
+}
+
 void switch_gpu_surface_idle(void *)
 {
 }

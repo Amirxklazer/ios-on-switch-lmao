@@ -28,6 +28,7 @@ struct nvkm_memory {
 	/* Switch: page directories and tables (nvkm_mmu_ptc_get), which the GPU only reads: no GPU L2 line of them is
 	 * ever dirty, so a CPU write needs no L2 flush first (gk20a instobj acquire). */
 	bool switch_page_table;
+	bool switch_wo;
 };
 
 struct nvkm_memory_func {

@@ -2,6 +2,18 @@
 // CPU access and job scratch.
 #include "TegraGM20BUserClientInternal.h"
 
+constexpr uint32_t kMaxFreeCpuLeases = 16;
+
+void AGXDeviceUserClient::drainCpuLeaseSlab()
+{
+	while (freeCpuLeases_) {
+		auto *lease = freeCpuLeases_;
+		freeCpuLeases_ = lease->next;
+		IODelete(lease, CpuLease, 1);
+	}
+	freeCpuLeaseCount_ = 0;
+}
+
 void AGXDeviceUserClient::releaseCpuLeases()
 {
 	while (cpuLeases_) {
@@ -11,6 +23,7 @@ void AGXDeviceUserClient::releaseCpuLeases()
 		switch_gpu_backing_release(lease->backing);
 		IODelete(lease, CpuLease, 1);
 	}
+	drainCpuLeaseSlab();
 }
 
 IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool release)
@@ -36,18 +49,31 @@ IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool r
 			(*at)->access.bytes != in->bytes || (*at)->access.access != in->access))
 			at = &(*at)->next;
 		auto *lease = *at;
-		if (lease)
+		switch_gpu_backing *backing = nullptr;
+		SwitchGpuCpuSurface reservation = {};
+		if (lease) {
 			*at = lease->next;
-		// lock_ keeps the backing's set alive: its release and the connection's close destroy sets under it
-		if (lease && (in->access & TegraGM20BCpuWrite))
-			if (auto *set = switch_gpu_backing_set(lease->backing))
-				switch_gpu_set_host_written(set);
+			backing = lease->backing;
+			reservation = lease->reservation;
+			// lock_ keeps the backing's set alive: its release and the connection's close destroy sets under it
+			if (in->access & TegraGM20BCpuWrite)
+				if (auto *set = switch_gpu_backing_set(backing))
+					switch_gpu_set_host_written(set);
+			if (freeCpuLeaseCount_ < kMaxFreeCpuLeases) {
+				*lease = {};
+				lease->next = freeCpuLeases_;
+				freeCpuLeases_ = lease;
+				++freeCpuLeaseCount_;
+				lease = nullptr;
+			}
+		}
 		IOLockUnlock(lock_);
-		if (!lease)
+		if (!backing)
 			return kIOReturnBadArgument;
-		const int result = lease->reservation.release(lease->backing);
-		switch_gpu_backing_release(lease->backing);
-		IODelete(lease, CpuLease, 1);
+		const int result = reservation.release(backing);
+		switch_gpu_backing_release(backing);
+		if (lease)
+			IODelete(lease, CpuLease, 1);
 		return ioreturn(result);
 	}
 	const Bo *bo = findBo(in->handle);
@@ -57,7 +83,13 @@ IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool r
 		IOLockUnlock(lock_);
 		return kIOReturnBadArgument;
 	}
-	auto *lease = IONew(CpuLease, 1);
+	CpuLease *lease = freeCpuLeases_;
+	if (lease) {
+		freeCpuLeases_ = lease->next;
+		--freeCpuLeaseCount_;
+	} else {
+		lease = IONew(CpuLease, 1);
+	}
 	if (!lease) {
 		IOLockUnlock(lock_);
 		return kIOReturnNoMemory;

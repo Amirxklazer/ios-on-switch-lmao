@@ -173,11 +173,18 @@ void *nvxnu_pool_base_va(void);
 void *nvxnu_vmap(const nvxnu_u64 *pas, nvxnu_u32 count);
 void nvxnu_vunmap(void *va);
 void nvxnu_dcache_clean(const void *va, nvxnu_u64 size);
+void nvxnu_dcache_inval(const void *va, nvxnu_u64 size);
 void nvxnu_dcache_clean_inval(const void *va, nvxnu_u64 size);
 /* clean+invalidate [pa, pa + size) (one page at most) through the physical aperture; no-op outside the kernel's RAM */
 void nvxnu_dcache_clean_inval_pa(nvxnu_u64 pa, nvxnu_u64 size);
 /* the same over `count` 4 KiB pages, with one barrier pair for the whole list instead of one per page */
+void nvxnu_dcache_clean_pages(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_inval_pages(const nvxnu_u64 *pas, nvxnu_u32 count);
 void nvxnu_dcache_clean_inval_pages(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_clean_pages_lines(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_inval_pages_lines(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_clean_inval_pages_lines(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_sync(void);
 
 /* A user raw map whose page-table writes the GPU orders (SwitchGpuVmMap.h, under its VM lock): between begin and end, on the
  * calling thread only, nvkm skips the L2 invalidate after page-table writes and the MMU TLB invalidate. */

@@ -211,6 +211,21 @@ void AGXDeviceUserClient::parkSettledLocked(Bo *bo)
 	switch_gpu_wakeup_inheritor(lock_, &bo->parkOwner);
 }
 
+void AGXDeviceUserClient::dropParkedMappingLocked(uint32_t token)
+{
+	if (!token)
+		return;
+	for (Mapping **p = &maps_; *p;) {
+		if ((*p)->parked && (*p)->token == token) {
+			Mapping *dead = *p;
+			*p = dead->next;
+			IODelete(dead, Mapping, 1);
+		} else {
+			p = &(*p)->next;
+		}
+	}
+}
+
 void AGXDeviceUserClient::drainParkedRanges()
 {
 	for (;;) {
@@ -248,6 +263,7 @@ ReclaimedBacking *AGXDeviceUserClient::detachReclaimedLocked(Bo *bo)
 	bo->parkedBacking = nullptr;
 	bo->mem = nullptr;
 	bo->parkState = SwitchGpuParkState::Reclaimed;
+	dropParkedMappingLocked(bo->token);
 	if (!bo->parkReclaimed) {
 		bo->parkReclaimed = true;
 		if (SWITCH_GPU_OWNER_COUNTS && bo->handle)
@@ -421,13 +437,7 @@ bool AGXDeviceUserClient::reclaimParkedBo(uint64_t handle)
 		submitGate_.endMutation(lock_);
 
 	if (!bo->bindings) {
-		if (!bound) {
-			ReclaimedBacking *done = detachReclaimedLocked(bo);
-			IOLockUnlock(lock_);
-			releaseReclaimedOne(done);
-			return true;
-		}
-		// Keep bo->buffer intact until concurrent submitters leave pushView().
+		// Keep bo->buffer and bo->parkedBacking intact until concurrent submitters exit.
 		IOLockUnlock(lock_);
 		if (passSubmitters(false)) {
 			ReclaimedBacking *done = nullptr;

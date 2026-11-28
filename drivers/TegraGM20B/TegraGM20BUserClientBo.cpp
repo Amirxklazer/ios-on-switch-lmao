@@ -24,7 +24,7 @@ constexpr uint64_t kChunkBytes = SWITCH_GPU_BO_CHUNK_BYTES;
 // never opened (r7j). A refused BoAlloc is kIOReturnNoMemory, logged once per connection with the rule that refused it.
 constexpr uint64_t kPoolSmallBytes = 1ULL << 20, kPoolFloorBytes = 16ULL << 20;
 constexpr uint64_t kClientPoolBytes = 64ULL << 20, kPoolReserveBytes = 32ULL << 20;
-constexpr tgm_pool::SmmuCompLimits kSmmuCompLimits = {256ULL << 20, 96ULL << 20, 64ULL << 20};
+constexpr tgm_pool::SmmuCompLimits kSmmuCompLimits = {512ULL << 20, 192ULL << 20, 64ULL << 20};
 
 bool reserveSmmuCompressible(uint64_t bytes, uint64_t clientHeld, bool compositor, const char **why)
 {
@@ -287,13 +287,15 @@ IOReturn AGXDeviceUserClient::publishBo(Bo *bo, bool mapped)
 {
 	if (submitGate_.closed())
 		return kIOReturnNotOpen;
-	if (!boIndex_.reserve())
+	if (!boIndex_.reserve() || (mapped && !tokenIndex_.reserve()))
 		return kIOReturnNoMemory;
 	bo->handle = next_handle_++;
 	bo->token = mapped ? next_token_++ : 0;
 	bo->next = bos_;
 	bos_ = bo;
 	boIndex_.insert(bo->handle, bo);
+	if (mapped)
+		tokenIndex_.insert(bo->token, bo);
 	bumpBoGen();
 	if (SWITCH_GPU_OWNER_COUNTS)
 		ownerMemory_.change(bo->ownerKind, bo->bytes, true);
@@ -333,8 +335,6 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 		bo->flags = in->flags;
 		bo->npages = static_cast<uint32_t>(in->bytes >> 12);
 		bo->backing_pages = bo->npages;
-		bo->pas = IONew(uint64_t, bo->npages);
-		ret = bo->pas ? kIOReturnSuccess : kIOReturnNoMemory;
 	}
 	int kind = TGM_BO_CACHED;
 	Spare *spare = nullptr;
@@ -342,14 +342,18 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 	bool smmuComp = false;
 	IOMemoryDescriptor *smmuDesc = nullptr;
 	if (!ret && compressible) {
-		ret = charge.refused ? kIOReturnNoMemory : takeChunks(in->bytes, bo->pas);
-		bo->chunked = ret == kIOReturnSuccess;
-		if (!bo->chunked && charge.smmuComp && switch_gpu_smmu_ready()) {
-			ret = allocateSmmuCompressible(in->bytes, bo->pas, &smmuDesc);
-			smmuComp = ret == kIOReturnSuccess;
-			bo->smmuCompressible = smmuComp;
+		bo->pas = IONew(uint64_t, bo->npages);
+		ret = bo->pas ? kIOReturnSuccess : kIOReturnNoMemory;
+		if (!ret) {
+			ret = charge.refused ? kIOReturnNoMemory : takeChunks(in->bytes, bo->pas);
+			bo->chunked = ret == kIOReturnSuccess;
+			if (!bo->chunked && charge.smmuComp && switch_gpu_smmu_ready()) {
+				ret = allocateSmmuCompressible(in->bytes, bo->pas, &smmuDesc);
+				smmuComp = ret == kIOReturnSuccess;
+				bo->smmuCompressible = smmuComp;
+			}
+			chunksRefused = !bo->chunked && !smmuComp;
 		}
-		chunksRefused = !bo->chunked && !smmuComp;
 	}
 	// A coherent BO the pool does not serve (its tiers keep it out, or the pool has no room) is not refused: it is a
 	// write-combined buffer of ordinary pages made below (tgm_pool::FromSystem). A refusal would abort clients such as
@@ -379,18 +383,22 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 	else if (TGM_STATS && !ret && !bo->pool_va && !compressible)
 		spareIneligible();
 	if (!ret && bo->pool_va) {
-		for (uint32_t i = 0; i < bo->npages; i++)
-			bo->pas[i] = bo->pool_pa + (static_cast<uint64_t>(i) << 12);
-		IOAddressRange range = {bo->pool_pa, bo->bytes};
-		bo->view = IOMemoryDescriptor::withAddressRanges(
-			&range, 1,
-			static_cast<IOOptionBits>(kIODirectionInOut) |
-				static_cast<IOOptionBits>(kIOMemoryTypePhysical64) | kPoolCacheMode,
-			TASK_NULL);
-		ret = bo->view ? kIOReturnSuccess : kIOReturnNoMemory;
+		bo->pas = IONew(uint64_t, bo->npages);
+		if (!bo->pas) {
+			ret = kIOReturnNoMemory;
+		} else {
+			for (uint32_t i = 0; i < bo->npages; i++)
+				bo->pas[i] = bo->pool_pa + (static_cast<uint64_t>(i) << 12);
+			IOAddressRange range = {bo->pool_pa, bo->bytes};
+			bo->view = IOMemoryDescriptor::withAddressRanges(
+				&range, 1,
+				static_cast<IOOptionBits>(kIODirectionInOut) |
+					static_cast<IOOptionBits>(kIOMemoryTypePhysical64) |
+					kPoolCacheMode,
+				TASK_NULL);
+			ret = bo->view ? kIOReturnSuccess : kIOReturnNoMemory;
+		}
 	} else if (spare) {
-		// a spare: zeroed and cleaned already, its page list made; the BO is its first pages
-		IODelete(bo->pas, uint64_t, bo->npages);
 		bo->pas = spare->pas;
 		bo->backing_pages = static_cast<uint32_t>(spare->bytes >> 12);
 		bo->buffer = spare->buffer;
@@ -415,11 +423,8 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 		const uint32_t c =
 			(in->flags & TegraGM20BBoContiguous) ? kClasses : classUp(in->bytes);
 		const uint64_t backing = c < kClasses ? classBytes(c) : in->bytes;
-		if (backing != in->bytes) {
-			IODelete(bo->pas, uint64_t, bo->npages);
-			bo->backing_pages = static_cast<uint32_t>(backing >> 12);
-			bo->pas = IONew(uint64_t, bo->backing_pages);
-		}
+		bo->backing_pages = static_cast<uint32_t>(backing >> 12);
+		bo->pas = IONew(uint64_t, bo->backing_pages);
 		if (in->flags & TegraGM20BBoContiguous)
 			options |= kIOMemoryPhysicallyContiguous;
 		// 34-bit, not 32: a mask below 4 GiB on a non-contiguous buffer makes IOKit use KMA_LOMEM, and arm64 XNU keeps
@@ -447,8 +452,10 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 			// and vm_page_alloc_list zero-fills each page through the cacheable physical aperture. Clean those zeros to
 			// DRAM and drop the lines, so the GPU and a fresh client view see zeros and no dirty line is written back
 			// later over what the GPU wrote. (A bzero here would be a second pass over the whole buffer.)
+			// Write-combined system buffers already flushed on pmap cache-attribute transition.
 			void *va = bo->buffer.cpu;
-			cleanZeros(va, backing);
+			if (!system)
+				cleanZeros(va, backing);
 			lap(1);
 			ret = collectKernelPages(va, backing, bo->pas);
 			lap(2);

@@ -28,8 +28,8 @@ const std::string &client()
 	static const std::string source = [] {
 		std::string units;
 		for (const char *unit :
-		     {"", "Pool", "Spares", "SpareStats", "SpareRecord", "Bo", "Park", "Import",
-		      "Channel", "Submit", "Dispatch", "Present", "Job", "JobSubmit"})
+		     {"", "Pool", "Spares", "SpareStats", "Bo", "Park", "Import", "Channel",
+		      "Submit", "Dispatch", "Present", "Job", "JobSubmit"})
 			units += SourceText(std::string("../TegraGM20BUserClient") + unit + ".cpp");
 		return units + SourceText("../SwitchGpuParkedPool.cpp") +
 		       SourceText("../TegraGM20BPushScanRun.cpp") +
@@ -237,7 +237,7 @@ TEST(GM20BPoolPolicySource, CompressibleBosArePoolChunksNoTaskMaps)
 	const CodeText release = Block(client(), "void AGXDeviceUserClient::releaseBo(Bo *bo)");
 	EXPECT_TRUE(release.before("tgm_mem_del(&bo->mem);",
 				   "tgm_pool_free_chunks(bo->pas, bo->npages);"));
-	EXPECT_TRUE(Block(client(), "IOReturn AGXDeviceUserClient::memoryForType(")
+	EXPECT_TRUE(Block(client(), "IOReturn AGXDeviceUserClient::resolveMapTokenLocked(")
 			    .has("bo && bo->view"));
 	EXPECT_TRUE(Block(SourceText("../shim/linux.c"),
 			  "int nvxnu_pool_alloc_chunks(unsigned long count, unsigned "
@@ -643,15 +643,12 @@ TEST(GM20BPresentSource, TiledSourceIsCopiedBlockLinear)
 	EXPECT_TRUE(scanout.has("tgm_readback_take(copy, source, blockLog2, target, reads)"));
 	EXPECT_FALSE(Block(SourceText("../TegraGM20BReadback.cpp"), "uint32_t tgm_readback_take(")
 			     .has("TEGRA_SCANOUT_TILED"));
-	const CodeText compKind = Block(client(), "uint32_t presentCompressedKind(");
-	EXPECT_TRUE(compKind.before("memory->prepare(kIODirectionOut)",
-				    "memory->getPhysicalSegment(0, &len, kIOMemoryMapperNone)"));
-	EXPECT_TRUE(compKind.before("memory->getPhysicalSegment(0, &len, kIOMemoryMapperNone)",
-				    "memory->complete(kIODirectionOut);"));
 	const CodeText surface = Block(client(), "uint64_t presentSurface(");
-	EXPECT_TRUE(surface.has("uint32_t kind = compressed ? compKind : "
-				"(blockLinear ? TGM_LAYOUT_KIND : 0);"));
-	EXPECT_TRUE(surface.has("const uint32_t preparedKind = presentCompressedKind(memory);"));
+	EXPECT_TRUE(surface.before("memory->prepare(kIODirectionOut)",
+				   "memory->getPhysicalSegment(0, &firstLen, "
+				   "kIOMemoryMapperNone)"));
+	EXPECT_TRUE(surface.has("const uint32_t kind = compressed ? compKind : "
+				"(blockLinear ? TGM_LAYOUT_KIND : 0u);"));
 	EXPECT_TRUE(surface.has("switch_gpu_vm_map(vm, va, mapBytes, s.mem, 0, "
 				"static_cast<uint8_t>(kind), 0, &s.mapping)"));
 	EXPECT_TRUE(surface.has("switch_gpu_vm_map_volatile(vm, va, mapBytes, s.mem, 0, "
@@ -662,7 +659,7 @@ TEST(GM20BPresentSource, TiledSourceIsCopiedBlockLinear)
 	EXPECT_TRUE(Block(gpu(), "int tgm_present_open(struct tgm_vm **pvm)")
 			    .has("tgm_vm_claim(tgm_present.vm, &tgm_present);"));
 	EXPECT_TRUE(Block(gpu(), "static int present_copy(")
-			    .has("if (tgm_tlb_take(&chan->tlb, &chan->vm->tlb))"));
+			    .has("const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);"));
 	EXPECT_FALSE(Block(client(), "IOReturn AGXDeviceUserClient::vmBind(").has("tiled"));
 	EXPECT_TRUE(Block(client(), "IOReturn AGXDeviceUserClient::surfaceLayoutInfo(")
 			    .has("tgm_coherency_layout(coh,"));
@@ -831,18 +828,17 @@ TEST(GM20BRawReopenSource, ReopenKeepsTheHeapAndReplaysTheContext)
 TEST(GM20BRoomSource, RoomIsWaitedForByInterrupt)
 {
 	EXPECT_EQ(gpuCode().count("PUSH_WAIT("), 0u);
-	EXPECT_EQ(gpuCode().count("nvif_chan_gpfifo_wait("), 3u);
+	EXPECT_EQ(gpuCode().count("nvif_chan_gpfifo_wait("), 0u);
 	const CodeText wait =
 		Block(gpu(),
 		      "int tgm_chan_wait_ready(struct tgm_chan *chan, u32 gpfifo_nr, u32 push_nr)");
 	EXPECT_TRUE(wait.has("if (!nvxnu_idle(seq, end)"));
 	const CodeText reserve = Block(gpu(), "static inline int chan_wait_room(");
-	EXPECT_TRUE(reserve.before("chan_wait_ready(chan, gpfifo_nr, push_nr)",
-				   "nvif_chan_gpfifo_wait(&chan->chan, gpfifo_nr, push_nr)"));
-	EXPECT_TRUE(
-		Block(gpu(), "static u32 chan_fence_job(struct tgm_chan *chan, int "
-			     "external, u32 first, u32 next, int quiet,")
-			.before("nvif_chan_gpfifo_post(&chan->chan);", "NON_STALL_INTERRUPT, 0);"));
+	EXPECT_TRUE(reserve.after("tgm_chan_wait_ready(chan, gpfifo_nr, push_nr)")
+			    .has("gm20b_ring_reserve(&chan->chan, gpfifo_nr, push_nr)"));
+	EXPECT_TRUE(Block(gpu(), "static u32 chan_fence_job(struct tgm_chan *chan, int "
+				 "external, u32 first, u32 next, int quiet,")
+			    .before("gm20b_gpfifo_post(&chan->chan);", "NON_STALL_INTERRUPT, 0);"));
 }
 
 // SubmitJob holds no connection lock and never sleeps for room with its uses' backing locks held: chan_exec_body
@@ -865,9 +861,8 @@ TEST(GM20BRoomSource, SubmitJobNeverSleepsWithBackingLocksHeld)
 	EXPECT_TRUE(submit.before("runJob(record, job, out, why)",
 				  "submitGate_.leaveFast(slot, lock_);"));
 	const CodeText emit = Block(gpu(), "int chan_exec_body(");
-	EXPECT_TRUE(emit.has("if (!may_wait && !chan_room(chan, entries, words)) return -EAGAIN;"));
 	EXPECT_TRUE(emit.before("chan->chan.defer_kick = true;",
-				"nvif_chan_gpfifo_wait(&chan->chan, entries, words)"));
+				"gm20b_ring_reserve(&chan->chan, entries, words)"));
 	EXPECT_TRUE(emit.has("chan->chan.gpfifo.cur = ring_cur;"));
 }
 
@@ -937,8 +932,7 @@ TEST(GM20BRoomSource, WaiterAndSubmissionReserveOneRoom)
 			    .before("chan_submission_room(chan, pushes, count, dependency_count + "
 				    "sibling_count + word_wait_count, "
 				    "fences, &prof, &entries, &words);",
-				    "if (!may_wait && !chan_room(chan, entries, words)) return "
-				    "-EAGAIN;"));
+				    "ret = gm20b_ring_reserve(&chan->chan, entries, words);"));
 	EXPECT_TRUE(Block(gpu(), "int switch_gpu_chan_wait_submission_room(")
 			    .before("chan_submission_room(chan, pushes, count, dependency_count, "
 				    "fences, &prof, &entries, &words);",
@@ -952,17 +946,17 @@ TEST(GM20BL2Source, InvalidateOnTheGpu)
 {
 	EXPECT_EQ(gpuCode().count("FLUSH_L2_SYSTEM_INVALIDATE"), 0u);
 	const CodeText exec = Block(gpu(), "int chan_exec_body(");
-	EXPECT_TRUE(exec.before("tlb = tgm_tlb_take(&chan->tlb, &chan->vm->tlb) || bind;",
+	EXPECT_TRUE(exec.before("const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);",
 				"NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);"));
 	// a pending bind's acquire comes before the TLB invalidate that makes its new PTEs seen
 	EXPECT_TRUE(exec.before(
 		"bind = !chan->kernel && bind_pending(chan->vm, &bind_target, &bind_va);",
-		"tlb = tgm_tlb_take(&chan->tlb, &chan->vm->tlb) || bind;"));
+		"const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);"));
 	EXPECT_TRUE(exec.before("NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);",
 				"chan_push_tlb_inval(&chan->chan.push, chan->vm);"));
 	EXPECT_TRUE(exec.before("chan_push_tlb_inval(&chan->chan.push, chan->vm);",
-				"PUSH_KICK(&chan->chan.push);"));
-	EXPECT_TRUE(exec.before("PUSH_KICK(&chan->chan.push);", "job.unprefetched = l2_inval;"));
+				"gm20b_push_kick(&chan->chan);"));
+	EXPECT_TRUE(exec.before("gm20b_push_kick(&chan->chan);", "job.unprefetched = l2_inval;"));
 	EXPECT_TRUE(Block(gpu(), "void chan_job_entry(")
 			    .has("pushes[i].no_prefetch || (job->unprefetched && !i));"));
 }
@@ -1009,7 +1003,7 @@ TEST(GM20BVisibilitySource, AJobWritingAScannedBackingIsExternal)
 {
 	const CodeText job(SourceText("../TegraGM20BUserClientJobSubmit.cpp"));
 	EXPECT_TRUE(job.before("if (access & TegraGM20BSurfaceWrite) {",
-			       "scanoutWrites |= switch_gpu_backing_scanned(bo->backing) != 0;"));
+			       "scanoutWrites |= switch_gpu_backing_scanned(backing) != 0;"));
 	EXPECT_TRUE(job.has(
 		"switch_gpu_job_visibility(head.flags, events->signals(), unlockedWrites || "
 		"scanoutWrites || (writeCount && switch_gpu_chan_has_syncpt(chan)), "
@@ -1034,7 +1028,7 @@ TEST(GM20BTlbSource, MapsOrderedOnTheGpuRemovalsSynchronous)
 	const CodeText unmap = Block(gpu(), "void switch_gpu_vm_unmap(");
 	EXPECT_FALSE(unmap.has("gpu_ordered"));
 	EXPECT_TRUE(unmap.has("entry->va, entry->bytes, entry->shift"));
-	EXPECT_TRUE(Block(gpu(), "void tgm_vm_del(").has("mmu_invalidate_all();"));
+	EXPECT_TRUE(Block(gpu(), "void tgm_vm_del(").has("mmu_invalidate_pdb(pd_addr);"));
 	// a cut changes no PTE; what it leaves pending is installed GPU-ordered, its failures put outside that scope
 	EXPECT_FALSE(Block(gpu(), "int switch_gpu_vm_split(").has("nvif_vmm_raw"));
 	const CodeText install = Block(gpu(), "int switch_gpu_vm_install(");
@@ -1046,9 +1040,9 @@ TEST(GM20BTlbSource, MapsOrderedOnTheGpuRemovalsSynchronous)
 // GPU up never has its close undone (gm20b_rail_test's model).
 TEST(GM20BRailSource, GpuLockWakesARailGatedGpu)
 {
-	EXPECT_EQ(gpuCode().count("mutex_lock(&tgm_gpu.lock);"), 6u)
-		<< "gpu_lock, tgm_timestamp_ns, tgm_sleep, tgm_rail_down, tgm_rail_up, "
-		   "tgm_rail_sc7_hold";
+	EXPECT_EQ(gpuCode().count("mutex_lock(&tgm_gpu.lock);"), 7u)
+		<< "gpu_lock, tgm_timestamp_ns, tgm_zbc_release_owner, tgm_sleep, tgm_rail_down, "
+		   "tgm_rail_up, tgm_rail_sc7_hold";
 	EXPECT_TRUE(Block(gpu(), "noinline void tgm_gpu_lock(void)")
 			    .has("if (unlikely(tgm_gpu.railed)) "
 				 "tgm_rail_up_locked(__builtin_return_address(0));"));
@@ -1812,7 +1806,7 @@ TEST(GM20BVisibilitySource, InternalFenceKeepsExecutionOrderAndExternalFencePubl
 	EXPECT_TRUE(fence.has("RELEASE_WFI, EN"));
 	const CodeText exec = Block(gpu(), "int chan_exec_body(");
 	EXPECT_TRUE(exec.has("l2_inval = (l2_on() && host_written) || tlb || l2_flush_inval;"));
-	EXPECT_TRUE(exec.before("if (tlb || l2_flush_inval) {",
+	EXPECT_TRUE(exec.before("if (tlb_full || l2_flush_inval) {",
 				"NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY"));
 	EXPECT_TRUE(exec.before("NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY",
 				"NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE"));
@@ -1827,7 +1821,7 @@ TEST(GM20BVisibilitySource, InternalFenceKeepsExecutionOrderAndExternalFencePubl
 	EXPECT_FALSE(internal.has("visible_gpu"));
 	EXPECT_FALSE(internal.has("NON_STALL_INTERRUPT"));
 	EXPECT_FALSE(internal.has("defer_kick"));
-	EXPECT_TRUE(internal.before("RELEASE_SIZE, 4BYTE));", "PUSH_KICK(push);"));
+	EXPECT_TRUE(internal.before("RELEASE_SIZE, 4BYTE));", "gm20b_push_kick(&chan->chan);"));
 	EXPECT_TRUE(exec.before("chan->chan.defer_kick = true;", "last = switch_gpu_job_emit("));
 	EXPECT_TRUE(fence.before("chan_push_nopost(chan);", "chan_doorbell(chan);"));
 	EXPECT_TRUE(fence.before(
@@ -1997,22 +1991,6 @@ TEST(GM20BParkedBoSource, LockOrderAndOffLockVmCalls)
 	EXPECT_TRUE(stats.before("parkedStatsTake(", "IOLockLock(p->lock);"));
 }
 
-// The demand record is read on the refill worker and set from its own thread call at the release (method 43), never
-// on the client's thread or under the pool's lock
-TEST(GM20BSparesSource, TheDemandRecordMovesOnWorkersAlone)
-{
-	const CodeText work =
-		Block(client(), "void spareWork(thread_call_param_t param, thread_call_param_t)");
-	EXPECT_TRUE(work.before("sparesSeed(p);", "IOLockLock(p->lock);"));
-	const CodeText look = Block(client(), "void sparesPressureLook()");
-	EXPECT_TRUE(look.before("thread_call_enter(p->recordCall);", "if (!memoryPressure())"));
-	const CodeText set = Block(
-		client(), "void spareRecordWork(thread_call_param_t param, thread_call_param_t)");
-	EXPECT_TRUE(set.before("IOLockUnlock(p->lock);", "options->setProperty(kRecordKey, data)"));
-	const CodeText seed = Block(client(), "void sparesSeed(SparePool *p)");
-	EXPECT_TRUE(seed.before("readRecord(record)", "IOLockLock(p->lock);"));
-}
-
 // Every refill, keep and take decision is the books' (SwitchGpuSpareBooks.h, replayed in switch_gpu_spare_books_test):
 // the kernel compares no byte count with the cap itself, and every push onto the dirty list is counted in the books.
 TEST(GM20BSparesSource, ThePoolDecidesThroughTheBooks)
@@ -2070,8 +2048,8 @@ TEST(GM20BSubmitGateSource, NobodySleepsOnTheGateOutsideIt)
 TEST(GM20BSparesSource, TheWorkersRunAtUserPriority)
 {
 	const CodeText make = Block(client(), "SparePool *spares()");
-	EXPECT_EQ(make.count("THREAD_CALL_PRIORITY_USER"), 4u);
-	EXPECT_FALSE(make.has("THREAD_CALL_PRIORITY_KERNEL"));
+	EXPECT_EQ(make.count("THREAD_CALL_PRIORITY_USER"), 2u);
+	EXPECT_EQ(make.count("THREAD_CALL_PRIORITY_KERNEL"), 1u);
 	EXPECT_FALSE(make.has("thread_call_allocate_with_qos("));
 }
 
@@ -2108,7 +2086,8 @@ TEST(GM20BParkedBoSource, OverwriteMappingsAndXnuHelpersPreserveVmSafety)
 			    .has("switch_iokit_unmap_overwrite("));
 	EXPECT_TRUE(Block(client(), "extern \"C\" uint32_t switch_gpu_info_flags(void)")
 			    .has("TegraGM20BInfoBoPark"));
-	const CodeText memType = Block(client(), "IOReturn AGXDeviceUserClient::memoryForType(");
+	const CodeText memType =
+		Block(client(), "IOReturn AGXDeviceUserClient::resolveMapTokenLocked(");
 	EXPECT_TRUE(memType.has("bo->parkState == SwitchGpuParkState::Live"));
 	EXPECT_TRUE(memType.has("isBuffer ? kIOMapUnique : 0u"));
 
@@ -2232,8 +2211,7 @@ TEST(GM20BChannelLockSource, ChannelLifecycleAndPriorityStayOffConnectionLock)
 	EXPECT_FALSE(destroy.has("tgm_chan_del("));
 	EXPECT_TRUE(destroy.before("submitGate_.endMutation(lock_);",
 				   "thread_call_enter(chanRetireCall_);"));
-	EXPECT_TRUE(destroy.before("IOLockUnlock(lock_);",
-				   "thread_call_enter(chanRetireCall_);"));
+	EXPECT_TRUE(destroy.before("IOLockUnlock(lock_);", "thread_call_enter(chanRetireCall_);"));
 
 	const CodeText retire = Block(client(), "void AGXDeviceUserClient::retireChannels()");
 	EXPECT_TRUE(retire.before("IOLockUnlock(lock_);", "tgm_chan_del(&chan);"));
@@ -2244,7 +2222,8 @@ TEST(GM20BChannelLockSource, ChannelLifecycleAndPriorityStayOffConnectionLock)
 	EXPECT_TRUE(sync.before("IOLockUnlock(lock_);", "tgm_chan_set_level("));
 
 	const CodeText uses = Block(client(), "IOReturn AGXDeviceUserClient::runJobUses(");
-	EXPECT_TRUE(uses.before("leaveSubmitGateForWait(", "switch_gpu_chan_wait_submission_room("));
+	EXPECT_TRUE(
+		uses.before("leaveSubmitGateForWait(", "switch_gpu_chan_wait_submission_room("));
 	EXPECT_TRUE(uses.before("switch_gpu_chan_wait_submission_room(", "reenterSubmitGate("));
 
 	const CodeText cut = Block(client(), "IOReturn AGXDeviceUserClient::cutOverlaps(");

@@ -186,6 +186,8 @@ bool recorded(switch_gpu_backing *backing, const switch_gpu_backing_token &token
 
 bool lock_held(switch_gpu_backing *backing)
 {
+	if (__atomic_load_n(&backing->fast_lock, __ATOMIC_ACQUIRE) & SWITCH_GPU_BACKING_FAST_HELD)
+		return true;
 	const auto &held = ioLocksHeld();
 	return std::find(held.begin(), held.end(), backing->lock) != held.end();
 }

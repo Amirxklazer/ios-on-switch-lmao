@@ -53,13 +53,16 @@ void host_release(const switch_gpu_backing_token *)
 	++hostReleases;
 }
 
-switch_gpu_backing *surface(uint32_t pages)
+uint32_t next_surface_id = 1;
+
+switch_gpu_backing *surface(uint32_t pages, bool shared = true)
 {
 	std::vector<uint64_t> list;
 	for (uint32_t i = 0; i < pages; ++i)
 		list.push_back(next_page += 4096);
 	next_page += 1u << 20;
-	return switch_gpu_backing_register(list.data(), pages, 0, nullptr, nullptr);
+	return switch_gpu_backing_register(list.data(), pages, shared ? next_surface_id++ : 0,
+					   nullptr, nullptr);
 }
 
 class SubmitCost : public testing::Test
@@ -322,14 +325,46 @@ TEST_F(SubmitCost, ACpuWriteLockedTextureCostsNoExtraOwnershipLocks)
 		  0);
 	const uint64_t owned = ownership_takes(), own = own_takes();
 	composite();
-	EXPECT_EQ(own_takes() - own, 61u);
-	EXPECT_EQ(ownership_takes() - owned, 61u);
+	EXPECT_EQ(own_takes() - own, 62u);
+	EXPECT_EQ(ownership_takes() - owned, 62u);
 	compositor.fence = frame;
 	EXPECT_EQ(switch_gpu_backing_cpu_release(textures[3], 0, kBytes, SWITCH_GPU_BACKING_WRITE),
 		  0);
 	const uint64_t after = ownership_takes();
 	composite();
 	EXPECT_EQ(ownership_takes() - after, 61u);
+}
+
+TEST_F(SubmitCost, PrivateBackingsBypassPerBackingIOLock)
+{
+	std::vector<switch_gpu_backing *> priv;
+	for (int i = 0; i < 8; ++i)
+		priv.push_back(surface(4, false));
+	std::vector<switch_gpu_backing_use> puses;
+	for (auto *b : priv)
+		puses.push_back({b, SWITCH_GPU_BACKING_WRITE, 0});
+	for (int warm = 0; warm < 2; ++warm) {
+		const auto completion = compositor.token(++frame);
+		switch_gpu_backing_transaction tx = {};
+		ASSERT_EQ(switch_gpu_backing_begin_held(puses.data(), uint32_t(puses.size()),
+							nullptr, 0, nullptr, 0, &completion, &tx),
+			  0);
+		switch_gpu_backing_publish(&tx);
+		switch_gpu_backing_finish(&tx);
+		compositor.fence = frame;
+	}
+	const uint64_t before = ioLockTakes().load();
+	const auto completion = compositor.token(++frame);
+	switch_gpu_backing_transaction tx = {};
+	ASSERT_EQ(switch_gpu_backing_begin_held(puses.data(), uint32_t(puses.size()), nullptr, 0,
+						nullptr, 0, &completion, &tx),
+		  0);
+	switch_gpu_backing_publish(&tx);
+	switch_gpu_backing_finish(&tx);
+	EXPECT_EQ(ioLockTakes().load() - before, 0u);
+	compositor.fence = frame;
+	for (auto *b : priv)
+		switch_gpu_backing_release(b);
 }
 
 TEST_F(SubmitCost, CompletedReadsReplaceInPlaceWithZeroTimelineLocks)

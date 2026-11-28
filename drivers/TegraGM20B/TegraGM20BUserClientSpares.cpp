@@ -296,10 +296,6 @@ void spareWork(thread_call_param_t param, thread_call_param_t)
 {
 	SparePool *p = static_cast<SparePool *>(param);
 	switch_gpu_spare_books &b = p->books;
-	if (!p->recordRead) {
-		p->recordRead = true;
-		sparesSeed(p);
-	}
 	for (;;) {
 		IOLockLock(p->lock);
 		if (memoryPressure()) {
@@ -371,15 +367,11 @@ SparePool *spares()
 		n->call = thread_call_allocate_with_options(spareWork, n, THREAD_CALL_PRIORITY_USER,
 							    THREAD_CALL_OPTIONS_ONCE);
 		n->recycleCall = thread_call_allocate_with_options(
-			spareRecycleWork, n, THREAD_CALL_PRIORITY_USER, THREAD_CALL_OPTIONS_ONCE);
+			spareRecycleWork, n, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
 		n->reclaimCall = thread_call_allocate_with_options(
 			spareReclaimWork, n, THREAD_CALL_PRIORITY_USER, THREAD_CALL_OPTIONS_ONCE);
-		n->recordCall = thread_call_allocate_with_options(
-			spareRecordWork, n, THREAD_CALL_PRIORITY_USER, THREAD_CALL_OPTIONS_ONCE);
 	}
-	if (!n->call || !n->recycleCall || !n->reclaimCall || !n->recordCall) {
-		if (n->recordCall)
-			thread_call_free(n->recordCall);
+	if (!n->call || !n->recycleCall || !n->reclaimCall) {
 		if (n->reclaimCall)
 			thread_call_free(n->reclaimCall);
 		if (n->recycleCall)
@@ -393,7 +385,6 @@ SparePool *spares()
 	}
 	if (!__atomic_compare_exchange_n(&gSpares, &p, n, false, __ATOMIC_ACQ_REL,
 					 __ATOMIC_ACQUIRE)) {
-		thread_call_free(n->recordCall);
 		thread_call_free(n->reclaimCall);
 		thread_call_free(n->recycleCall);
 		thread_call_free(n->call);
@@ -460,10 +451,7 @@ Spare *spareTake(uint64_t bytes, switch_gpu_spare_kind kind, bool critical)
 void sparesPressureLook()
 {
 	SparePool *p = __atomic_load_n(&gSpares, __ATOMIC_ACQUIRE);
-	if (!p)
-		return;
-	thread_call_enter(p->recordCall);
-	if (!memoryPressure())
+	if (!p || !memoryPressure())
 		return;
 	thread_call_enter(p->recycleCall);
 	if (parkedHasAny())

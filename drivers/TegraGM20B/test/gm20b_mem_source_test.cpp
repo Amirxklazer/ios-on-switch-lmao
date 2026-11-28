@@ -69,11 +69,11 @@ TEST(GM20BMemSource, TheRetirementFlushIsDocumentedInTheOrderItIsEmitted)
 	const size_t flush = exec.find("NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY", acquire);
 	const size_t invalidate =
 		exec.find("NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE", acquire);
-	const size_t drain = exec.find("if (tlb) {", acquire);
+	const size_t drain = exec.find("if (tlb_full) {", acquire);
 	ASSERT_NE(invalidate, std::string::npos);
 	EXPECT_LT(flush, invalidate);
 	EXPECT_LT(drain, flush)
-		<< "the WFI and FB_FLUSH ahead of the flush are the TLB change's alone";
+		<< "the WFI and FB_FLUSH ahead of the flush are the unmap TLB change's alone";
 	EXPECT_NE(exec.find("PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_WFI, 0);", drain),
 		  std::string::npos);
 }
@@ -204,7 +204,8 @@ TEST(GM20BMemSource, TheFirstImportOfASurfaceCleanedAtCreationCleansNothing)
 				  "bo->wired->prepare()"));
 	EXPECT_TRUE(import.has(
 		"const bool cleans = tegra_gm20b_import_cleans(covered, creation.held(), "
-		"fresh != 0, gpuWrites != 0); if (cleans) tgm_cpu_clean_pages(bo->pas, "
-		"bo->npages);"));
+		"fresh != 0, gpuWrites != 0); if (cleans) { if (bo->readOnly) "
+		"tgm_cpu_clean_pages(bo->pas, bo->npages); else "
+		"tgm_cpu_clean_inval_pages(bo->pas, bo->npages); }"));
 	EXPECT_EQ(CodeText(unit("TegraGM20BRecord.cpp")).count("__ATOMIC_SEQ_CST"), 2u);
 }

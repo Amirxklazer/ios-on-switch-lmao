@@ -25,28 +25,40 @@ IOReturn AGXDeviceUserClient::takeJob(const TegraGM20BAbiSubmitAddress *in,
 				      uint32_t &channel)
 {
 	const uint64_t entered = statsNowNs();
-	if (in->reserved || in->bytes < sizeof(TegraGM20BAbiJob) ||
+	if (in->reserved > kMaxChannels || in->bytes < sizeof(TegraGM20BAbiJob) ||
 	    in->bytes > SwitchGpuJobRecord::kMaxBytes || !in->address)
 		return switch_gpu_refuse(why, SwitchGpuRefusal::JobRecord, kIOReturnBadArgument,
 					 in->reserved, in->bytes, in->address);
 	TegraGM20BAbiJob header = {};
-	if (copyin(in->address, &header, sizeof(header)) || !header.channel ||
-	    header.channel > kMaxChannels)
-		return switch_gpu_refuse(why, SwitchGpuRefusal::JobHeader, kIOReturnBadArgument,
-					 in->address);
-	channel = header.channel;
-	const uint32_t slot = header.channel - 1;
+	const bool singleCopy = in->reserved != 0u;
+	if (singleCopy) {
+		channel = in->reserved;
+	} else {
+		if (copyin(in->address, &header, sizeof(header)) || !header.channel ||
+		    header.channel > kMaxChannels)
+			return switch_gpu_refuse(why, SwitchGpuRefusal::JobHeader,
+						 kIOReturnBadArgument, in->address);
+		channel = header.channel;
+	}
+	const uint32_t slot = channel - 1;
 	IOLockLock(submitLocks_[slot]);
 	auto &job = channelJobs_[slot];
 	job.phases.start(entered);
 	IOReturn result = switch_gpu_refuse(why, SwitchGpuRefusal::JobScratch, kIOReturnNoMemory);
 	if (reserveJob(job, TegraGM20BMaxJobUses + TegraGM20BMaxJobPushes)) {
 		why = {};
-		const auto record = job.record->stage(
-			header, in->bytes, [&](uint8_t *dst, size_t tail) {
-				return copyin(in->address + sizeof(header), dst, tail) == 0;
-			});
-		const bool parsed = record.valid() && record.job->channel == header.channel;
+		const auto record =
+			singleCopy ? job.record->stageFull(in->bytes,
+							   [&](uint8_t *dst, size_t n) {
+								   return copyin(in->address, dst,
+										 n) == 0;
+							   })
+				   : job.record->stage(
+					     header, in->bytes, [&](uint8_t *dst, size_t tail) {
+						     return copyin(in->address + sizeof(header),
+								   dst, tail) == 0;
+					     });
+		const bool parsed = record.valid() && record.job->channel == channel;
 		result = parsed ? kIOReturnSuccess
 				: switch_gpu_refuse(why, SwitchGpuRefusal::JobParse,
 						    kIOReturnBadArgument, in->bytes,
@@ -71,7 +83,7 @@ IOReturn AGXDeviceUserClient::takeJob(const TegraGM20BAbiSubmitAddress *in,
 		}
 		if (parsed) {
 			const int prepared = job.events->prepare(events_, record.events,
-								 record.releases, header.channel);
+								 record.releases, channel);
 			if (prepared)
 				result = switch_gpu_refuse(why, SwitchGpuRefusal::EventPrepare,
 							   ioreturn(prepared),
@@ -101,16 +113,17 @@ IOReturn AGXDeviceUserClient::takeJob(const TegraGM20BAbiSubmitAddress *in,
 	return result;
 }
 
-SwitchGpuRefusal AGXDeviceUserClient::useRefusal(const Bo *bo, const BindingTable::Entry *binding,
+SwitchGpuRefusal AGXDeviceUserClient::useRefusal(const Bo *bo, switch_gpu_backing *backing,
+						 const BindingTable::Entry *binding,
 						 const TegraGM20BAbiSurfaceUse &use, uint64_t bytes,
 						 uint64_t &offset)
 {
 	if (!bo)
 		return use.access & TegraGM20BSurfaceGpuAddress ? SwitchGpuRefusal::UseNoBinding
 								: SwitchGpuRefusal::UseNoBo;
-	if (!bo->backing)
+	if (!backing)
 		return SwitchGpuRefusal::UseNoBacking;
-	if (switch_gpu_backing_set(bo->backing))
+	if (switch_gpu_backing_set(backing))
 		return SwitchGpuRefusal::UseSetMember;
 	if (bytes && (!binding || !switch_gpu_binding_offset(*binding, use.handle, bytes, offset)))
 		return SwitchGpuRefusal::UseRange;
@@ -184,21 +197,17 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 			return switch_gpu_refuse(why, SwitchGpuRefusal::NoChannel,
 						 kIOReturnBadArgument);
 		const uint32_t roleGen = __atomic_load_n(&tgm_uc::appRoleGen, __ATOMIC_ACQUIRE);
-		if (roleGen != __atomic_load_n(&roleGen_, __ATOMIC_RELAXED) ||
-		    (++job.roleChecks & 63u) == 0u) {
+		if (roleGen != __atomic_load_n(&roleGen_, __ATOMIC_RELAXED)) {
 			const bool background =
 				clientHasPrivilege(current_task(), kIOClientPrivilegeForeground) !=
 				kIOReturnSuccess;
-			if (background != backgroundRole_ ||
-			    roleGen != __atomic_load_n(&roleGen_, __ATOMIC_RELAXED)) {
-				IOLockLock(lock_);
-				__atomic_store_n(&roleGen_, roleGen, __ATOMIC_RELEASE);
-				if (background != backgroundRole_) {
-					backgroundRole_ = background;
-					applyLevel();
-				}
-				IOLockUnlock(lock_);
+			IOLockLock(lock_);
+			__atomic_store_n(&roleGen_, roleGen, __ATOMIC_RELEASE);
+			if (background != backgroundRole_) {
+				backgroundRole_ = background;
+				applyLevel();
 			}
+			IOLockUnlock(lock_);
 		}
 		if (channelLevels_[slot] != level_)
 			syncChannelLevel(slot, chan, false);
@@ -242,8 +251,8 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 
 IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobScratch &job,
 					 TegraGM20BAbiExecReply *out, switch_gpu_resource_set *set,
-					 switch_gpu_sibling_wait *siblings,
-					 uint32_t siblingCount, SwitchGpuRefusalNote &why)
+					 switch_gpu_sibling_wait *siblings, uint32_t siblingCount,
+					 SwitchGpuRefusalNote &why)
 {
 	const TegraGM20BAbiJob &head = *record.job;
 	const uint32_t slot = head.channel - 1, count = head.push_count;
@@ -314,7 +323,6 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	const uint64_t snapBindGen = __atomic_load_n(&bindGen_, __ATOMIC_ACQUIRE);
 	const uint64_t snapBoGen = __atomic_load_n(&boGen_, __ATOMIC_ACQUIRE);
 	const bool sameUses = (head.flags & TegraGM20BJobSameUses) != 0;
-	bool usesHostWritten = false;
 	if (sameUses) {
 		if (!job.useCache.matches(chanUid, snapBindGen, snapBoGen, claim, head.set)) {
 			job.useCache.invalidate();
@@ -323,7 +331,7 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 		}
 		job.useCache.restore(job.uses, useTotal, job.writes, writeCount, job.surfaces,
 				     surfaceCount, job.written, writtenCount, rangedUses,
-				     unlockedWrites, hostWritten);
+				     unlockedWrites);
 		for (uint32_t i = 0; i < writeCount; ++i)
 			scanoutWrites |= switch_gpu_backing_scanned(job.writes[i].backing) != 0;
 	} else {
@@ -344,16 +352,17 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 					  : nullptr;
 			const Bo *bo =
 				addressed ? (binding ? binding->bo : nullptr) : findBo(use.handle);
+			switch_gpu_backing *backing =
+				bo ? __atomic_load_n(&bo->backing, __ATOMIC_ACQUIRE) : nullptr;
 			uint64_t offset = 0;
 			if (const SwitchGpuRefusal refused =
-				    useRefusal(bo, binding, use, bytes, offset);
+				    useRefusal(bo, backing, binding, use, bytes, offset);
 			    refused != SwitchGpuRefusal::None)
 				return refuseWrites(switch_gpu_refuse(
 					why, refused, kIOReturnBadArgument, i, use.handle,
 					refused == SwitchGpuRefusal::UseReadOnly ? use.access
 										 : bytes));
-			usesHostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;
-			hostWritten |= usesHostWritten;
+			hostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;
 			const uint32_t access = use.access & kUseAccess;
 			if (bo->nativeView) {
 				++nativeReads;
@@ -378,19 +387,19 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 				}
 				continue;
 			}
-			job.uses[useTotal++] = {bo->backing,
+			job.uses[useTotal++] = {backing,
 						access | switch_gpu_claim_use(claim, access), 0};
 			if (access & TegraGM20BSurfaceWrite) {
-				job.writes[writeCount++] = {bo->backing,
+				job.writes[writeCount++] = {backing,
 							    bo->representation ? 0 : offset,
 							    bo->representation ? 0 : bytes};
 				unlockedWrites |= bo->unlockedReads;
-				scanoutWrites |= switch_gpu_backing_scanned(bo->backing) != 0;
+				scanoutWrites |= switch_gpu_backing_scanned(backing) != 0;
 				job.written[writtenCount++] = bo->coh;
 			}
 			if (bo->representation)
 				job.surfaces[surfaceCount++] = {
-					bo->backing,
+					backing,
 					bo->surface,
 					bo->representation,
 					&const_cast<Bo *>(bo)->representationValue,
@@ -410,8 +419,7 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	if (!sameUses && !nativeReads) {
 		job.useCache.save(chanUid, snapBindGen, snapBoGen, claim, head.set, job.uses,
 				  useTotal, job.writes, writeCount, job.surfaces, surfaceCount,
-				  job.written, writtenCount, rangedUses, unlockedWrites,
-				  usesHostWritten);
+				  job.written, writtenCount, rangedUses, unlockedWrites);
 #if TGM_STATS || SWITCH_GPU_PATH_STATS
 		job.useCache.named = head.shared_count;
 #endif

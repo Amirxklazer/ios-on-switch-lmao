@@ -173,7 +173,8 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 			switch_gpu_backing_cache(backing->pages->addresses, backing->pages->count,
 						 0, uint64_t(backing->pages->count) << 12,
 						 SWITCH_GPU_CACHE_CLEAN);
-			backing->dirty &= ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY);
+			__atomic_fetch_and(&backing->dirty, ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY),
+					   __ATOMIC_RELEASE);
 			backing->initial_clean = true;
 		}
 		switch_gpu_backing_cpu_owners_add(backing->cpu_readers, 1);

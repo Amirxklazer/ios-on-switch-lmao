@@ -19,6 +19,35 @@ void tgm_cpu_clean_pages(const uint64_t *, uint32_t)
 {
 }
 
+void tgm_cpu_inval_pages(const uint64_t *, uint32_t)
+{
+}
+
+void tgm_cpu_clean_inval_pages(const uint64_t *, uint32_t)
+{
+}
+
+void tgm_cpu_disconnect_pages(const uint64_t *, uint32_t)
+{
+}
+
+void tgm_tiled_mark_pages(const uint64_t *, uint32_t)
+{
+}
+
+void tgm_tiled_unmark_pages(const uint64_t *, uint32_t)
+{
+}
+
+int tgm_cpu_view_at(void *, uint64_t, uint64_t, struct tgm_cpu_view *, int *)
+{
+	return -1;
+}
+
+void tgm_cpu_view_protect_ro(const struct tgm_cpu_view *)
+{
+}
+
 int tgm_writer_done(uint32_t, uint32_t)
 {
 	return 1;

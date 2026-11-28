@@ -415,9 +415,8 @@ void tgm_get_info(struct tgm_info *info)
 	info->comptag_lines = tgm_gpu.device->ltc->num_tags;
 }
 
-/* Global, first fit, never removed, as nvgpu's ZBC_SET_TABLE and nvkm's FERMI_A_ZBC_* keep entries; GR and LTC init write
- * them all again after power-off. */
-int tgm_zbc_add(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4])
+int tgm_zbc_add_ex(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4],
+		   int critical, int32_t owner_pid)
 {
 	/* gf100_fermi_mthd_zbc_color's formats */
 	static const u8 color_formats[] = {0x01, 0x02, 0x04, 0x08, 0x0c, 0x10, 0x14,
@@ -432,13 +431,29 @@ int tgm_zbc_add(int depth, uint32_t format, const uint32_t ds[4], const uint32_t
 	gr = gf100_gr(tgm_gpu.device->gr);
 	tgm_gpu_lock();
 	if (depth && format == FERMI_A_ZBC_DEPTH_V0_FMT_FP32)
-		ret = gf100_gr_zbc_depth_get(gr, format, ds[0], l2[0]);
+		ret = gf100_gr_zbc_depth_get_ex(gr, format, ds[0], l2[0], critical != 0, owner_pid);
 	for (i = 0; !depth && i < ARRAY_SIZE(color_formats); i++) {
 		if (format == color_formats[i])
-			ret = gf100_gr_zbc_color_get(gr, format, ds, l2);
+			ret = gf100_gr_zbc_color_get_ex(gr, format, ds, l2, critical != 0,
+							owner_pid);
 	}
 	mutex_unlock(&tgm_gpu.lock);
 	return ret;
+}
+
+int tgm_zbc_add(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4])
+{
+	return tgm_zbc_add_ex(depth, format, ds, l2, 0, 0);
+}
+
+void tgm_zbc_release_owner(int32_t owner_pid)
+{
+	if (owner_pid <= 0 || tgm_gpu.stage < 2 || !tgm_gpu.device || !tgm_gpu.device->gr ||
+	    !tgm_gpu.device->ltc || !tgm_gpu.device->ltc->num_tags)
+		return;
+	mutex_lock(&tgm_gpu.lock);
+	gf100_gr_zbc_release_owner(gf100_gr(tgm_gpu.device->gr), owner_pid);
+	mutex_unlock(&tgm_gpu.lock);
 }
 
 #if TGM_DEBUG_PROBES

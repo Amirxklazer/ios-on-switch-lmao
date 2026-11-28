@@ -23,6 +23,7 @@
 #include "../SwitchGpuNonstall.h"
 #include "../SwitchGpuOrdered.h"
 #include "../SwitchGpuWakeWord.h"
+#include "../TegraGM20BGpu.h"
 #include "../../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../../kits/SwitchDMA/SwitchDMABuffer.h"
 #include "../../../kits/SwitchDMA/SwitchHwPage.h"
@@ -206,7 +207,7 @@ constexpr uint32_t kStorm = 1000;          // consecutive interrupts nvkm did no
 volatile uint32_t gIrqRuns;
 switch_gpu_wake_word gWake;
 void wakeAfterPass();
-#if DEVELOPMENT || DEBUG
+#if TGM_STATS
 uint64_t gIrqPasses[2];  // by line: stall, nonstall
 uint64_t gJobPasses
 	[2];  // by line, the passes that found a channel's fence moved: the work loop thread's alone
@@ -271,7 +272,7 @@ void gpuInterrupt(OSObject *, IOInterruptEventSource *source, int)
 	// the work loop's runs never overlap: its counts are a load and a store
 	__atomic_store_n(&gIrqRuns, __atomic_load_n(&gIrqRuns, __ATOMIC_RELAXED) + 1,
 			 __ATOMIC_RELAXED);
-#if DEVELOPMENT || DEBUG
+#if TGM_STATS
 	uint64_t &passes = gIrqPasses[source == gIrqSources[1]];
 	__atomic_store_n(&passes, __atomic_load_n(&passes, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
 	const unsigned cpu = static_cast<unsigned>(cpu_number()) % 4;
@@ -288,7 +289,7 @@ void gpuInterrupt(OSObject *, IOInterruptEventSource *source, int)
 	const int handled = line ? switch_gpu_nonstall_ack(gPmc) : nvxnu_poll_irqs();
 	const unsigned moved = tgm_chans_completed();
 	__atomic_store_n(&gIrqThread, static_cast<thread_t>(nullptr), __ATOMIC_RELAXED);
-#if DEVELOPMENT || DEBUG
+#if TGM_STATS
 	if (moved)
 		__atomic_store_n(&gJobPasses[line],
 				 __atomic_load_n(&gJobPasses[line], __ATOMIC_RELAXED) + 1,
@@ -319,7 +320,7 @@ void gpuInterrupt(OSObject *, IOInterruptEventSource *source, int)
 // NOLINTNEXTLINE(misc-const-correctness): IOFilterInterruptEventSource::Filter's signature
 bool gpuFilter(OSObject *, IOFilterInterruptEventSource *)
 {
-#if DEVELOPMENT || DEBUG
+#if TGM_STATS
 	const unsigned cpu = static_cast<unsigned>(cpu_number()) % 4;
 	__atomic_store_n(&gFilterCpus[cpu],
 			 __atomic_load_n(&gFilterCpus[cpu], __ATOMIC_RELAXED) + 1,
@@ -396,7 +397,7 @@ uint32_t globalSeq()
 
 void wakeGlobal()
 {
-#if DEVELOPMENT || DEBUG
+#if TGM_STATS
 	__atomic_fetch_add(&gGlobalWakeups, 1, __ATOMIC_RELAXED);
 #endif
 	thread_wakeup(reinterpret_cast<event_t>(&gWake.pass));
@@ -454,7 +455,7 @@ extern "C" void nvxnu_kdebug(nvxnu_u32 code, nvxnu_u64 a, nvxnu_u64 b, nvxnu_u64
 
 extern "C" void nvxnu_irq_passes(nvxnu_u64 *stall, nvxnu_u64 *nonstall)
 {
-#if DEVELOPMENT || DEBUG
+#if TGM_STATS
 	*stall = __atomic_load_n(&gIrqPasses[0], __ATOMIC_RELAXED);
 	*nonstall = __atomic_load_n(&gIrqPasses[1], __ATOMIC_RELAXED);
 #else
@@ -462,24 +463,32 @@ extern "C" void nvxnu_irq_passes(nvxnu_u64 *stall, nvxnu_u64 *nonstall)
 #endif
 }
 
-#if DEVELOPMENT || DEBUG
 extern "C" void nvxnu_irq_job_passes(nvxnu_u64 *stall, nvxnu_u64 *nonstall)
 {
+#if TGM_STATS
 	*stall = __atomic_load_n(&gJobPasses[0], __ATOMIC_RELAXED);
 	*nonstall = __atomic_load_n(&gJobPasses[1], __ATOMIC_RELAXED);
-}
+#else
+	*stall = *nonstall = 0;
 #endif
+}
 
-#if DEVELOPMENT || DEBUG
 extern "C" void nvxnu_irq_cpus(nvxnu_u64 passes[4], nvxnu_u64 filters[4], nvxnu_u64 *global_wakeups)
 {
+#if TGM_STATS
 	for (int cpu = 0; cpu < 4; cpu++) {
 		passes[cpu] = __atomic_load_n(&gIrqCpus[cpu], __ATOMIC_RELAXED);
 		filters[cpu] = __atomic_load_n(&gFilterCpus[cpu], __ATOMIC_RELAXED);
 	}
 	*global_wakeups = __atomic_load_n(&gGlobalWakeups, __ATOMIC_RELAXED);
-}
+#else
+	for (int cpu = 0; cpu < 4; cpu++) {
+		passes[cpu] = 0;
+		filters[cpu] = 0;
+	}
+	*global_wakeups = 0;
 #endif
+}
 
 extern "C" nvxnu_u32 nvxnu_wake_seq(void)
 {
@@ -646,6 +655,11 @@ extern "C" void nvxnu_dcache_clean(const void *va, nvxnu_u64 size)
 	switch_dcache_clean(va, size);
 }
 
+extern "C" void nvxnu_dcache_inval(const void *va, nvxnu_u64 size)
+{
+	switch_dcache_invalidate(va, size);
+}
+
 extern "C" void nvxnu_dcache_clean_inval(const void *va, nvxnu_u64 size)
 {
 	switch_dcache_clean_invalidate(va, size);
@@ -660,10 +674,42 @@ extern "C" void nvxnu_dcache_clean_inval_pa(nvxnu_u64 pa, nvxnu_u64 size)
 	}
 }
 
+extern "C" void nvxnu_dcache_clean_pages(const nvxnu_u64 *pas, nvxnu_u32 count)
+{
+	switch_dcache_hw_pages(SWITCH_DCACHE_CLEAN, pas, count);
+	switch_dcache_sync();
+}
+
+extern "C" void nvxnu_dcache_inval_pages(const nvxnu_u64 *pas, nvxnu_u32 count)
+{
+	switch_dcache_hw_pages(SWITCH_DCACHE_INVALIDATE, pas, count);
+	switch_dcache_sync();
+}
+
 // One barrier for the whole list: a pair per page is ~1800 barriers for a 3.6 MB import.
 extern "C" void nvxnu_dcache_clean_inval_pages(const nvxnu_u64 *pas, nvxnu_u32 count)
 {
 	switch_dcache_hw_pages(SWITCH_DCACHE_CLEAN_INVALIDATE, pas, count);
+	switch_dcache_sync();
+}
+
+extern "C" void nvxnu_dcache_clean_pages_lines(const nvxnu_u64 *pas, nvxnu_u32 count)
+{
+	switch_dcache_hw_pages(SWITCH_DCACHE_CLEAN, pas, count);
+}
+
+extern "C" void nvxnu_dcache_inval_pages_lines(const nvxnu_u64 *pas, nvxnu_u32 count)
+{
+	switch_dcache_hw_pages(SWITCH_DCACHE_INVALIDATE, pas, count);
+}
+
+extern "C" void nvxnu_dcache_clean_inval_pages_lines(const nvxnu_u64 *pas, nvxnu_u32 count)
+{
+	switch_dcache_hw_pages(SWITCH_DCACHE_CLEAN_INVALIDATE, pas, count);
+}
+
+extern "C" void nvxnu_dcache_sync(void)
+{
 	switch_dcache_sync();
 }
 

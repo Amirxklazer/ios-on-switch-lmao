@@ -101,12 +101,10 @@ bool resolveJob(CountingTables &tables, SwitchGpuUseCache<HostMemory> &cache, ui
 		}
 		cache.restore(out.uses.data(), out.useTotal, out.writes.data(), out.writeCount,
 			      out.surfaces.data(), out.surfaceCount, out.written.data(),
-			      out.writtenCount, out.rangedUses, out.unlockedWrites,
-			      out.hostWritten);
+			      out.writtenCount, out.rangedUses, out.unlockedWrites);
 		return true;
 	}
 	cache.invalidate();
-	bool usesHostWritten = false;
 	for (const auto &use : input) {
 		const bool addressed = (use.access & TegraGM20BSurfaceGpuAddress) != 0;
 		const uint64_t bytes = (use.access & TegraGM20BSurfaceRange) ? use.reserved : 0;
@@ -121,8 +119,7 @@ bool resolveJob(CountingTables &tables, SwitchGpuUseCache<HostMemory> &cache, ui
 		if (bytes &&
 		    (!binding || !switch_gpu_binding_offset(*binding, use.handle, bytes, offset)))
 			return false;
-		usesHostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;
-		out.hostWritten |= usesHostWritten;
+		out.hostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;
 		const uint32_t access =
 			use.access & (TegraGM20BSurfaceRead | TegraGM20BSurfaceWrite);
 		out.uses[out.useTotal++] = {bo->backing, access | claim, 0};
@@ -148,8 +145,7 @@ bool resolveJob(CountingTables &tables, SwitchGpuUseCache<HostMemory> &cache, ui
 	}
 	cache.save(chanUid, snapBind, snapBo, claim, setId, out.uses.data(), out.useTotal,
 		   out.writes.data(), out.writeCount, out.surfaces.data(), out.surfaceCount,
-		   out.written.data(), out.writtenCount, out.rangedUses, out.unlockedWrites,
-		   usesHostWritten);
+		   out.written.data(), out.writtenCount, out.rangedUses, out.unlockedWrites);
 	return true;
 }
 }  // namespace
@@ -218,7 +214,7 @@ TEST(SwitchGpuUseCache, SecondJobWithSameUsesDoesZeroLookupsAndSurvivesInPlaceMu
 	EXPECT_EQ(second.writtenCount, 2u);
 	EXPECT_EQ(second.rangedUses, 1u);
 	EXPECT_TRUE(second.unlockedWrites);
-	EXPECT_TRUE(second.hostWritten);
+	EXPECT_FALSE(second.hostWritten);
 	EXPECT_EQ(second.uses[0].backing, bos[0].backing);
 	EXPECT_EQ(second.uses[0].reserved, 0u);
 	EXPECT_EQ(second.writes[0].offset, 0x2000u);
@@ -290,8 +286,11 @@ TEST(SwitchGpuUseCacheSource, SubmitJobChecksGenerationsAndRecomputesScanoutWrit
 			    .has("bumpBoGen();"));
 	EXPECT_TRUE(Block(SourceText("../TegraGM20BUserClientPark.cpp"),
 			  "IOReturn AGXDeviceUserClient::boPark(")
-			    .before("bo->backing = nullptr;", "bumpBoGen();"));
+			    .before("__atomic_store_n(&bo->backing, nullptr, __ATOMIC_RELEASE);",
+				    "bumpBoGen();"));
 	EXPECT_TRUE(Block(SourceText("../TegraGM20BUserClientPark.cpp"),
 			  "IOReturn AGXDeviceUserClient::boUnpark(")
-			    .before("still->backing = still->parkedBacking;", "bumpBoGen();"));
+			    .before("__atomic_store_n(&still->backing, still->parkedBacking, "
+				    "__ATOMIC_RELEASE);",
+				    "bumpBoGen();"));
 }

@@ -179,6 +179,9 @@ struct tgm_vm {
 	u32 bind_target;
 	/* Cached PDB_ONE MEM_OP_C/D pair for per-VM GMMU TLB invalidation (0 when unset). */
 	u32 tlb_mem_op_c, tlb_mem_op_d;
+	/* Cached 0x100cb8 PDB address + target for CPU-side PDB_ONLY MMU TLB invalidation. */
+	u32 pd_inval_addr;
+	u32 raw_l2_writable;
 };
 
 struct switch_gpu_memory_view {
@@ -651,6 +654,7 @@ extern struct fences_state tgm_fence_pages;
 /* gpu_anchor.c: the clock anchor of a power-up (after its timer init), and a fence page's copy of them all */
 void tgm_clock_anchor_publish(struct nvkm_device *device);
 void tgm_clock_anchors_fill(u32 page);
+u64 tgm_clock_ptimer_now(void);
 extern u64 tgm_fences_pas[];
 extern struct tgm_mem *tgm_fences_mem;
 int tgm_fences_map(struct tgm_vm *vm);

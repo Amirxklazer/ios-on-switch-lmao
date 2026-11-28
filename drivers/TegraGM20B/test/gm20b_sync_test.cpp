@@ -7,8 +7,10 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 #include "drivers/TegraGM20B/test/gm20b_sync_stubs.h"
 
 struct fences_state tgm_fence_pages;
@@ -163,11 +165,43 @@ void nvxnu_wake_due(u32, const char *, u32)
 	ADD_FAILURE() << "a sync's wake was due";
 }
 
+void nvxnu_dcache_clean(const void *, u64)
+{
+}
+
+void nvxnu_dcache_inval(const void *, u64)
+{
+}
+
 void nvxnu_dcache_clean_inval(const void *, u64)
 {
 }
 
+void nvxnu_dcache_clean_pages(const u64 *, u32)
+{
+}
+
+void nvxnu_dcache_inval_pages(const u64 *, u32)
+{
+}
+
 void nvxnu_dcache_clean_inval_pages(const u64 *, u32)
+{
+}
+
+void nvxnu_dcache_clean_pages_lines(const u64 *, u32)
+{
+}
+
+void nvxnu_dcache_inval_pages_lines(const u64 *, u32)
+{
+}
+
+void nvxnu_dcache_clean_inval_pages_lines(const u64 *, u32)
+{
+}
+
+void nvxnu_dcache_sync(void)
 {
 }
 
@@ -257,12 +291,31 @@ TEST_F(Sync, NoChannelMeansNoWaitAndNoAllocation)
 	EXPECT_EQ(allocations.load(), 0);
 }
 
+TEST_F(Sync, UpTo32ChannelsWaitWithZeroHeapAllocations)
+{
+	std::vector<std::unique_ptr<Channel>> chans;
+	for (u64 i = 1; i <= 32; ++i) {
+		chans.push_back(std::make_unique<Channel>(i));
+		chans.back()->submit();
+	}
+	auto sync = syncInBackground();
+	std::this_thread::sleep_for(20ms);
+	for (auto &c : chans)
+		c->complete(1);
+	EXPECT_EQ(sync.get(), 0);
+	EXPECT_EQ(allocations.load(), 0);
+}
+
 TEST_F(Sync, ASnapshotThatCannotBeAllocatedFailsThatSyncWithOneLine)
 {
-	Channel a(3);
-	a.submit();
+	std::vector<std::unique_ptr<Channel>> chans;
+	for (u64 i = 100; i < 133; ++i) {
+		chans.push_back(std::make_unique<Channel>(i));
+		chans.back()->submit();
+	}
 	failAllocations = 1;
 	EXPECT_EQ(tegra_gm20b_sync_for_cpu(nullptr, 0, 1000000), -ENOMEM);
 	EXPECT_EQ(logs.load(), 1);
-	a.complete(1);
+	for (auto &c : chans)
+		c->complete(1);
 }

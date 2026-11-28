@@ -13,6 +13,7 @@ struct switch_gpu_resource_set {
 		uint32_t seq;
 		switch_gpu_backing_token job;
 	} slots[SWITCH_GPU_SET_SLOTS];
+
 	uint8_t slot_inside[SWITCH_GPU_SET_SLOTS];
 
 	switch_gpu_set_member *members;
@@ -86,10 +87,10 @@ void leave(switch_gpu_backing *backing, const switch_gpu_resource_set *set)
 
 bool any_inside(const switch_gpu_resource_set *set)
 {
-	if (__atomic_load_n(&set->inside, __ATOMIC_ACQUIRE))
+	if (__atomic_load_n(&set->inside, __ATOMIC_SEQ_CST))
 		return true;
 	for (uint32_t slot = 0; slot < SWITCH_GPU_SET_SLOTS; ++slot)
-		if (__atomic_load_n(&set->slot_inside[slot], __ATOMIC_ACQUIRE))
+		if (__atomic_load_n(&set->slot_inside[slot], __ATOMIC_SEQ_CST))
 			return true;
 	return false;
 }
@@ -99,8 +100,7 @@ void wait_inside(switch_gpu_resource_set *set)
 	if (!any_inside(set))
 		return;
 	IOLockLock(set->lock);
-	__atomic_store_n(&set->waiting, set->waiting + 1u, __ATOMIC_RELEASE);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	__atomic_store_n(&set->waiting, set->waiting + 1u, __ATOMIC_SEQ_CST);
 	while (any_inside(set))
 		IOLockSleep(set->lock, &set->inside, THREAD_UNINT);
 	__atomic_store_n(&set->waiting, set->waiting - 1u, __ATOMIC_RELAXED);
@@ -227,7 +227,8 @@ extern "C" int switch_gpu_set_attach(switch_gpu_resource_set *set,
 		const bool claimed = switch_gpu_backing_enter(backing);
 		if (backing->set && backing->set != set) {
 			result = -16;
-		} else if (backing->shared || backing->surface_id || backing->cpu_reached) {
+		} else if (backing->shared || backing->surface_id || backing->cpu_readers ||
+			   backing->cpu_writers) {
 			result = -22;
 		} else if (!backing->set) {
 			backing->set = set;
@@ -316,9 +317,8 @@ extern "C" int switch_gpu_set_enter_slot(switch_gpu_resource_set *set, uint32_t 
 		return switch_gpu_set_enter(set, generation);
 	if (!generation || __atomic_load_n(&set->generation, __ATOMIC_RELAXED) != generation)
 		return 0;
-	__atomic_store_n(&set->slot_inside[slot], 1u, __ATOMIC_RELEASE);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	if (__atomic_load_n(&set->generation, __ATOMIC_ACQUIRE) == generation)
+	__atomic_store_n(&set->slot_inside[slot], 1u, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&set->generation, __ATOMIC_SEQ_CST) == generation)
 		return 1;
 	switch_gpu_set_leave_slot(set, slot);
 	return 0;
@@ -330,9 +330,8 @@ extern "C" void switch_gpu_set_leave_slot(switch_gpu_resource_set *set, uint32_t
 		switch_gpu_set_leave(set);
 		return;
 	}
-	__atomic_store_n(&set->slot_inside[slot], 0u, __ATOMIC_RELEASE);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	if (!__atomic_load_n(&set->waiting, __ATOMIC_RELAXED) || any_inside(set))
+	__atomic_store_n(&set->slot_inside[slot], 0u, __ATOMIC_SEQ_CST);
+	if (!__atomic_load_n(&set->waiting, __ATOMIC_SEQ_CST) || any_inside(set))
 		return;
 	IOLockLock(set->lock);
 	IOLockWakeup(set->lock, &set->inside, false);
@@ -420,7 +419,6 @@ extern "C" void switch_gpu_backing_member_cpu(switch_gpu_backing *backing)
 	if (!backing)
 		return;
 	const bool claimed = switch_gpu_backing_enter(backing);
-	backing->cpu_reached = true;
 	const bool member = backing->set != nullptr;
 	switch_gpu_backing_leave(backing, claimed);
 	if (member)

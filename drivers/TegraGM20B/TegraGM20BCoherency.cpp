@@ -37,6 +37,21 @@
 #include "SwitchGpuPathStats.h"
 #include "../TegraDisplayFlip/TegraScanoutCopy.h"
 
+constexpr uint32_t kInlineWriters = 8;
+
+struct WriterChunk {
+	WriterChunk *next;
+	uint64_t slots[kInlineWriters];
+};
+
+struct TiledPageNode {
+	TiledPageNode *next;
+	TiledPageNode **pprev;
+	uint64_t pa;
+	struct tgm_coh *coh;
+	uint32_t index;
+};
+
 struct tgm_coh {
 	tgm_coh *next;    // first-page chain
 	tgm_coh *idNext;  // surface-ID chain, while surfaceId != 0
@@ -57,6 +72,9 @@ struct tgm_coh {
 	IOLock *lock;   // pas, npages: the cache ops and a larger import's list
 	uint64_t *pas;  // the largest page list imported for it
 	uint32_t npages;
+	TiledPageNode *tiledNodes;  // registry lock: O(1) PA lookup nodes while tiled
+	uint32_t tiledNodeCount;
+	bool tiledUnindexed;
 	int writable;      // some import lets the GPU write it
 	int gpuWrites;     // atomic: an import or a SurfaceWrites said the GPU may write it
 	int cleaned;       // atomic: an import of it finished its own clean
@@ -66,9 +84,9 @@ struct tgm_coh {
 	tgm_tiled *tiled;
 	uint32_t
 		cpuLocks;  // atomic: CPU locks held now (a surface is not made block-linear under one)
-	uint64_t writers
-		[TGM_COH_WRITERS];  // atomic: marking submissions, channel uid << 32 | seqno (0: free slot)
-	int writersLost;  // atomic: one found no slot: a lock waits for every channel's submitted work
+	uint64_t writers[kInlineWriters];  // atomic: channel uid << 32 | seqno (0: free slot)
+	WriterChunk *overflowWriters;      // atomic lock-free list when >kInlineWriters active
+	int writersLost;                   // atomic: OOM fallback only
 	int compressible;
 	uint32_t pendingKind;
 };
@@ -76,15 +94,47 @@ struct tgm_coh {
 namespace
 {
 constexpr uint32_t kBuckets = 256;
+constexpr uint32_t kTiledPageBuckets = 2048;
 constexpr uint32_t kTrapLock = 2, kTrapUnlock = 3, kLockReadOnly = 0x1, kLockAvoidSync = 0x2;
 constexpr uint32_t kBatch = 4;
 
 IOLock *gRegistryLock;
 tgm_coh *gByPage[kBuckets], *gById[kBuckets];
+TiledPageNode *gTiledPages[kTiledPageBuckets];
+uint32_t gTiledUnindexed;
 uint32_t gWithId;  // atomic: entries reachable by surface ID; 0 lets every trap return at once
 uint32_t
 	gDeferred;  // atomic: entries deferred on their records; 0 lets every import and engine go on at once
 int gExternalScanout;
+
+uint32_t tiledPageBucket(uint64_t pa)
+{
+	return static_cast<uint32_t>((pa >> 12) ^ (pa >> 23)) & (kTiledPageBuckets - 1);
+}
+
+void tiledIndexRemoveLocked(tgm_coh *c, TiledPageNode **oldNodes, uint32_t *oldCount)
+{
+	*oldNodes = c->tiledNodes;
+	*oldCount = c->tiledNodeCount;
+	if (c->tiledNodes) {
+		for (uint32_t i = 0; i < c->tiledNodeCount; ++i) {
+			TiledPageNode *n = &c->tiledNodes[i];
+			if (n->pprev) {
+				*n->pprev = n->next;
+				if (n->next)
+					n->next->pprev = n->pprev;
+				n->next = nullptr;
+				n->pprev = nullptr;
+			}
+		}
+		__atomic_store_n(&c->tiledNodes, nullptr, __ATOMIC_RELEASE);
+		c->tiledNodeCount = 0;
+	}
+	if (c->tiledUnindexed) {
+		__atomic_store_n(&c->tiledUnindexed, false, __ATOMIC_RELEASE);
+		--gTiledUnindexed;
+	}
+}
 
 #if TGM_STATS
 struct {
@@ -124,12 +174,17 @@ void idUnlink(const tgm_coh *c)
 
 void entryFree(tgm_coh *c)
 {
+	tgm_coh_tiled_index_remove(c);
 	if (c->tiled && c->tiled->tiled)
 		tgm_tiled_unmark_pages(c->pas, c->npages);
 	switch_gpu_backing_release(c->backing);
 	if (c->releaseSurface)
 		c->releaseSurface(c->surface);
 	tgm_tiled_free(c->tiled);
+	while (WriterChunk *chunk = c->overflowWriters) {
+		c->overflowWriters = chunk->next;
+		IODelete(chunk, WriterChunk, 1);
+	}
 	IOLockFree(c->lock);
 	IODelete(c->pas, uint64_t, c->npages);
 	IODelete(c, tgm_coh, 1);
@@ -189,7 +244,8 @@ void drop(tgm_coh *const *cs, uint32_t n)
 		}
 		if (c->refs == 1 && tiledNow(c)) {
 			const tgm_tiled *t = __atomic_load_n(&c->tiled, __ATOMIC_ACQUIRE);
-			if ((!t || !__atomic_load_n(&t->unlockedViews, __ATOMIC_ACQUIRE)) &&
+			if ((!t || (!__atomic_load_n(&t->unlockedViews, __ATOMIC_ACQUIRE) &&
+				    !__atomic_load_n(&t->untileRequested, __ATOMIC_ACQUIRE))) &&
 			    defer(c, &surfaces[ndeferred], &releases[ndeferred]))
 				ndeferred++;
 			else
@@ -218,10 +274,13 @@ void drop(tgm_coh *const *cs, uint32_t n)
 	}
 }
 
-uint64_t maintain(const tgm_coh *c)
+uint64_t maintain(const tgm_coh *c, bool unlock)
 {
 	IOLockLock(c->lock);
-	tgm_cpu_clean_pages(c->pas, c->npages);
+	if (unlock)
+		tgm_cpu_clean_pages(c->pas, c->npages);
+	else
+		tgm_cpu_inval_pages(c->pas, c->npages);
 	const uint64_t bytes = static_cast<uint64_t>(c->npages) << 12;
 	IOLockUnlock(c->lock);
 	return bytes;
@@ -273,10 +332,10 @@ void surfaceTrapped(uint32_t surfaceId, bool unlock, bool readOnly)
 			auto *backing = switch_gpu_backing_find_pa(found[i]->pa);
 			if (maintained && !backing) {
 #if TGM_STATS
-				bytes += maintain(found[i]);
+				bytes += maintain(found[i], unlock);
 				done++;
 #else
-				(void)maintain(found[i]);
+				(void)maintain(found[i], unlock);
 #endif
 			}
 			if (backing)
@@ -298,9 +357,15 @@ void adopt(tgm_coh *c, const uint64_t *pas, uint32_t npages)
 	if (!copy)
 		return;
 	memcpy(copy, pas, static_cast<size_t>(npages) * sizeof(uint64_t));
+	const bool indexed = __atomic_load_n(&c->tiledNodes, __ATOMIC_ACQUIRE) != nullptr ||
+			     __atomic_load_n(&c->tiledUnindexed, __ATOMIC_ACQUIRE);
+	if (indexed)
+		tgm_coh_tiled_index_remove(c);
 	IODelete(c->pas, uint64_t, c->npages);
 	c->pas = copy;
 	c->npages = npages;
+	if (indexed)
+		tgm_coh_tiled_index_add(c);
 }
 
 tgm_coh *entryNew(uint64_t pa, const uint64_t *pas, uint32_t npages)
@@ -457,13 +522,9 @@ extern "C" void tgm_coherency_put(struct tgm_coh *c)
 	drop(&c, 1);
 }
 
-// One submission of channel `uid` that may write the surface, into `slots`: a later one of the same channel takes its
-// slot. False: no slot left for it.
-// NOLINTNEXTLINE(readability-non-const-parameter): the compare-and-swap below writes through slots
-static bool noteWriter(uint64_t *slots, uint32_t uid, uint32_t seqno)
+static bool matchWriterSlots(uint64_t *slots, uint32_t uid, uint32_t seqno, uint64_t mine)
 {
-	const uint64_t mine = static_cast<uint64_t>(uid) << 32 | seqno;
-	for (uint32_t i = 0; i < TGM_COH_WRITERS; i++) {
+	for (uint32_t i = 0; i < kInlineWriters; i++) {
 		uint64_t seen = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
 		while (seen && static_cast<uint32_t>(seen >> 32) == uid) {
 			if (static_cast<int32_t>(seqno - static_cast<uint32_t>(seen)) <= 0 ||
@@ -472,14 +533,23 @@ static bool noteWriter(uint64_t *slots, uint32_t uid, uint32_t seqno)
 				return true;
 		}
 	}
-	for (uint32_t i = 0; i < TGM_COH_WRITERS; i++) {
+	return false;
+}
+
+static bool claimFreeWriterSlots(uint64_t *slots, uint64_t mine)
+{
+	for (uint32_t i = 0; i < kInlineWriters; i++) {
 		uint64_t free = 0;
 		if (__atomic_compare_exchange_n(&slots[i], &free, mine, false, __ATOMIC_ACQ_REL,
 						__ATOMIC_RELAXED))
 			return true;
 	}
-	// Slots are freed only by a CPU lock, and a surface the CPU never locks keeps every channel that ever wrote it.
-	for (uint32_t i = 0; i < TGM_COH_WRITERS; i++) {
+	return false;
+}
+
+static bool reclaimDoneWriterSlots(uint64_t *slots, uint64_t mine)
+{
+	for (uint32_t i = 0; i < kInlineWriters; i++) {
 		uint64_t seen = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
 		if (seen &&
 		    tgm_writer_done(static_cast<uint32_t>(seen >> 32),
@@ -491,9 +561,44 @@ static bool noteWriter(uint64_t *slots, uint32_t uid, uint32_t seqno)
 	return false;
 }
 
+static bool noteWriter(tgm_coh *c, uint32_t uid, uint32_t seqno)
+{
+	const uint64_t mine = static_cast<uint64_t>(uid) << 32 | seqno;
+	WriterChunk *head = __atomic_load_n(&c->overflowWriters, __ATOMIC_ACQUIRE);
+	if (matchWriterSlots(c->writers, uid, seqno, mine))
+		return true;
+	for (WriterChunk *ch = head; ch; ch = ch->next) {
+		if (matchWriterSlots(ch->slots, uid, seqno, mine))
+			return true;
+	}
+	if (claimFreeWriterSlots(c->writers, mine))
+		return true;
+	for (WriterChunk *ch = head; ch; ch = ch->next) {
+		if (claimFreeWriterSlots(ch->slots, mine))
+			return true;
+	}
+	if (reclaimDoneWriterSlots(c->writers, mine))
+		return true;
+	for (WriterChunk *ch = head; ch; ch = ch->next) {
+		if (reclaimDoneWriterSlots(ch->slots, mine))
+			return true;
+	}
+	WriterChunk *added = IONew(WriterChunk, 1);
+	if (!added)
+		return false;
+	bzero(added, sizeof(*added));
+	added->slots[0] = mine;
+	WriterChunk *cur = __atomic_load_n(&c->overflowWriters, __ATOMIC_ACQUIRE);
+	do {
+		added->next = cur;
+	} while (!__atomic_compare_exchange_n(&c->overflowWriters, &cur, added, false,
+					      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+	return true;
+}
+
 static void wrote(tgm_coh *c, uint32_t uid, uint32_t seqno)
 {
-	if (!noteWriter(c->writers, uid, seqno))
+	if (!noteWriter(c, uid, seqno))
 		__atomic_store_n(&c->writersLost, 1, __ATOMIC_RELEASE);
 	__atomic_add_fetch(&c->written, 1, __ATOMIC_ACQ_REL);
 	__atomic_store_n(&c->gpuDirty, 1, __ATOMIC_RELEASE);
@@ -503,6 +608,28 @@ extern "C" void tgm_coherency_wrote(struct tgm_coh *c, uint32_t uid, uint32_t se
 {
 	if (c)
 		wrote(c, uid, seqno);
+}
+
+static bool scanWriterSlots(uint64_t *slots, bool wait, bool &pending)
+{
+	for (uint32_t i = 0; i < kInlineWriters; i++) {
+		uint64_t seen = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
+		if (!seen || tgm_writer_done(static_cast<uint32_t>(seen >> 32),
+					     static_cast<uint32_t>(seen))) {
+			if (seen) {
+				__atomic_compare_exchange_n(&slots[i], &seen, 0, false,
+							    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+			}
+			continue;
+		}
+		if (!wait)
+			return true;
+		tgm_writer_wait(static_cast<uint32_t>(seen >> 32), static_cast<uint32_t>(seen));
+		__atomic_compare_exchange_n(&slots[i], &seen, 0, false, __ATOMIC_ACQ_REL,
+					    __ATOMIC_RELAXED);
+		pending = true;
+	}
+	return false;
 }
 
 // Whether `c` has a writer still running; with `wait`, sleeps until none has, and frees the completed slots.
@@ -516,22 +643,12 @@ static bool writersPending(tgm_coh *c, bool wait)
 		tgm_writers_wait_all();
 		pending = true;
 	}
-	for (uint64_t &writer : c->writers) {
-		uint64_t seen = __atomic_load_n(&writer, __ATOMIC_ACQUIRE);
-		if (!seen || tgm_writer_done(static_cast<uint32_t>(seen >> 32),
-					     static_cast<uint32_t>(seen))) {
-			if (seen) {
-				__atomic_compare_exchange_n(&writer, &seen, 0, false,
-							    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-			}
-			continue;
-		}
-		if (!wait)
+	if (scanWriterSlots(c->writers, wait, pending))
+		return true;
+	for (WriterChunk *ch = __atomic_load_n(&c->overflowWriters, __ATOMIC_ACQUIRE); ch;
+	     ch = ch->next) {
+		if (scanWriterSlots(ch->slots, wait, pending))
 			return true;
-		tgm_writer_wait(static_cast<uint32_t>(seen >> 32), static_cast<uint32_t>(seen));
-		__atomic_compare_exchange_n(&writer, &seen, 0, false, __ATOMIC_ACQ_REL,
-					    __ATOMIC_RELAXED);
-		pending = true;
 	}
 	return pending;
 }
@@ -731,21 +848,82 @@ extern "C" struct tgm_coh *tgm_coh_find_tiled(uint32_t id)
 	return tiled;
 }
 
+extern "C" void tgm_coh_tiled_index_add(struct tgm_coh *c)
+{
+	if (!c || !gRegistryLock || !c->npages)
+		return;
+	const uint32_t npages = c->npages;
+	TiledPageNode *nodes = IONew(TiledPageNode, npages);
+	TiledPageNode *oldNodes = nullptr;
+	uint32_t oldCount = 0;
+	IOLockLock(gRegistryLock);
+	tiledIndexRemoveLocked(c, &oldNodes, &oldCount);
+	if (nodes) {
+		for (uint32_t i = 0; i < npages; ++i) {
+			const uint64_t page = c->pas[i] & ~0xfffULL;
+			TiledPageNode **head = &gTiledPages[tiledPageBucket(page)];
+			TiledPageNode *n = &nodes[i];
+			n->pa = page;
+			n->coh = c;
+			n->index = i;
+			n->next = *head;
+			n->pprev = head;
+			if (*head)
+				(*head)->pprev = &n->next;
+			*head = n;
+		}
+		c->tiledNodeCount = npages;
+		__atomic_store_n(&c->tiledNodes, nodes, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&c->tiledUnindexed, true, __ATOMIC_RELEASE);
+		++gTiledUnindexed;
+	}
+	IOLockUnlock(gRegistryLock);
+	if (oldNodes)
+		IODelete(oldNodes, TiledPageNode, oldCount);
+}
+
+extern "C" void tgm_coh_tiled_index_remove(struct tgm_coh *c)
+{
+	if (!c || !gRegistryLock)
+		return;
+	if (!__atomic_load_n(&c->tiledNodes, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&c->tiledUnindexed, __ATOMIC_ACQUIRE))
+		return;
+	TiledPageNode *oldNodes = nullptr;
+	uint32_t oldCount = 0;
+	IOLockLock(gRegistryLock);
+	tiledIndexRemoveLocked(c, &oldNodes, &oldCount);
+	IOLockUnlock(gRegistryLock);
+	if (oldNodes)
+		IODelete(oldNodes, TiledPageNode, oldCount);
+}
+
 extern "C" struct tgm_coh *tgm_coh_find_tiled_pa(uint64_t pa, uint64_t *offset)
 {
 	if (!gRegistryLock || !tgm_tiled_any())
 		return nullptr;
+	const uint64_t page = pa & ~0xfffULL;
 	IOLockLock(gRegistryLock);
 	tgm_coh *found = nullptr;
-	for (uint32_t b = 0; b < kBuckets && !found; b++) {
-		for (tgm_coh *c = gByPage[b]; c && !found; c = c->next) {
-			if (!tiledNow(c))
-				continue;
-			for (uint32_t i = 0; i < c->npages; i++) {
-				if (c->pas[i] == (pa & ~0xfffULL)) {
-					found = c;
-					*offset = (uint64_t(i) << 12) | (pa & 0xfff);
-					break;
+	for (TiledPageNode *n = gTiledPages[tiledPageBucket(page)]; n; n = n->next) {
+		if (n->pa == page && tiledNow(n->coh)) {
+			found = n->coh;
+			*offset = (uint64_t(n->index) << 12) | (pa & 0xfff);
+			break;
+		}
+	}
+	if (!found && gTiledUnindexed) {
+		for (uint32_t b = 0; b < kBuckets && !found; b++) {
+			for (tgm_coh *c = gByPage[b]; c && !found; c = c->next) {
+				if (!c->tiledUnindexed || !tiledNow(c))
+					continue;
+				for (uint32_t i = 0; i < c->npages; i++) {
+					if (c->pas[i] == page) {
+						found = c;
+						*offset = (uint64_t(i) << 12) | (pa & 0xfff);
+						break;
+					}
 				}
 			}
 		}
@@ -913,16 +1091,11 @@ extern "C" void tgm_coh_wait_visible(struct tgm_coh *c)
 	(void)switch_gpu_backing_wait_visible(c->backing);
 }
 
-extern "C" uint32_t tgm_coh_writers(struct tgm_coh *c, struct tgm_relayout_writer *out,
-				    uint32_t max)
+static void collectWriterSlots(uint64_t *slots, struct tgm_relayout_writer *out, uint32_t max,
+			       uint32_t &n)
 {
-	if (__atomic_exchange_n(&c->writersLost, 0, __ATOMIC_ACQ_REL)) {
-		tgm_writers_wait_all();
-		return 0;
-	}
-	uint32_t n = 0;
-	for (uint64_t &writer : c->writers) {
-		const uint64_t seen = __atomic_load_n(&writer, __ATOMIC_ACQUIRE);
+	for (uint32_t i = 0; i < kInlineWriters; i++) {
+		const uint64_t seen = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
 		if (!seen || tgm_writer_done(uint32_t(seen >> 32), uint32_t(seen)))
 			continue;
 		if (n == max) {
@@ -931,6 +1104,20 @@ extern "C" uint32_t tgm_coh_writers(struct tgm_coh *c, struct tgm_relayout_write
 		}
 		out[n++] = {uint32_t(seen >> 32), uint32_t(seen)};
 	}
+}
+
+extern "C" uint32_t tgm_coh_writers(struct tgm_coh *c, struct tgm_relayout_writer *out,
+				    uint32_t max)
+{
+	if (__atomic_exchange_n(&c->writersLost, 0, __ATOMIC_ACQ_REL)) {
+		tgm_writers_wait_all();
+		return 0;
+	}
+	uint32_t n = 0;
+	collectWriterSlots(c->writers, out, max, n);
+	for (WriterChunk *ch = __atomic_load_n(&c->overflowWriters, __ATOMIC_ACQUIRE); ch;
+	     ch = ch->next)
+		collectWriterSlots(ch->slots, out, max, n);
 	return n;
 }
 

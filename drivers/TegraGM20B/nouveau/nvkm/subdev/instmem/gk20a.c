@@ -177,7 +177,7 @@ gk20a_instobj_acquire_dma(struct nvkm_memory *memory)
 	struct gk20a_instmem *imem = node->imem;
 	struct nvkm_ltc *ltc = imem->base.subdev.device->ltc;
 
-	if (!memory->switch_page_table)
+	if (!memory->switch_page_table && !memory->switch_wo)
 		nvkm_ltc_flush(ltc);
 
 	return node->vaddr;
@@ -191,7 +191,7 @@ gk20a_instobj_acquire_iommu(struct nvkm_memory *memory)
 	struct nvkm_ltc *ltc = imem->base.subdev.device->ltc;
 	const u64 size = nvkm_memory_size(memory);
 
-	if (!memory->switch_page_table)
+	if (!memory->switch_page_table && !memory->switch_wo)
 		nvkm_ltc_flush(ltc);
 
 	mutex_lock(&imem->lock);
@@ -238,7 +238,11 @@ gk20a_instobj_release_dma(struct nvkm_memory *memory)
 	wmb();
 	/* Switch: a GPU-ordered user map's page-table writes are invalidated in the L2 by the next submission's prologue
 	 * (gpu_exec.c chan_exec), before its MMU TLB invalidate. */
-	if (!(memory->switch_page_table && nvxnu_gpu_ordered()))
+	if (memory->switch_page_table && nvxnu_gpu_ordered())
+		return;
+	if (memory->switch_page_table || memory->switch_wo)
+		nvkm_ltc_invalidate_only(ltc);
+	else
 		nvkm_ltc_invalidate(ltc);
 }
 
@@ -263,7 +267,11 @@ out:
 	mutex_unlock(&imem->lock);
 
 	wmb();
-	if (!(memory->switch_page_table && nvxnu_gpu_ordered()))
+	if (memory->switch_page_table && nvxnu_gpu_ordered())
+		return;
+	if (memory->switch_page_table || memory->switch_wo)
+		nvkm_ltc_invalidate_only(ltc);
+	else
 		nvkm_ltc_invalidate(ltc);
 }
 

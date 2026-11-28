@@ -279,6 +279,11 @@ u64 nvkm_timer_read(struct nvkm_timer *timer)
 	return test_ptimer ? test_ptimer : nvxnu_nanotime();
 }
 
+u64 tgm_clock_ptimer_now(void)
+{
+	return test_ptimer ? test_ptimer : nvxnu_nanotime();
+}
+
 int nvkm_clk_read(struct nvkm_clk *clk, enum nv_clk_src src)
 {
 	return 0;

@@ -256,8 +256,6 @@ struct switch_gpu_backing_transaction {
 	/* switch_gpu_backing_promise_dependencies ran: the writer promises outside [promise_first, promise_end) its reads
 	 * order behind */
 	uint32_t promised, promise_first, promise_end;
-	/* debug kernels: what begin left in `uses`, which commit and abort check before they trust it */
-	uint64_t uses_check;
 	/* begin_held: the caller's references keep the uses' backings */
 	uint32_t held;
 	/* the completion's engine has timeline references: begin took `refs` at once for commit's new records and host

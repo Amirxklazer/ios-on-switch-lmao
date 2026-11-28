@@ -35,6 +35,7 @@ int nvkm_ltc_zbc_depth_get(struct nvkm_ltc *, int index, const u32);
 int nvkm_ltc_zbc_stencil_get(struct nvkm_ltc *, int index, const u32);
 
 void nvkm_ltc_invalidate(struct nvkm_ltc *);
+void nvkm_ltc_invalidate_only(struct nvkm_ltc *);
 void nvkm_ltc_flush(struct nvkm_ltc *);
 
 int gf100_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);

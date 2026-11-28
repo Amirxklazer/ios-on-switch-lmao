@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <vector>
 
-#include "drivers/TegraGM20B/SwitchGpuSpareRecord.h"
+#include "drivers/TegraGM20B/SwitchGpuSpareBooks.h"
 
 namespace
 {
@@ -525,28 +525,18 @@ TEST(SpareBooks, TheReplayedDemandPerClass)
 	EXPECT_EQ(p.served[slotOf(20 * kMiB, SWITCH_GPU_SPARE_CACHED)], 10u);
 }
 
-// The next boot, seeded from this one's record: fresh_spare's write-combined class is ready from boot, and the warm
-// 24 MiB pair an app's launch target and the compositor share stays, since this boot asked it (a seed of the
-// write-combined class alone left the pair one short and the launch target's first ask hit the compositor's reserve)
-TEST(SpareBooks, ASeededBootServesFreshSpareAndKeepsTheLaunchTargetsPair)
+TEST(SpareBooks, ReservedWarmClassRefillsBeforeOtherWarmClassesAndNeverEvicts)
 {
-	Pool first;
-	first.refill();
-	replayDemand(first);
-	std::vector<uint8_t> record(SWITCH_GPU_SPARE_RECORD_BYTES);
-	record.resize(switch_gpu_spare_record_encode(first.b, record.data()));
-	Pool next;
-	ASSERT_GT(
-		switch_gpu_spare_record_seed(next.b, record.data(), uint32_t(record.size()), kCap),
-		0u);
-	next.refill();
-	EXPECT_EQ(next.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
-	EXPECT_EQ(next.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_CACHED)], 2);
-	EXPECT_LE(next.peak, kCap);
-	replayDemand(next);
-	printDemand("replayed demand, the boot after (seeded):", next);
-	EXPECT_EQ(next.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1u);
-	EXPECT_EQ(next.misses, 0u);
+	Pool p;
+	const uint32_t reserved24 = slotOf(24 * kMiB, SWITCH_GPU_SPARE_CACHED);
+	const uint32_t first = switch_gpu_spare_books_refill(p.b, kCap);
+	EXPECT_EQ(first, reserved24);
+	p.refill();
+	EXPECT_EQ(p.b.ready[reserved24], 2);
+	EXPECT_FALSE(p.take(24 * kMiB, false, SWITCH_GPU_SPARE_WC));
+	p.settle();
+	EXPECT_EQ(p.b.ready[reserved24], 2);
+	EXPECT_EQ(p.evicted[reserved24], 0u);
 }
 
 }  // namespace

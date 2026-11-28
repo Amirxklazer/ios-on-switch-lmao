@@ -61,7 +61,8 @@ struct switch_gpu_backing {
 	switch_gpu_resource_set *set;
 	uint32_t set_access;
 	bool shared;
-	bool cpu_reached;  // a CPU lease or CpuComplete named it: sticky, and it is never a set member again
+	uint32_t
+		fast_lock;  // bit 0: private fast-held, bit 1: slow waiter, bits 2..31: slow claims
 	uint32_t scanout_holds;  // atomic: switch_gpu_backing_scanout
 	// writer promises on it (SwitchGpuWriterPromise.h), and the display leases taken behind them, which no admission
 	// waits for
@@ -115,8 +116,13 @@ inline void switch_gpu_backing_assert_claimed(const switch_gpu_backing *)
 {
 }
 #endif
+constexpr uint32_t SWITCH_GPU_BACKING_FAST_HELD = 1u;
+constexpr uint32_t SWITCH_GPU_BACKING_FAST_WAITER = 2u;
+constexpr uint32_t SWITCH_GPU_BACKING_FAST_SLOW_STEP = 4u;
+
 void switch_gpu_backing_claim(switch_gpu_backing *backing);
 void switch_gpu_backing_unclaim(switch_gpu_backing *backing);
+void switch_gpu_backing_fast_unclaim(switch_gpu_backing *backing);
 // uses sorted by allocation id, each backing once (switch_gpu_backing_sort_uses)
 void switch_gpu_backing_claim_uses(const switch_gpu_backing_use *uses, uint32_t count);
 void switch_gpu_backing_unclaim_uses(const switch_gpu_backing_use *uses, uint32_t count);

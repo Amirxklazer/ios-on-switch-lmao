@@ -85,6 +85,11 @@ u64 nvkm_timer_read(nvkm_timer *)
 	return 1000;
 }
 
+u64 tgm_clock_ptimer_now(void)
+{
+	return 1000;
+}
+
 int nvkm_memory_new(nvkm_device *, int, u64, u32, bool, nvkm_memory **out)
 {
 	*out = &model->memory;
@@ -227,10 +232,10 @@ TEST_F(SchedKick, AppWorkInFlightReadsStatusAndPreempts)
 	unsigned read = 0;
 	switch_gpu_busy_kick(&tgm_busy, kApp, 1);
 	EXPECT_EQ(kick(&read), TGM_KICK_CLEAR);
-	EXPECT_EQ(read, 3u);
+	EXPECT_EQ(read, 2u);
 	regs[PFIFO_ENG_STATUS(0)] = PFIFO_ENG_BUSY | (PFIFO_ENG_CTX_VALID << 13) | kApp;
 	EXPECT_EQ(kick(&read), TGM_KICK_PREEMPTED);
-	EXPECT_EQ(read, 4u) << "GR, the PBDMA's status and channel, PFIFO_PREEMPT's pending bit";
+	EXPECT_EQ(read, 2u) << "GR status and PFIFO_PREEMPT pending bit";
 	EXPECT_EQ(lockTaken, 1u) << "the runlist's, tried for the preempt";
 	EXPECT_EQ(preempts, 1u);
 	EXPECT_EQ(regs[PFIFO_PREEMPT], kApp);
@@ -247,7 +252,7 @@ TEST_F(SchedKick, AQuietJobNotSeenEndKeepsTheReads)
 	switch_gpu_busy_kick(&tgm_busy, kApp, 2);
 	switch_gpu_busy_done(&tgm_busy, kApp, 1);
 	EXPECT_EQ(kick(&read), TGM_KICK_CLEAR);
-	EXPECT_EQ(read, 3u);
+	EXPECT_EQ(read, 2u);
 	switch_gpu_busy_done(&tgm_busy, kApp, 2);
 	EXPECT_EQ(kick(&read), TGM_KICK_CLEAR);
 	EXPECT_EQ(read, 0u);
@@ -264,7 +269,7 @@ TEST_F(SchedKick, ALevelChangeWithWorkInFlight)
 	EXPECT_EQ(read, 0u);
 	switch_gpu_busy_level(&tgm_busy, kApp, 1);
 	EXPECT_EQ(kick(&read), TGM_KICK_CLEAR);
-	EXPECT_EQ(read, 3u);
+	EXPECT_EQ(read, 2u);
 	switch_gpu_busy_level(&tgm_busy, kApp, 0);
 	EXPECT_EQ(kick(&read), TGM_KICK_CLEAR);
 	EXPECT_EQ(read, 0u) << "torn down";
@@ -283,8 +288,8 @@ TEST_F(SchedKick, SwitchingReusesEngStatusWithoutExtraRead)
 {
 	unsigned read = 0;
 	switch_gpu_busy_kick(&tgm_busy, kApp, 1);
-	regs[PFIFO_ENG_STATUS(0)] = PFIFO_ENG_BUSY | (PFIFO_ENG_CTX_SWITCH << 13) | kCompositor |
-				    (kCompositor << 16);
+	regs[PFIFO_ENG_STATUS(0)] =
+		PFIFO_ENG_BUSY | (PFIFO_ENG_CTX_SWITCH << 13) | kCompositor | (kCompositor << 16);
 	EXPECT_EQ(kick(&read), TGM_KICK_SWITCHING);
-	EXPECT_EQ(read, 3u);
+	EXPECT_EQ(read, 1u);
 }

@@ -161,11 +161,11 @@ TEST_F(ExecWfi, HighChannelStartStampUsesWfiOnlyWhenLowBusyAndSkipsWhenIdle)
 					 SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY,
 				 nullptr, 0, &seqno);
 #if SWITCH_EXEC_WFI_RELEASE
-	EXPECT_EQ(busy.start_stamps_en, 1u);
+	EXPECT_EQ(busy.start_stamps_en, 0u);
 	EXPECT_EQ(busy.start_stamps_dis, 0u);
 	EXPECT_EQ(busy.method_wfis, 1u);
-	EXPECT_EQ(busy.release_wfi_en, 1u);
-	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 0);
+	EXPECT_EQ(busy.release_wfi_en, 0u);
+	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 1);
 #else
 	EXPECT_EQ(busy.start_stamps_en, 1u);
 	EXPECT_EQ(switch_exec_chan_job_waits(chan, seqno), 0);
@@ -235,20 +235,27 @@ TEST_F(ExecWfi, AHostWrittenAcquireInvalidatesTheL2WithoutDrainingTheGpu)
 	EXPECT_EQ(hostWritten.method_wfis, 0u);
 	EXPECT_EQ(hostWritten.fb_flushes, 0u);
 
-	const auto retireFlush = submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
-						SWITCH_GPU_SUBMIT_HOST_WRITTEN |
-						SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE,
-					nullptr, 0);
+	const auto retireFlush =
+		submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT | SWITCH_GPU_SUBMIT_HOST_WRITTEN |
+			       SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE,
+		       nullptr, 0);
 	EXPECT_EQ(retireFlush.l2_invalidates, 1u);
 	EXPECT_EQ(retireFlush.l2_flushes, 1u);
 	EXPECT_EQ(retireFlush.method_wfis, 0u);
 	EXPECT_EQ(retireFlush.fb_flushes, 0u);
 
 	switch_exec_chan_dirty_tlb(chan);
-	const auto tlb = submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT, nullptr, 0);
-	EXPECT_EQ(tlb.l2_invalidates, 1u);
-	EXPECT_EQ(tlb.l2_flushes, 1u);
-	EXPECT_EQ(tlb.method_wfis, 1u);
-	EXPECT_EQ(tlb.fb_flushes, 2u);
+	const auto tlbMap = submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT, nullptr, 0);
+	EXPECT_EQ(tlbMap.l2_invalidates, 1u);
+	EXPECT_EQ(tlbMap.l2_flushes, 0u);
+	EXPECT_EQ(tlbMap.method_wfis, 0u);
+	EXPECT_EQ(tlbMap.fb_flushes, 0u);
+
+	switch_exec_chan_unmap_tlb(chan);
+	const auto tlbUnmap = submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT, nullptr, 0);
+	EXPECT_EQ(tlbUnmap.l2_invalidates, 1u);
+	EXPECT_EQ(tlbUnmap.l2_flushes, 1u);
+	EXPECT_EQ(tlbUnmap.method_wfis, 1u);
+	EXPECT_EQ(tlbUnmap.fb_flushes, 2u);
 }
 }  // namespace

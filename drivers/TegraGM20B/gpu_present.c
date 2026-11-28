@@ -395,18 +395,24 @@ static int present_copy(uint64_t src_va, uint64_t stride, int32_t src_block_log2
 	tgm_present.copy.dst_va = dst_va;
 	tgm_present.copy.dst_pitch = dst_pitch;
 	tgm_present.copy.block_height_log2 = block_height_log2;
-	if (tgm_tlb_take(&chan->tlb, &chan->vm->tlb)) {
-		/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
-		/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
-		PUSH_NVSQ(push, NV906F, NVB06F_WFI, 0);
-		PUSH_NVSQ(push, NV906F, NVB06F_FB_FLUSH, 0);
-		PUSH_NVSQ(push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
-			  NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY);
-		PUSH_NVSQ(push, NV906F, NVB06F_FB_FLUSH, 0);
-		PUSH_NVSQ(push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
-			  NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);
-		chan_push_tlb_inval(push, chan->vm);
-		/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
+	{
+		const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);
+
+		if (tlb_kind != TGM_TLB_NONE) {
+			/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
+			/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
+			if (tlb_kind == TGM_TLB_UNMAP) {
+				PUSH_NVSQ(push, NV906F, NVB06F_WFI, 0);
+				PUSH_NVSQ(push, NV906F, NVB06F_FB_FLUSH, 0);
+				PUSH_NVSQ(push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
+					  NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY);
+				PUSH_NVSQ(push, NV906F, NVB06F_FB_FLUSH, 0);
+			}
+			PUSH_NVSQ(push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
+				  NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);
+			chan_push_tlb_inval(push, chan->vm);
+			/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
+		}
 	}
 	if (dst_va)
 		tgm_present_push_copy(push);

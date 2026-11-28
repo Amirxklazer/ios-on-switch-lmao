@@ -992,17 +992,6 @@ host_test(
     srcs = [
         "switch_gpu_spare_books_test.cpp",
         "//drivers/TegraGM20B:SwitchGpuSpareBooks.h",
-        "//drivers/TegraGM20B:SwitchGpuSpareRecord.h",
-        "//drivers/TegraGM20B:SwitchGpuSpares.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_spare_record_test",
-    srcs = [
-        "switch_gpu_spare_record_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuSpareBooks.h",
-        "//drivers/TegraGM20B:SwitchGpuSpareRecord.h",
         "//drivers/TegraGM20B:SwitchGpuSpares.h",
     ],
 )
@@ -1281,7 +1270,6 @@ host_test(
         "//drivers/TegraGM20B:TegraGM20BUserClientPool.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpareRecord.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientPresent.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientSubmit.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientJob.cpp",
@@ -1406,6 +1394,7 @@ host_shims(
     name = "surface_kernel",
     headers = [
         "switch/memory_attachment.h",
+        "switch/tiled_fault.h",
         "IOKit/IOLib.h",
         "IOKit/IOMemoryDescriptor.h",
         "IOKit/IOUserClient.h",
@@ -1707,7 +1696,6 @@ host_test(
         "//drivers/TegraGM20B:TegraGM20BUserClientPool.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpareRecord.cpp",
         "//drivers/TegraGM20B:TegraGM20BRecord.cpp",
         "//drivers/TegraGM20B:TegraGM20BSurfacePrefault.cpp",
     ],
@@ -3700,7 +3688,6 @@ host_test(
         "//drivers/TegraGM20B:TegraGM20BUserClientImport.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpareRecord.cpp",
     ],
 )
 

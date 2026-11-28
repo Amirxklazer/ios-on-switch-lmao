@@ -42,8 +42,6 @@ enum tgm_gate_entry {
 	TGM_GATE_SHUT_WAKE = 2,
 };
 
-/* Each leave is read before the enters, and acquires the enter its caller made first (on whichever CPU), so the sum
- * never counts a leave without its enter. */
 static inline uint64_t tgm_gate_inside(const struct tgm_gate *g)
 {
 	uint64_t enters = 0;
@@ -51,50 +49,40 @@ static inline uint64_t tgm_gate_inside(const struct tgm_gate *g)
 	unsigned int cpu = 0;
 
 	for (cpu = 0; cpu < TGM_GATE_CPUS; cpu++)
-		leaves += __atomic_load_n(&g->cells[cpu].leaves, __ATOMIC_ACQUIRE);
+		leaves += __atomic_load_n(&g->cells[cpu].leaves, __ATOMIC_SEQ_CST);
 	for (cpu = 0; cpu < TGM_GATE_CPUS; cpu++)
-		enters += __atomic_load_n(&g->cells[cpu].enters, __ATOMIC_RELAXED);
+		enters += __atomic_load_n(&g->cells[cpu].enters, __ATOMIC_SEQ_CST);
 	return enters - leaves;
 }
 
-/* `cpu`'s counts have one writer at a time: the caller stays on that CPU, with nothing else running there, until the
- * enter or leave returns (the kernel: preemption off, and only threads use the gate). The release orders what the
- * caller did before it ahead of the count. */
 static inline void tgm_gate_count(uint64_t *count)
 {
-	__atomic_store_n(count, __atomic_load_n(count, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+	__atomic_fetch_add(count, 1u, __ATOMIC_SEQ_CST);
 }
 
-/* The fence after this caller's count and the one tgm_gate_close() puts after `shut` pair: either the closer sees this
- * caller inside, or this caller sees the gate shut. Of callers leaving or backing out together, the one whose fence comes
- * last sees every other's leave, so the last out always finds the gate empty. */
 static inline enum tgm_gate_entry tgm_gate_try_enter(struct tgm_gate *g, unsigned int cpu)
 {
-	struct tgm_gate_cell *cell = &g->cells[cpu];
+	struct tgm_gate_cell *cell = &g->cells[cpu & (TGM_GATE_CPUS - 1u)];
 
 	if (__atomic_load_n(&g->shut, __ATOMIC_RELAXED))
 		return TGM_GATE_SHUT;
 	tgm_gate_count(&cell->enters);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	if (!__atomic_load_n(&g->shut, __ATOMIC_RELAXED))
+	if (!__atomic_load_n(&g->shut, __ATOMIC_SEQ_CST))
 		return TGM_GATE_IN;
 	tgm_gate_count(&cell->leaves);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	return tgm_gate_inside(g) ? TGM_GATE_SHUT : TGM_GATE_SHUT_WAKE;
 }
 
 /* 1: the gate is closing and this was the last caller inside: wake the closer. */
 static inline int tgm_gate_leave(struct tgm_gate *g, unsigned int cpu)
 {
-	tgm_gate_count(&g->cells[cpu].leaves);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	return __atomic_load_n(&g->shut, __ATOMIC_RELAXED) && !tgm_gate_inside(g);
+	tgm_gate_count(&g->cells[cpu & (TGM_GATE_CPUS - 1u)].leaves);
+	return __atomic_load_n(&g->shut, __ATOMIC_SEQ_CST) && !tgm_gate_inside(g);
 }
 
 static inline void tgm_gate_close(struct tgm_gate *g)
 {
-	__atomic_store_n(&g->shut, 1, __ATOMIC_RELAXED);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	__atomic_store_n(&g->shut, 1, __ATOMIC_SEQ_CST);
 }
 
 static inline int tgm_gate_drained(const struct tgm_gate *g)
