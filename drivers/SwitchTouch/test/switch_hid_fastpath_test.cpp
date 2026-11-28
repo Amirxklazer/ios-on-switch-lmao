@@ -4,7 +4,10 @@
 // switch_hid_forget_latest, and re-match cleanup.
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 #include "../SwitchHIDFastPath.cpp"
 
@@ -188,6 +191,61 @@ TEST(SwitchHIDFastPath, InstallsSlotsQueueSizeSandboxGrantAndCopiesEvents)
     driver2->restoreVtable();
     driver->restoreVtable();
     driver2->release();
+    driver->release();
+    iface->release();
+    motionDev->release();
+}
+
+TEST(SwitchHIDFastPath, ConcurrentDispatchForgetAndCopyHasNoUseAfterFree)
+{
+    initOrigVtable();
+    auto *motionDev = new IOService;
+    auto *iface = new IOService;
+    iface->setProvider(motionDev);
+    auto *driver = new TestEventDriver;
+    driver->setProvider(iface);
+    driver->installFakeVtable(gOrigVtable);
+
+    switch_hid_fastpath_watch(motionDev);
+    ASSERT_NE(IOService::gHandler, nullptr);
+    ASSERT_TRUE(IOService::gHandler(IOService::gTarget, IOService::gRefCon, driver, nullptr));
+
+    constexpr unsigned kIters = 10000;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> copiedCount{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 3; ++t) {
+        readers.emplace_back([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                OSObject *obj = call<OSObject *>(driver, kCopyEventForClient, static_cast<OSObject *>(nullptr),
+                                                 IOOptionBits{0}, static_cast<void *>(nullptr));
+                if (obj) {
+                    EXPECT_GE(obj->refCount(), 1);
+                    copiedCount.fetch_add(1, std::memory_order_relaxed);
+                    obj->release();
+                }
+            }
+        });
+    }
+
+    for (unsigned i = 0; i < kIters; ++i) {
+        auto *evt = new OSObject;
+        call<void>(driver, kDispatch, evt, IOOptionBits{0});
+        if ((i & 31u) == 0)
+            switch_hid_forget_latest(motionDev);
+        evt->release();
+    }
+    switch_hid_forget_latest(motionDev);
+    stop.store(true, std::memory_order_release);
+    for (std::thread &th : readers)
+        th.join();
+
+    EXPECT_GT(copiedCount.load(std::memory_order_relaxed), 0u);
+    EXPECT_EQ(call<OSObject *>(driver, kCopyEventForClient, static_cast<OSObject *>(nullptr), IOOptionBits{0},
+                               static_cast<void *>(nullptr)),
+              nullptr);
+
+    driver->restoreVtable();
     driver->release();
     iface->release();
     motionDev->release();

@@ -40,6 +40,8 @@ inline bool due(Decision d)
     return d == Decision::Due || d == Decision::Ordinary || d == Decision::OrdinaryUnphased;
 }
 
+constexpr uint64_t kMaxPhaseAgePeriods = 3600;
+
 inline Decision decide(uint64_t requestedContinuous, const Clock &c)
 {
     if (!requestedContinuous || !c.period || c.nowContinuous < c.nowAbsolute)
@@ -56,9 +58,13 @@ inline Decision decide(uint64_t requestedContinuous, const Clock &c)
     // jitter (250 us, under P/16). A second-ahead stamp waits a frame end for the phase, at no cost to it.
     const uint64_t span = c.period + (c.phasedOrdinary ? c.period / 2 : c.period / 16);
     const bool ordinary = c.accepted && requested <= c.accepted + span;
-    if (!lastFrameEnd || c.nowAbsolute - lastFrameEnd >= 2 * c.period)
+    if (!lastFrameEnd || (c.nowAbsolute - lastFrameEnd) / c.period >= kMaxPhaseAgePeriods)
         return ordinary ? Decision::OrdinaryUnphased : Decision::NeedsPhase;
-    const uint64_t nextFrameEnd = lastFrameEnd + ((c.nowAbsolute - lastFrameEnd) / c.period + 1) * c.period;
+    // DC A's continuous pixel clock keeps ticking while FRAME_END is masked during idle; extrapolate the current VSync
+    // grid point rather than forcing an extra 1-frame hold on wake from idle, then re-sync on the first unmasked IRQ.
+    const uint64_t elapsed = c.nowAbsolute - lastFrameEnd;
+    const uint64_t phase = lastFrameEnd + ((elapsed + c.period / 2) / c.period) * c.period;
+    const uint64_t nextFrameEnd = phase > c.nowAbsolute ? phase : phase + c.period;
     if (requested <= nextFrameEnd + c.period / 2)
         return Decision::Due;
     return ordinary && c.phasedOrdinary ? Decision::Ordinary : Decision::Early;

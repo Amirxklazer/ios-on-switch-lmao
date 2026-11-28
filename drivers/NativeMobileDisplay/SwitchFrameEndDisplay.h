@@ -8,6 +8,7 @@
 // masked->unmasked edge, any context), cleared only by the gate (the idle mask, a stopped or suspended scanout, the
 // stop). The gate reading it set knows FRAME_END stays unmasked until the gate itself masks it, so the kick takes no lock.
 static inline bool frameEndUnmasked = false;
+static inline uint64_t fePeriodMeasured = 0;
 static inline uint32_t intMaskTakes = 0;  // debug kernels: intMaskLock's takes (counted under it), for the stats line
 
 void noteIntMaskLock()
@@ -104,6 +105,15 @@ template <class Self> static bool vblankFilter(OSObject *owner, IOFilterInterrup
         const uint64_t last = self->feLast;
         __atomic_store_n(&self->feStamp, now, __ATOMIC_RELEASE);
         self->feLast = now;
+        if (last && now > last && self->vsyncInterval) {
+            const uint64_t delta = now - last;
+            if (delta >= self->vsyncInterval - self->vsyncInterval / 8 &&
+                delta <= self->vsyncInterval + self->vsyncInterval / 8) {
+                const uint64_t avg = __atomic_load_n(&fePeriodMeasured, __ATOMIC_RELAXED);
+                const uint64_t nextAvg = avg ? (avg * 15 + delta + 8) / 16 : delta;
+                __atomic_store_n(&fePeriodMeasured, nextAvg, __ATOMIC_RELEASE);
+            }
+        }
         if (self->stats) {
             // Only consecutive frame ends (a stopped scanout or SC7 in between is no period).
             if (last && now > last && (!self->vsyncInterval || now - last < 2 * self->vsyncInterval)) {
@@ -196,8 +206,11 @@ bool frameEndPending(uint32_t bits) const
 void dropFrameEndStatus(uint32_t bits)
 {
     uint32_t folded = 0;
-    if (bits & kFrameEndInt)
+    if (bits & kFrameEndInt) {
+        __atomic_store_n(&feStamp, 0, __ATOMIC_RELEASE);
+        feLast = 0;
         (void)newSince(feTaken, feHandled, folded);
+    }
     if (bits & kVblankInt)
         (void)newSince(vblankTaken, vblankHandled, folded);
 }

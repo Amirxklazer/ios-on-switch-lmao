@@ -109,6 +109,7 @@ TEST(SwitchMotionSource, DeviceMotionTakesTheFastPath)
     EXPECT_THAT(fast, HasSubstr("#if SWITCH_IPSW_KIND_24B119 || SWITCH_IPSW_KIND_21H461"));
     EXPECT_THAT(fast, HasSubstr("gIOFirstPublishNotification"));
     EXPECT_THAT(fast, Not(HasSubstr("IOSimpleLock")));
+    EXPECT_THAT(fast, Not(HasSubstr("IOLock")));
     EXPECT_THAT(fast, Not(HasSubstr("__atomic_fetch_add")));
     const std::string create =
         Body(SourceText("../../SwitchTouch/SwitchHIDDevice.cpp"), "IOService *switch_hid_create(");
@@ -119,8 +120,12 @@ TEST(SwitchMotionSource, PrimaryIrqFilterAndPackedConfig)
 {
     const std::string motion = SourceText("../SwitchMotion.cpp");
     EXPECT_THAT(motion, HasSubstr("IOFilterInterruptEventSource::filterInterruptEventSource("));
+    EXPECT_THAT(motion, HasSubstr("kStepDownHoldoffMS = 2000;"));
     EXPECT_THAT(motion, Not(HasSubstr("__atomic_fetch_add(&motionReports")));
     EXPECT_THAT(Body(motion, "void SwitchMotion::post("), Not(HasSubstr("__atomic_load_n")));
+    const std::string apply = Body(motion, "void SwitchMotion::apply(");
+    ASSERT_FALSE(apply.empty());
+    EXPECT_THAT(apply, HasSubstr("#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO"));
 }
 
 // The event system has the event before a copy can answer it; an open asking for the AOP's always-on history, which

@@ -73,7 +73,7 @@ public:
     // The snapshot neither published nor held by the filter or action; the setter fills it in and publishes it.
     Snapshot &spare()
     {
-        const uint64_t published = load(publishedWord, __ATOMIC_SEQ_CST);
+        const uint64_t published = load(publishedWord, __ATOMIC_RELAXED);
         const unsigned fBusy = load(filterReading, __ATOMIC_SEQ_CST);
         const unsigned aBusy = load(actionReading, __ATOMIC_SEQ_CST);
         for (unsigned i = 0; i < kSnapshots; ++i) {
@@ -222,7 +222,7 @@ public:
             } else {
                 if ((load(actionCmuState, __ATOMIC_RELAXED) & 1u) == 0u) {
                     ++actionLiveEpoch;
-                    store(actionCmuState, (actionLiveEpoch << 1) | 1u, __ATOMIC_SEQ_CST);
+                    store(actionCmuState, (actionLiveEpoch << 1) | 1u, __ATOMIC_RELEASE);
                 }
                 const uint32_t cscDone = load(filterCscDoneGen, __ATOMIC_ACQUIRE);
                 if (curGen == actionCscWrittenGen || static_cast<int32_t>(cscDone - curGen) >= 0)
@@ -250,7 +250,7 @@ public:
                             writeEnable(dc, true);
                             enable = Enable::kOn;
                             ++actionLiveEpoch;
-                            store(actionCmuState, (actionLiveEpoch << 1) | 1u, __ATOMIC_SEQ_CST);
+                            store(actionCmuState, (actionLiveEpoch << 1) | 1u, __ATOMIC_RELEASE);
                             cmuSettled = true;
                         }
                     }

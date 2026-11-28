@@ -124,10 +124,9 @@ constexpr unsigned kEdgeBand = 40;
 constexpr uint32_t kWatchdogMS = 10000;  // with as much leeway (switch_check_after_ms): no wakeup of its own
 #endif
 constexpr unsigned kEmptyLimit = 64;  // interrupts in a row that found the FIFO empty: INT is stuck low
-// Active motion aligns with backboardd's 8000 us ReportInterval (coalescing 5 ms FTM4 scans to 100 Hz while keeping
-// 120 Hz scans 1:1). Stationary holds pace to 16000 us (50 Hz at 5 ms scans, 60 Hz at 8.33 ms) so SpringBoard's
-// 42 ms pause-averaging window always receives 2-3 stationary samples while cutting AttentionAwareness XPC load 4x.
-constexpr uint32_t kActiveReportIntervalUs = kSwitchTouchReportIntervalUs;
+// Active motion delivers every 200 Hz (5 ms) FTM4 scan 1:1 without jitter-induced drops. Stationary holds pace to
+// 16000 us (50 Hz at 5 ms scans, 60 Hz at 8.33 ms) so SpringBoard's 42 ms pause-averaging window always receives 2-3
+// stationary samples while cutting AttentionAwareness XPC load 4x.
 constexpr uint32_t kStationaryReportIntervalUs = 16000;
 
 // The touch-down drift is only measured: the largest raw distance from the first point over the first kDriftMs.
@@ -261,22 +260,6 @@ int eventCount(unsigned *count)
     return err;
 }
 
-// Polls the event stack for one event type during bring-up only (hekate _touch_wait_event): INT is not enabled yet.
-bool waitEvent(uint8_t type, unsigned timeoutMS)
-{
-    for (unsigned waited = 0; waited <= timeoutMS; ++waited) {
-        unsigned count = 0;
-        if (!eventCount(&count) && count) {
-            const uint8_t cmd = CmdReadOneEvent;
-            uint8_t event[kEventSize] = {};
-            if (!tegra_i2c_transfer(kBus, kTouch, &cmd, 1, event, sizeof(event)) && event[0] == type)
-                return true;
-        }
-        IOSleep(1);
-    }
-    return false;
-}
-
 uint16_t scale(unsigned raw, unsigned realMax, unsigned size)
 {
     if (raw < kEdgeOffset)
@@ -339,6 +322,19 @@ class SwitchTouch : public IOService {
     };
 #endif
 
+    enum class BringUpState : uint8_t {
+        Idle,
+        PowerStart,
+        LdoEnable,
+        BusInit,
+        ReleaseReset,
+        PowerReadyWait,
+        ChipId,
+        ResetReadyWait,
+        SenseFinish,
+        Running,
+    };
+
     IOWorkLoop *loop = nullptr;
     IOFilterInterruptEventSource *irq = nullptr;
     IOTimerEventSource *timer = nullptr;
@@ -349,11 +345,21 @@ class SwitchTouch : public IOService {
     unsigned downCount = 0;
     bool dirty = false, moved = false, lastReportMoved = false;
     bool running = false, announced = false;
+    bool powered = false, alsSupplied = false;
     bool screenOff = false;     // display power off (switch_touch_display_power): stays down until the screen lights
     bool timed = false;         // reports carry the interrupt's time (switch_hid_supports_timestamps)
     bool pathsChecked = false;  // I2C3's chained and DMA paths checked (once a boot, checkPaths)
     bool singleRead = false;    // CmdReadAllEvents zero-pads past FIFO end (proven once at bring-up)
     bool singleReadChecked = false;
+    BringUpState bringUpState = BringUpState::Idle;
+    uint8_t bringUpLdo = 0;
+    uint8_t bringUpId[7] = {};
+    unsigned bringUpAttempt = 0;
+    unsigned bringUpWaitTicks = 0;
+    int bringUpErr = 0;
+#if DEVELOPMENT || DEBUG
+    bool watchdogArmed = false;
+#endif
     unsigned empty = 0;
     volatile uint64_t irqStamp = 0;  // the filter's: when INT last reached the CPU (mach time)
     uint64_t reportStamp = 0;        // the interrupt's time, for the reports flush() posts now
@@ -373,12 +379,12 @@ class SwitchTouch : public IOService {
     void logStats();
     bool anyDown() const;
 #endif
-    static bool powerUp();
-    bool bringUp();
-    bool waitReady(unsigned timeoutMS);
+    void scheduleBringUp();
+    void stepBringUp(IOTimerEventSource *sender);
+    void bringUpFailed();
+    bool pollReady();
     static bool checkPath(bool dma, const uint8_t *id, size_t size, char *why, size_t whySize);
     void checkPaths(const uint8_t *id, size_t size);
-    static int enableSensing();
     void powerDown();
     void handle(const uint8_t *event);
     static void position(const uint8_t *event, int &x, int &y);
@@ -420,13 +426,13 @@ OSDefineMetaClassAndStructors(SwitchTouch, IOService)
         loop->addEventSource(timer) != kIOReturnSuccess) {
         panic("SwitchTouch: work loop setup failed");
     }
-    hid = switch_hid_create(kSwitchHIDTouch, loop);
+    hid = switch_hid_create(kSwitchHIDTouch);
     timed = switch_hid_supports_timestamps(hid);
     if (!timed) {
         IOLog("SwitchTouch: HID reports cannot carry the interrupt's time here (SwitchHID); stamped at the post "
               "instead\n");
     }
-    timer->setTimeoutMS(1);  // power the panel up on the work loop, off the caller's thread
+    scheduleBringUp();  // power the panel up asynchronously on the work loop, off the caller's thread
     return true;
 }
 
@@ -444,106 +450,205 @@ void SwitchTouch::free()
     IOService::free();
 }
 
-// hekate touch_power_on.
-bool SwitchTouch::powerUp()
+void SwitchTouch::scheduleBringUp()
 {
-    if (tegra_gpio_output(TEGRA_GPIO_TOUCH_RESET, 0))
-        panic("SwitchTouch: cannot drive the touch reset line (PJ7)");
-    IODelay(20);
-
-    uint8_t ldo = 0;
-    int err = tegra_i2c_init(kPmicBus);
-    if (!err)
-        err = tegra_i2c_read(kPmicBus, kPmic, kLdo6Cfg, &ldo, 1);
-    if (!err) {
-        ldo = static_cast<uint8_t>((ldo & ~static_cast<unsigned>(kLdoVoltMask)) | kLdo6Volt);
-        err = tegra_i2c_write(kPmicBus, kPmic, kLdo6Cfg, &ldo, 1);
-    }
-    IOSleep(1);
-    if (!err) {
-        ldo |= kLdoModeNormal;
-        err = tegra_i2c_write(kPmicBus, kPmic, kLdo6Cfg, &ldo, 1);
-    }
-    if (err) {
-        IOLog("SwitchTouch: off: MAX77620 LDO6 (touch 2.9 V, I2C5 0x3c reg 0x2f) could not be enabled: I2C error %d\n",
-              err);
-        return false;
-    }
-    IOSleep(1);
-
-    err = tegra_i2c_init(kBus);
-    if (err)
-        panic("SwitchTouch: I2C3 init failed: %d", err);
-    IOSleep(1);
-    tegra_gpio_output(TEGRA_GPIO_TOUCH_RESET, 1);
-    IOSleep(10);
-    switch_als_supply(true);  // LDO6 on for 12 ms or more: L4T's bh1730 waits 10 ms after its supplies
-    waitEvent(EvReady, 20);   // as hekate: the reset below waits for it again
-    return true;
+    bringUpState = BringUpState::PowerStart;
+    bringUpAttempt = 0;
+    bringUpWaitTicks = 0;
+    bringUpErr = 0;
+    memset(bringUpId, 0, sizeof(bringUpId));
+#if DEVELOPMENT || DEBUG
+    watchdogArmed = false;
+#endif
+    timer->setTimeoutMS(1);
 }
 
-// hekate touch_init (chip id, system reset, sensing), three attempts. LDO6 stays on after a failure: the ALS shares it.
-bool SwitchTouch::bringUp()
+void SwitchTouch::bringUpFailed()
 {
-    int err = 0;
-    uint8_t id[7] = {};
-    for (unsigned attempt = 0; attempt < 3; ++attempt) {
-        err = readRegister(RegChipId, id, sizeof(id));
-        if (err || (static_cast<unsigned>(id[1]) << 8U | id[2]) != kChipId)
-            continue;
-        checkPaths(id, sizeof(id));
-        err = writeRegister(RegReset, kResetValue);
-        IOSleep(10);
-        if (err || !waitReady(20))
-            continue;
-        err = enableSensing();
-        if (err)
-            continue;
-        if (!announced)
-            IOLog("SwitchTouch: started (FTM4 firmware %02x%02x, config %02x/%02x)\n", id[3], id[4], id[5], id[6]);
-        announced = true;
-        return true;
-    }
+    bringUpState = BringUpState::Idle;
     IOLog("SwitchTouch: off: FTM4 on I2C3 0x49 did not come up: I2C error %d, chip id %02x%02x (expected 3670), "
           "no controller-ready event after reset or no sensing otherwise\n",
-          err, id[1], id[2]);
-    return false;
+          bringUpErr, bringUpId[1], bringUpId[2]);
 }
 
-// Waits for the post-reset EvReady event and proves once per boot whether CmdReadAllEvents zero-pads past FIFO end
+// Polls once for the post-reset EvReady event and proves once per boot whether CmdReadAllEvents zero-pads past FIFO end
 // (allowing single-transfer reads for 1-2 finger scans without a preceding RegEventCount transfer).
-bool SwitchTouch::waitReady(unsigned timeoutMS)
+bool SwitchTouch::pollReady()
 {
-    for (unsigned waited = 0; waited <= timeoutMS; ++waited) {
+    unsigned count = 0;
+    if (eventCount(&count) || !count)
+        return false;
+    if (!singleReadChecked && count == 1) {
+        singleReadChecked = true;
+        uint8_t burst[2 * kEventSize] = {};
+        const uint8_t allCmd = CmdReadAllEvents;
+        if (!tegra_i2c_transfer(kBus, kTouch, &allCmd, 1, burst, sizeof(burst))) {
+            if (burst[0] == EvReady) {
+                unsigned after = 0;
+                if (burst[kEventSize] == EvNoEvent && !eventCount(&after) && after == 0) {
+                    singleRead = true;
+                } else {
+                    IOLog("SwitchTouch: single-transfer event reads off for this boot (tail %#x, rem %u)\n",
+                          burst[kEventSize], after);
+                }
+                return true;
+            }
+            return false;
+        }
+        IOLog("SwitchTouch: single-transfer event reads off for this boot (burst read failed)\n");
+    }
+    const uint8_t cmd = CmdReadOneEvent;
+    uint8_t event[kEventSize] = {};
+    return !tegra_i2c_transfer(kBus, kTouch, &cmd, 1, event, sizeof(event)) && event[0] == EvReady;
+}
+
+// Non-blocking bring-up state machine (hekate touch_power_on + touch_init, three attempts). LDO6 stays on after a
+// failure because the ALS shares it.
+void SwitchTouch::stepBringUp(IOTimerEventSource *sender)
+{
+    switch (bringUpState) {
+    case BringUpState::PowerStart: {
+        if (tegra_gpio_output(TEGRA_GPIO_TOUCH_RESET, 0))
+            panic("SwitchTouch: cannot drive the touch reset line (PJ7)");
+        IODelay(20);
+        uint8_t ldo = 0;
+        int err = tegra_i2c_init(kPmicBus);
+        if (!err)
+            err = tegra_i2c_read(kPmicBus, kPmic, kLdo6Cfg, &ldo, 1);
+        if (!err) {
+            ldo = static_cast<uint8_t>((ldo & ~static_cast<unsigned>(kLdoVoltMask)) | kLdo6Volt);
+            err = tegra_i2c_write(kPmicBus, kPmic, kLdo6Cfg, &ldo, 1);
+        }
+        if (err) {
+            IOLog("SwitchTouch: off: MAX77620 LDO6 (touch 2.9 V, I2C5 0x3c reg 0x2f) could not be enabled: I2C error "
+                  "%d\n",
+                  err);
+            bringUpState = BringUpState::Idle;
+            return;
+        }
+        bringUpLdo = ldo;
+        bringUpState = BringUpState::LdoEnable;
+        sender->setTimeoutMS(1);
+        return;
+    }
+    case BringUpState::LdoEnable: {
+        bringUpLdo |= kLdoModeNormal;
+        const int err = tegra_i2c_write(kPmicBus, kPmic, kLdo6Cfg, &bringUpLdo, 1);
+        if (err) {
+            IOLog("SwitchTouch: off: MAX77620 LDO6 (touch 2.9 V, I2C5 0x3c reg 0x2f) could not be enabled: I2C error "
+                  "%d\n",
+                  err);
+            bringUpState = BringUpState::Idle;
+            return;
+        }
+        powered = true;
+        bringUpState = BringUpState::BusInit;
+        sender->setTimeoutMS(1);
+        return;
+    }
+    case BringUpState::BusInit: {
+        const int err = tegra_i2c_init(kBus);
+        if (err)
+            panic("SwitchTouch: I2C3 init failed: %d", err);
+        bringUpState = BringUpState::ReleaseReset;
+        sender->setTimeoutMS(1);
+        return;
+    }
+    case BringUpState::ReleaseReset:
+        tegra_gpio_output(TEGRA_GPIO_TOUCH_RESET, 1);
+        bringUpWaitTicks = 0;
+        bringUpState = BringUpState::PowerReadyWait;
+        sender->setTimeoutMS(10);
+        return;
+    case BringUpState::PowerReadyWait: {
+        if (bringUpWaitTicks == 0) {
+            alsSupplied = true;
+            switch_als_supply(true);  // LDO6 on for 12 ms or more: L4T's bh1730 waits 10 ms after its supplies
+        }
         unsigned count = 0;
         if (!eventCount(&count) && count) {
-            if (!singleReadChecked && count == 1) {
-                singleReadChecked = true;
-                uint8_t burst[2 * kEventSize] = {};
-                const uint8_t allCmd = CmdReadAllEvents;
-                if (!tegra_i2c_transfer(kBus, kTouch, &allCmd, 1, burst, sizeof(burst))) {
-                    if (burst[0] == EvReady) {
-                        unsigned after = 0;
-                        if (burst[kEventSize] == EvNoEvent && !eventCount(&after) && after == 0) {
-                            singleRead = true;
-                        } else {
-                            IOLog("SwitchTouch: single-transfer event reads off for this boot (tail %#x, rem %u)\n",
-                                  burst[kEventSize], after);
-                        }
-                        return true;
-                    }
-                    continue;
-                }
-                IOLog("SwitchTouch: single-transfer event reads off for this boot (burst read failed)\n");
-            }
             const uint8_t cmd = CmdReadOneEvent;
             uint8_t event[kEventSize] = {};
-            if (!tegra_i2c_transfer(kBus, kTouch, &cmd, 1, event, sizeof(event)) && event[0] == EvReady)
-                return true;
+            if (!tegra_i2c_transfer(kBus, kTouch, &cmd, 1, event, sizeof(event)) && event[0] == EvReady) {
+                bringUpState = BringUpState::ChipId;
+                stepBringUp(sender);
+                return;
+            }
         }
-        IOSleep(1);
+        if (++bringUpWaitTicks <= 20) {
+            sender->setTimeoutMS(1);
+            return;
+        }
+        bringUpState = BringUpState::ChipId;
+        stepBringUp(sender);
+        return;
     }
-    return false;
+    case BringUpState::ChipId:
+        while (bringUpAttempt < 3) {
+            bringUpErr = readRegister(RegChipId, bringUpId, sizeof(bringUpId));
+            if (!bringUpErr && (static_cast<unsigned>(bringUpId[1]) << 8U | bringUpId[2]) == kChipId) {
+                checkPaths(bringUpId, sizeof(bringUpId));
+                bringUpErr = writeRegister(RegReset, kResetValue);
+                if (!bringUpErr) {
+                    bringUpWaitTicks = 0;
+                    bringUpState = BringUpState::ResetReadyWait;
+                    sender->setTimeoutMS(10);
+                    return;
+                }
+            }
+            ++bringUpAttempt;
+        }
+        bringUpFailed();
+        return;
+    case BringUpState::ResetReadyWait:
+        if (pollReady()) {
+            const uint8_t mode[2] = {CmdSenseMode, kFingerMode};
+            bringUpErr = command(mode, sizeof(mode));
+            if (!bringUpErr) {
+                bringUpState = BringUpState::SenseFinish;
+                sender->setTimeoutMS(10);
+                return;
+            }
+            ++bringUpAttempt;
+            bringUpState = BringUpState::ChipId;
+            sender->setTimeoutMS(1);
+            return;
+        }
+        if (++bringUpWaitTicks <= 20) {
+            sender->setTimeoutMS(1);
+            return;
+        }
+        ++bringUpAttempt;
+        bringUpState = BringUpState::ChipId;
+        sender->setTimeoutMS(1);
+        return;
+    case BringUpState::SenseFinish: {
+        const uint8_t on = CmdSenseOn;
+        const uint8_t clear = CmdClearEvents;
+        bringUpErr = command(&on, 1);
+        if (!bringUpErr)
+            bringUpErr = command(&clear, 1);
+        if (!bringUpErr)
+            bringUpErr = writeRegister(RegInterrupt, kInterruptEnable);
+        if (bringUpErr) {
+            ++bringUpAttempt;
+            bringUpState = BringUpState::ChipId;
+            sender->setTimeoutMS(1);
+            return;
+        }
+        if (!announced)
+            IOLog("SwitchTouch: started (FTM4 firmware %02x%02x, config %02x/%02x)\n", bringUpId[3], bringUpId[4],
+                  bringUpId[5], bringUpId[6]);
+        announced = true;
+        running = true;
+        bringUpState = BringUpState::Running;
+        irq->enable();
+        return;
+    }
+    case BringUpState::Idle:
+    case BringUpState::Running:
+        return;
+    }
 }
 
 // I2C3's never-booted paths (TegraI2C.h), once a boot, before any event read can use them: the chip ID block just read
@@ -596,47 +701,27 @@ void SwitchTouch::checkPaths(const uint8_t *id, size_t size)
         (unsigned long long)ticksToUs(chained - began), (unsigned long long)ticksToUs(mach_absolute_time() - chained));
 }
 
-// Finger sense mode, sensing on, empty event stack, interrupt on (Linux fts_init; hekate touch_sense_enable).
-int SwitchTouch::enableSensing()
-{
-    const uint8_t mode[2] = {CmdSenseMode, kFingerMode};
-    const uint8_t on = CmdSenseOn;
-    const uint8_t clear = CmdClearEvents;
-    int err = command(mode, sizeof(mode));
-    IOSleep(10);
-    if (!err)
-        err = command(&on, 1);
-    if (!err)
-        err = command(&clear, 1);
-    if (!err)
-        err = writeRegister(RegInterrupt, kInterruptEnable);
-    return err;
-}
-
 void SwitchTouch::timerFired(OSObject *owner, IOTimerEventSource *sender)
 {
     auto *self = OSDynamicCast(SwitchTouch, owner);
     if (!self)
         return;
-    if (!self->running) {
-        if (!SwitchTouch::powerUp() || !self->bringUp())
-            return;
-        self->running = true;
-        self->irq->enable();
-#if DEVELOPMENT || DEBUG
-        switch_check_after_ms(sender, kWatchdogMS);
-#else
-        (void)sender;
-#endif
+    if (self->bringUpState != BringUpState::Running) {
+        self->stepBringUp(sender);
+        return;
     }
 #if DEVELOPMENT || DEBUG
-    else {
+    self->watchdogArmed = false;
 #if SWITCH_STATS_IO
-        self->logStats();
+    self->logStats();
 #endif
-        tegra_gpio_check_delivery(TEGRA_GPIO_TOUCH_INT, "SwitchTouch");
+    tegra_gpio_check_delivery(TEGRA_GPIO_TOUCH_INT, "SwitchTouch");
+    if (self->downCount > 0) {
+        self->watchdogArmed = true;
         switch_check_after_ms(sender, kWatchdogMS);
     }
+#else
+    (void)sender;
 #endif
 }
 
@@ -786,6 +871,22 @@ void SwitchTouch::interruptOccurred(OSObject *owner, IOInterruptEventSource *, i
         st.eventRead.add(ticksToUs(read - (readCount ? counted : began)));
     if (st.reports != reportsBefore)
         st.post.add(ticksToUs(self->postTicks));
+#endif
+#if DEVELOPMENT || DEBUG
+    if (self->running) {
+#if SWITCH_STATS_IO
+        const bool needWatchdog = self->downCount > 0 || st.irqs > 0;
+#else
+        const bool needWatchdog = self->downCount > 0;
+#endif
+        if (needWatchdog && !self->watchdogArmed) {
+            self->watchdogArmed = true;
+            switch_check_after_ms(self->timer, kWatchdogMS);
+        } else if (!needWatchdog && self->watchdogArmed) {
+            self->watchdogArmed = false;
+            self->timer->cancelTimeout();
+        }
+    }
 #endif
 }
 
@@ -995,7 +1096,20 @@ void SwitchTouch::handle(const uint8_t *event)
 {
     if (event[0] == EvReady) {  // the controller reset itself (ESD): its sensing and interrupt are off again
         releaseAll();
-        enableSensing();
+        running = false;
+        irq->disable();
+#if DEVELOPMENT || DEBUG
+        watchdogArmed = false;
+#endif
+        const uint8_t mode[2] = {CmdSenseMode, kFingerMode};
+        bringUpAttempt = 0;
+        if (!command(mode, sizeof(mode))) {
+            bringUpState = BringUpState::SenseFinish;
+            timer->setTimeoutMS(10);
+        } else {
+            bringUpState = BringUpState::ChipId;
+            timer->setTimeoutMS(1);
+        }
         return;
     }
     const uint8_t type = event[0] & 0x0f;
@@ -1094,11 +1208,10 @@ void SwitchTouch::flush(bool force, uint64_t overrideStamp, bool live)
 #else
     uint64_t stamp = overrideStamp ? overrideStamp : (reportStamp ? reportStamp : mach_absolute_time());
 #endif
-    const bool immediate = force || changed != 0 || lastPostedStamp == 0;
+    const bool immediate = force || changed != 0 || lastPostedStamp == 0 || moved || lastReportMoved;
     if (!immediate && stamp > lastPostedStamp) {
         const uint64_t elapsedUs = ticksToUs(stamp - lastPostedStamp);
-        const uint32_t minUs = (moved || lastReportMoved) ? kActiveReportIntervalUs : kStationaryReportIntervalUs;
-        if (elapsedUs < minUs)
+        if (elapsedUs < kStationaryReportIntervalUs)
             return;
     }
     if (stamp <= lastStamp)
@@ -1177,21 +1290,31 @@ void SwitchTouch::releaseAll()
 void SwitchTouch::powerDown()
 {
     timer->cancelTimeout();
-    if (!running)
+    bringUpState = BringUpState::Idle;
+#if DEVELOPMENT || DEBUG
+    watchdogArmed = false;
+#endif
+    if (!running && !powered)
         return;
-    irq->disable();
-    releaseAll();
-    running = false;
+    if (running) {
+        irq->disable();
+        releaseAll();
+        running = false;
+    }
 #if SWITCH_STATS_IO
     lastContactIrq = 0;
 #endif
-    switch_als_supply(false);  // first: the sensor powers down while it still has LDO6
+    if (alsSupplied) {
+        alsSupplied = false;
+        switch_als_supply(false);  // first: the sensor powers down while it still has LDO6
+    }
     tegra_gpio_output(TEGRA_GPIO_TOUCH_RESET, 0);
     uint8_t ldo = 0;
     if (!tegra_i2c_read(kPmicBus, kPmic, kLdo6Cfg, &ldo, 1)) {
         ldo = static_cast<uint8_t>(ldo & ~static_cast<unsigned>(kLdoModeNormal));
         (void)tegra_i2c_write(kPmicBus, kPmic, kLdo6Cfg, &ldo, 1);
     }
+    powered = false;
 }
 
 // System sleep (SwitchSuspend's sleep and wake actions, thread context, I2C up). After SC7 the panel stays down while
@@ -1210,9 +1333,9 @@ void SwitchTouch::resume()
 {
     loop->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            const auto *self = static_cast<SwitchTouch *>(owner);
+            auto *self = static_cast<SwitchTouch *>(owner);
             if (!self->screenOff)
-                self->timer->setTimeoutMS(1);
+                self->scheduleBringUp();
             return kIOReturnSuccess;
         },
         this);
@@ -1228,8 +1351,8 @@ void SwitchTouch::displayPower(bool on)
             self->screenOff = arg == nullptr;
             if (self->screenOff) {
                 self->powerDown();
-            } else if (!self->running) {
-                self->timer->setTimeoutMS(1);
+            } else if (!self->running && self->bringUpState == BringUpState::Idle) {
+                self->scheduleBringUp();
             }
             return kIOReturnSuccess;
         },

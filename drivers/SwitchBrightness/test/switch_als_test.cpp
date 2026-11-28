@@ -28,6 +28,7 @@ uint16_t gData0 = 372;
 uint16_t gData1 = 132;
 bool gDisplayOn = true;
 IOReturn gDispatchStatus = kIOReturnSuccess;
+
 struct FakeHidDevice : IOService {
     SwitchHIDKind kind = kSwitchHIDTouch;
     IOWorkLoop *sharedLoop = nullptr;
@@ -497,4 +498,50 @@ TEST(SwitchALS, SharesWorkLoopWithHidDevice)
 
     // SwitchALS::free() drops its loop reference while the HID device keeps its retained reference.
     resetALS();
+}
+
+TEST(SwitchALS, LowLuxDeadbandAndAdaptiveSteadyPollingBackoff)
+{
+    resetALS();
+    initEventVtable();
+    gData0 = 0;
+    gData1 = 0;  // 0 lux dark room
+
+    ASSERT_EQ(switch_als_start(), 0);
+    ASSERT_GE(IOTimerEventSource::all.size(), 2u);
+    IOTimerEventSource *clock = IOTimerEventSource::all[0];
+
+    switch_als_supply(true);
+    setReportInterval(250000);
+    clock->fire();  // first sample (0 lux) always dispatched; gain steps 64x -> 128x (skip = 1)
+    ASSERT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(gDispatched[0].level, 0u);
+    EXPECT_EQ(clock->lastIntervalUS, 250000u);
+
+    clock->fire();  // skipped conversion while 128x settles
+    EXPECT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(clock->lastIntervalUS, 250000u);
+
+    // Dark-room 0 <-> 1..2 lux noise stays inside the 3 lux deadband (no CoreBrightness ramp storms)
+    // and steadily backs off polling toward 1 s.
+    for (unsigned i = 0; i < 4; ++i) {
+        gData0 = (i & 1u) ? 10 : 0;  // 0..1 lux at 128x
+        gData1 = 0;
+        clock->fire();
+    }
+    EXPECT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(clock->lastIntervalUS, 500000u);
+
+    for (unsigned i = 0; i < 4; ++i)
+        clock->fire();
+    EXPECT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(clock->lastIntervalUS, switch_als::kSteadyMaxIntervalUS);
+
+    // Real ambient light jump (> 3 lux) dispatches immediately and resets cadence back to base ReportInterval.
+    gData0 = 600;
+    gData1 = 210;
+    clock->fire();
+    ASSERT_EQ(gDispatched.size(), 2u);
+    EXPECT_GT(gDispatched[1].level, 3u);
+    EXPECT_EQ(clock->lastIntervalUS, 250000u);
 }

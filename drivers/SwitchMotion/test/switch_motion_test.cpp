@@ -742,6 +742,7 @@ static void teardown()
         gMotion->detach(IOService::getResourceService());  // the attachment's reference: frees it
     gMotion = nullptr;
     IOInterruptEventSource::all.clear();
+    IOTimerEventSource::all.clear();
     IOTimerEventSource::last = nullptr;
     for (HidDevice *device : gHid)
         device->release();
@@ -973,10 +974,14 @@ static void icm42607Session()
     expectReports(kSwitchHIDGyro, 4, -174532, 349065, 17027, "42607 gyro reports");
     expectReports(kSwitchHIDAccelerometer, 2, 24414, -48828, -1000000, "42607 accel decimated to 100 Hz");
 
-    // Both clients gone: routing off first, then the sensors (at the lowest rate's settings, as at start);
-    // data-ready masked, watchdog cancelled.
+    // Gyro gone: step-down holds off for kStepDownHoldoffMS (zero SPI4 ops), then steps down when holdoff fires;
+    // both clients gone powers down immediately.
     setInterval(kSwitchHIDGyro, 0);
-    expectOps({"W 20 09", "W 21 29", "W 23 36", "W 24 46", "W 1f 03", "W 2d 08"}, "42607 gyro gone");
+    expectOps({}, "42607 gyro gone holds off step-down");
+    REQUIRE(IOTimerEventSource::all.size() >= 2);
+    check(IOTimerEventSource::all[0]->armed && IOTimerEventSource::all[0]->ms == 2000, "42607 step-down holdoff armed");
+    IOTimerEventSource::all[0]->fire();
+    expectOps({"W 20 09", "W 21 29", "W 23 36", "W 24 46", "W 1f 03", "W 2d 08"}, "42607 gyro gone after holdoff");
     setInterval(kSwitchHIDAccelerometer, 0);
     expectOps({"W 2d 00", "W 20 0c", "W 21 2c", "W 23 37", "W 24 47", "W 1f 00"}, "42607 off");
     expectLog("os_log: SwitchMotion: off", "42607 off");
@@ -1526,6 +1531,50 @@ static void lsm6ds3hDeviceMotionGaps()
     teardown();
 }
 
+static void icm42607StepDownHoldoff()
+{
+    Icm42607 chip;
+    check(start(chip), "holdoff: started");
+    gChip->ops.clear();
+
+    // Start at 200 Hz gyro + 100 Hz accel (step-up is immediate).
+    setInterval(kSwitchHIDAccelerometer, 10000);
+    setInterval(kSwitchHIDGyro, 5000);
+    gChip->ops.clear();
+
+    // Rapid 200 -> 60 -> 200 Hz toggles within the 2 s holdoff cause ZERO SPI4 reconfigs.
+    REQUIRE(IOTimerEventSource::all.size() >= 2);
+    IOTimerEventSource *holdoff = IOTimerEventSource::all[0];
+    for (unsigned i = 0; i < 5; ++i) {
+        setInterval(kSwitchHIDGyro, 16667);
+        check(holdoff->armed && holdoff->ms == 2000, "holdoff: armed on step-down");
+        setInterval(kSwitchHIDGyro, 5000);
+        check(!holdoff->armed, "holdoff: cancelled on return to 200 Hz");
+    }
+    expectOps({}, "holdoff: rapid cadence toggles produce zero SPI4 ops");
+
+    // Sustained step-down applies once the 2 s timer expires.
+    setInterval(kSwitchHIDGyro, 16667);
+    expectOps({}, "holdoff: step-down deferred");
+    check(holdoff->armed, "holdoff: timer armed");
+    holdoff->fire();
+    expectOps({"W 20 09", "W 21 29", "W 23 36", "W 24 46", "W 1f 0f", "W 2d 08"}, "holdoff: stepped down to 100 Hz");
+    check(!holdoff->armed, "holdoff: timer cleared after step-down");
+
+    // Step-up back to 200 Hz is immediate.
+    setInterval(kSwitchHIDGyro, 5000);
+    expectOps({"W 20 08", "W 21 28", "W 23 34", "W 24 44", "W 1f 0f", "W 2d 08"}, "holdoff: step-up immediate");
+
+    // Full off (all clients gone) cancels holdoff and powers down immediately.
+    setInterval(kSwitchHIDGyro, 0);
+    check(holdoff->armed, "holdoff: gyro-off deferred while accel stays on");
+    setInterval(kSwitchHIDAccelerometer, 0);
+    check(!holdoff->armed, "holdoff: full-off cancels pending holdoff");
+    expectOps({"W 2d 00", "W 20 0c", "W 21 2c", "W 23 37", "W 24 47", "W 1f 00"}, "holdoff: full-off immediate");
+    expectClean("holdoff");
+    teardown();
+}
+
 static void sharedWorkLoop()
 {
     Icm42607 chip;
@@ -1598,6 +1647,11 @@ TEST(SwitchMotion, Lsm6ds3hSession)
 TEST(SwitchMotion, Lsm6ds3hDeviceMotionGaps)
 {
     lsm6ds3hDeviceMotionGaps();
+}
+
+TEST(SwitchMotion, Icm42607StepDownHoldoff)
+{
+    icm42607StepDownHoldoff();
 }
 
 TEST(SwitchMotion, SharedWorkLoop)

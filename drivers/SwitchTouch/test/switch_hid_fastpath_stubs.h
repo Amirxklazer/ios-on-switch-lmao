@@ -2,6 +2,7 @@
 // Minimal host stubs for testing drivers/SwitchTouch/SwitchHIDFastPath.cpp directly.
 #ifndef SWITCH_TEST_SWITCH_HID_FASTPATH_STUBS_H
 #define SWITCH_TEST_SWITCH_HID_FASTPATH_STUBS_H
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
@@ -51,25 +52,25 @@ inline void IOLog(const char *, ...)
 {}
 
 class OSObject {
-    mutable int refs = 1;
+    mutable std::atomic<int> refs{1};
 
 public:
     virtual ~OSObject() = default;
 
     void retain() const
     {
-        ++refs;
+        refs.fetch_add(1, std::memory_order_relaxed);
     }
 
     void release() const
     {
-        if (--refs == 0)
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete this;
     }
 
     int refCount() const
     {
-        return refs;
+        return refs.load(std::memory_order_acquire);
     }
 };
 

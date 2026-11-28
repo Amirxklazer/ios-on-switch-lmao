@@ -116,9 +116,13 @@ TEST(DirectScanoutSource, SlotsHoldTheSurfaceTheyScan)
     EXPECT_TRUE(method("void checkFlip(bool atFrameEnd)")
                     .before("releaseIdleDirectReads();", "retireThrough(entrySeq[asked], stamp);"));
     EXPECT_TRUE(method("static bool holdLayout(").has("tegra_gm20b_surface_hold("));
-    const CodeText drop = method("void dropSlot(unsigned k)");
+    const CodeText drop = method("void dropSlotInternal(unsigned k, bool publish)");
     EXPECT_TRUE(drop.before("probeDomain.unmap(", "tegra_gm20b_surface_unhold(slot.layout);"));
     EXPECT_TRUE(drop.before("tegra_gm20b_surface_unhold(slot.layout);", "OSSafeReleaseNULL(slot.surface);"));
+    EXPECT_TRUE(method("void dropSlot(unsigned k)").has("dropSlotInternal(k, true);"));
+    EXPECT_TRUE(
+        method("void publishRefreshProperties()").has("setProperty(\"IOMFBUUID\", kSwitchPrimaryDisplayUUID);"));
+    EXPECT_TRUE(code().has("static constexpr bool frameHists = SWITCH_FRAME_TIMELINE;"));
 }
 
 TEST(DirectScanoutSource, NeverReplacedAcrossLayouts)

@@ -616,8 +616,11 @@ public:
         setProperty("ProductID", static_cast<unsigned long long>(profile->productID), 32);
         setProperty("Manufacturer", "Nintendo");
         setProperty("Built-In", true);
-        if (profile == &kProfiles[kSwitchHIDTouch])
+        if (profile == &kProfiles[kSwitchHIDTouch]) {
             setProperty("ReportInterval", static_cast<unsigned long long>(kSwitchTouchReportIntervalUs), 32);
+            setProperty("DisplayUUID", kSwitchPrimaryDisplayUUID);
+            setProperty("DisplayIntegrated", true);
+        }
         if (isLight())
             setProperty("ReportInterval", static_cast<unsigned long long>(kSwitchLightReportIntervalUs), 32);
         if (profile == &kProfiles[kSwitchHIDOrientation])

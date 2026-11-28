@@ -143,7 +143,7 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
     scanout = {};
     slot.tiled = image.surfaceKind != 0;
     slot.used = ++planeSlotUses;
-    cleanDomain();
+    cleanDomainFresh();
     planeNoteMapped(slot.mappedAllocation, slot.mappedGeneration);
     if (stats)
         ++stPlaneMaps;

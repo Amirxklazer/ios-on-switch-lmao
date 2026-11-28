@@ -4,6 +4,7 @@
 
 #import <Foundation/Foundation.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/loader.h>
@@ -17,7 +18,9 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include "MetalABI.h"
 #include "SwitchCompileReply.h"
@@ -162,31 +165,101 @@ void keepReply(const std::string &dir, const std::string &name, const uint8_t uu
 #endif
 }
 
-void *runWork(void *work)
-{
-    @autoreleasepool {
-        (*static_cast<const std::function<void()> *>(work))();
+// Persistent 16 MiB-stack worker for the Metal front end (which recurses past a pool worker's 512 KiB stack).
+// Reusing one thread avoids per-compile pthread_create/join and 16 MiB stack mmap/munmap overhead.
+class LargeStackWorker {
+public:
+    ~LargeStackWorker()
+    {
+        stop();
     }
-    return nullptr;
-}
 
-// The front end recurses deeply (it was written for MTLCompilerService's threads): a pool worker's 512 KiB stack is too
-// small for it, so it runs on a thread of its own with a 16 MiB stack, at the class of the worker that waits for it
-bool onLargeStack(const std::function<void()> &work)
-{
-    pthread_attr_t attr;
-    if (pthread_attr_init(&attr))
-        return false;
-    const qos_class_t qos = qos_class_self();
-    pthread_t thread;
-    const bool made = !pthread_attr_setstacksize(&attr, 16u << 20) &&
-                      (qos == QOS_CLASS_UNSPECIFIED || !pthread_attr_set_qos_class_np(&attr, qos, 0)) &&
-                      !pthread_create(&thread, &attr, runWork, const_cast<std::function<void()> *>(&work));
-    pthread_attr_destroy(&attr);
-    if (made)
-        pthread_join(thread, nullptr);
-    return made;
-}
+    bool run(const std::function<void()> &work)
+    {
+        std::unique_lock<std::mutex> g(lock_);
+        if (!started_ && !startLocked())
+            return false;
+        task_ = &work;
+        taskQos_ = qos_class_self();
+        done_ = false;
+        wake_.notify_one();
+        finished_.wait(g, [&] {
+            return done_;
+        });
+        return true;
+    }
+
+private:
+    static void *entry(void *arg)
+    {
+        static_cast<LargeStackWorker *>(arg)->loop();
+        return nullptr;
+    }
+
+    bool startLocked()
+    {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr))
+            return false;
+        const bool ok = !pthread_attr_setstacksize(&attr, 16u << 20) &&
+                        !pthread_create(&thread_, &attr, &LargeStackWorker::entry, this);
+        pthread_attr_destroy(&attr);
+        started_ = ok;
+        return ok;
+    }
+
+    void loop()
+    {
+        std::unique_lock<std::mutex> g(lock_);
+        for (;;) {
+            wake_.wait(g, [&] {
+                return task_ != nullptr || stopping_;
+            });
+            if (stopping_ && !task_)
+                return;
+            const std::function<void()> *work = task_;
+            const qos_class_t qos = taskQos_;
+            task_ = nullptr;
+            g.unlock();
+            if (qos != QOS_CLASS_UNSPECIFIED)
+                pthread_set_qos_class_self_np(qos, 0);
+            @autoreleasepool {
+                (*work)();
+            }
+            g.lock();
+            done_ = true;
+            finished_.notify_one();
+        }
+    }
+
+    void stop()
+    {
+        std::unique_lock<std::mutex> g(lock_);
+        if (!started_)
+            return;
+        stopping_ = true;
+        wake_.notify_one();
+        g.unlock();
+        pthread_join(thread_, nullptr);
+        started_ = false;
+    }
+
+    std::mutex lock_;
+    std::condition_variable wake_, finished_;
+    pthread_t thread_{};
+    bool started_ = false;
+    bool stopping_ = false;
+    bool done_ = false;
+    const std::function<void()> *task_ = nullptr;
+    qos_class_t taskQos_ = QOS_CLASS_UNSPECIFIED;
+};
+
+struct PendingReply {
+    std::string dir, name, request;
+    uint8_t uuid[16];
+    uint32_t type;
+    gm20b::MadeLibrary made;
+};
 
 struct Answer {
     bool called = false, refused = false;
@@ -219,12 +292,21 @@ struct CodeGen::State {
     CodeGenPaths paths;
     std::mutex loadLock;
     std::mutex lock;
+    LargeStackWorker worker;
+    dispatch_queue_t replyQueue = nullptr;
     std::atomic<bool> loaded{false};
     std::string refusal;
     Create create = nullptr;
     Build build = nullptr;
     void *service = nullptr;
     uint8_t uuid[16] = {};
+
+    ~State()
+    {
+        if (replyQueue)
+            dispatch_sync(replyQueue, ^{
+                          });
+    }
 
     bool load(std::string &why);
 };
@@ -263,6 +345,9 @@ bool CodeGen::State::load(std::string &why)
 CodeGen::CodeGen(CodeGenPaths paths) : state_(std::make_unique<State>())
 {
     state_->paths = std::move(paths);
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
+    state_->replyQueue = dispatch_queue_create("com.brunostjohn.switch.shadercompiler.replies", attr);
 }
 
 CodeGen::~CodeGen() = default;
@@ -292,7 +377,7 @@ int32_t CodeGen::make(const Prepared &p, std::string &entry, std::string &why)
         if (!s.service && !(s.service = s.create("SwitchShaderCompiler")))
             return why = "the system's Metal compiler made no code generation service", TegraGM20BCompileUnavailable;
         Answer *answer = &a;
-        ran = onLargeStack([&] {
+        ran = s.worker.run([&] {
             s.build(s.service, nullptr, r.codeGenType, request.data(), request.size(),
                     ^(int32_t status, const void *reply, size_t length, const char *message) {
                         answered(*answer, status, static_cast<const uint8_t *>(reply), length, message);
@@ -308,8 +393,23 @@ int32_t CodeGen::make(const Prepared &p, std::string &entry, std::string &why)
         entry = gm20b::encodeLibraryEntry(p.content, nullptr, a.log);
         return TegraGM20BCompileRefused;
     }
-    keepReply(s.paths.replies, name, s.uuid, r.codeGenType, request, a.made);
     entry = gm20b::encodeLibraryEntry(p.content, &a.made, "");
+    if (s.replyQueue) {
+        auto pending = std::make_shared<PendingReply>();
+        pending->dir = s.paths.replies;
+        pending->name = name;
+        memcpy(pending->uuid, s.uuid, sizeof pending->uuid);
+        pending->type = r.codeGenType;
+        pending->request = request;
+        pending->made = std::move(a.made);
+        dispatch_async(s.replyQueue, ^{
+            @autoreleasepool {
+                keepReply(pending->dir, pending->name, pending->uuid, pending->type, pending->request, pending->made);
+            }
+        });
+    } else {
+        keepReply(s.paths.replies, name, s.uuid, r.codeGenType, request, a.made);
+    }
     return TegraGM20BCompileMade;
 }
 

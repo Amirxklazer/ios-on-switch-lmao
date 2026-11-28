@@ -76,7 +76,7 @@ bool completionFlipIdle() const
 // The completion's: its window A flip is written, and the frame-end action will run its pass.
 bool completionFlipCarries() const
 {
-    return SwitchFlipWord::stateOf(__atomic_load_n(&completionFlip.bits, __ATOMIC_SEQ_CST)) ==
+    return SwitchFlipWord::stateOf(__atomic_load_n(&completionFlip.bits, __ATOMIC_ACQUIRE)) ==
                SwitchFlipWord::kWritten &&
            mediaFlipIdle();
 }
@@ -129,7 +129,7 @@ int offerWithCompletionFlip(const TegraScanoutCopy &copy, int entry)
 // The claimer, holding kClaimed with interrupts off: dsb, then six posted stores.
 void writeCompletionFlipStores()
 {
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
     if (completionFlip.layout) {
         dc[kWinAKind] = completionFlip.kind;
         dc[kWinAStride] = completionFlip.stride;

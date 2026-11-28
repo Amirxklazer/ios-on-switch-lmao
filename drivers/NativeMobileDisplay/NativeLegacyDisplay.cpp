@@ -562,7 +562,7 @@ void restorePitchOnPanic(const char *message)
             update |= kWinBUpdate | kWinCUpdate;
             request |= kWinBActReq | kWinCActReq;
         }
-        __asm__ volatile("dsb sy" ::: "memory");
+        __asm__ volatile("dsb oshst" ::: "memory");
         dc[kDcStateControl] = update;
         dc[kDcStateControl] = request;
     } else if (gPanicRestore
@@ -571,7 +571,7 @@ void restorePitchOnPanic(const char *message)
         dc[kWinBBase + native_planes::kOptions] = 0;
         dc[kWinCBase + native_planes::kOptions] = 0;
         TegraDisplayColor::bypassForPanic(dc);
-        __asm__ volatile("dsb sy" ::: "memory");
+        __asm__ volatile("dsb oshst" ::: "memory");
         dc[kDcStateControl] = kGeneralUpdate | kWinBUpdate | kWinCUpdate;
         dc[kDcStateControl] = kGeneralActReq | kWinBActReq | kWinCActReq;
     }
@@ -2607,7 +2607,7 @@ private:
         if (self->hwSuspended)
             return;  // unclocked for SC7
         const SwitchMMIOWords dc = self->dc;
-        __asm__ volatile("dsb sy" ::: "memory");
+        __asm__ volatile("dsb oshst" ::: "memory");
         dc[kDcWindowHeader] = kWindowASelect;
         if (!self->tapeStrideSet) {
             dc[kWinLineStride] = (self->pitchStride & ~0xffffu) | kTapeStride;
@@ -2948,7 +2948,7 @@ private:
     void probeWritePixel(uint32_t value)
     {
         *reinterpret_cast<volatile uint32_t *>(surfaceMapping(probeSurface)->getVirtualAddress()) = value;
-        __asm__ volatile("dsb sy" ::: "memory");
+        __asm__ volatile("dsb oshst" ::: "memory");
     }
 
     // A window other than A that DC A would fetch for (windows B and C, WIN_ENABLE in their active options).
@@ -2994,7 +2994,7 @@ private:
         uintptr_t low = 0;
         uintptr_t high = 0;
         probeDomain.takeDirty(&low, &high);
-        switch_dcache_clean_invalidate(probeTables.va, static_cast<uint64_t>(kProbeTables) * 4096);
+        switch_dcache_clean(probeTables.va, static_cast<uint64_t>(kProbeTables) * 4096);
         probeSwgroupWas = tegra_smmu_read(TEGRA_SMMU_DC_ASID);
         return tegra_smmu_attach(TEGRA_SMMU_ASID_DISPLAY, probeDomain.ptb(), TEGRA_SMMU_DC_ASID,
                                  TEGRA_SMMU_TRANSLATION_ENABLE_0, kDisplay0aTranslation, probeLine,
@@ -3233,7 +3233,7 @@ private:
 
     void scanoutMemoryBarrier()
     {
-        __asm__ volatile("dsb sy" ::: "memory");
+        __asm__ volatile("dsb oshst" ::: "memory");
     }
 
     // From the first change to window A (the console tape or the rotation) on, a panic may have to put hekate's pitch window back
@@ -3263,7 +3263,7 @@ private:
         dc[kWinbufHOffset] = pitchHOffset;
         dc[kWinbufStartAddr] = surfaceAddress(0);
         dc[kWinOptions] = pitchOptions;
-        __asm__ volatile("dsb sy" ::: "memory");
+        __asm__ volatile("dsb oshst" ::: "memory");
         dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate;
         dc[kDcStateControl] = kGeneralActReq | kWinAActReq;
         dc[kDcRegActControl] = pitchActControl;
@@ -3867,7 +3867,7 @@ public:
                 native_legacy_transfer_observed(kIOReturnBadArgument, request, 0);
                 return;
             }
-            __asm__ volatile("dsb sy" ::: "memory");
+            __asm__ volatile("dsb oshst" ::: "memory");
             scanReturnBlank(request);
             noteTaken(request, kickAt);  // before the flip, which carries it to the present
             if (colourBlank && latchRetire && !scanoutStopped && !hwSuspended)
@@ -4058,7 +4058,7 @@ public:
             }
             stored = length;
         }
-        __asm__ volatile("dsb sy" ::: "memory");
+        __asm__ volatile("dsb oshst" ::: "memory");
         {
             const uint64_t copyEnd = counterNow();
             native_legacy_copy_timing_observed(copyEnd - copyStart, stored);
@@ -4312,7 +4312,7 @@ public:
                     swizzle(job.target, source, job.source->getLength(), job.stride, job.width, job.height, job.tiled);
                 if (job.swizzled == kSwizzleFailed)
                     job.status = kIOReturnBadArgument;
-                __asm__ volatile("dsb sy" ::: "memory");
+                __asm__ volatile("dsb oshst" ::: "memory");
                 const uint64_t end = counterNow();
                 job.copy = end - start;
                 if (stats)
@@ -4852,7 +4852,17 @@ public:
     // The table entries just written, to memory, then the SMMU's caches for the display's ASID.
     void cleanDomain()
     {
-        switch_smmu_publish(probeDomain, TEGRA_SMMU_ASID_DISPLAY, SWITCH_DCACHE_CLEAN_INVALIDATE);
+        switch_smmu_publish(probeDomain, TEGRA_SMMU_ASID_DISPLAY, SWITCH_DCACHE_CLEAN);
+    }
+
+    void cleanDomainFresh()
+    {
+        switch_smmu_publish_fresh(probeDomain, TEGRA_SMMU_ASID_DISPLAY, SWITCH_DCACHE_CLEAN);
+    }
+
+    void cleanDomainGranules()
+    {
+        switch_smmu_publish_granules(probeDomain, TEGRA_SMMU_ASID_DISPLAY, SWITCH_DCACHE_CLEAN);
     }
 
     // Under the gate, in the kick: the swap's surface into its slot, and a fence-only GPU present for it; its completion flips
@@ -5420,6 +5430,7 @@ public:
     {
         setInternalDisplay(true);
         setProperty("IOMFBDisplayExternal", kOSBooleanFalse);
+        setProperty("IOMFBUUID", kSwitchPrimaryDisplayUUID);
         IOWorkLoop *loop = getWorkLoop();
         if (!loop || loop->runAction(&publishRefreshGated, this) != kIOReturnSuccess) {
             IOLog("SwitchDisplay: IOMobileFramebufferLegacy::setDisplayRefreshProperties failed: no "

@@ -186,7 +186,7 @@ inline void switch_dcache_clean_invalidate(const void *, uint64_t)
 
 inline void switch_dcache_hw_pages(switch_dcache_op op, const uint64_t *, size_t count)
 {
-    EXPECT_EQ(op, SWITCH_DCACHE_CLEAN_INVALIDATE);
+    EXPECT_EQ(op, SWITCH_DCACHE_CLEAN);
     ++hwPageCleanCalls;
     hwPageCleanPages += unsigned(count);
 }
@@ -252,7 +252,8 @@ struct Display {
     using PlaneSet = switch_display::Composition;
     PlaneSet planeNext;
     bool planeNextSet = false, stats = true, windowIdle = false;
-    uint32_t planeSlotUses = 0, stPlaneMaps = 0, stPlaneRemaps = 0, stPlaneNative = 0, flushes = 0;
+    uint32_t planeSlotUses = 0, stPlaneMaps = 0, stPlaneRemaps = 0, stPlaneNative = 0, flushes = 0, freshPublishes = 0,
+             granuleFlushes = 0;
     bool busy[kPlaneSlots] = {};
     Mapping probeDomain;
 
@@ -281,6 +282,18 @@ struct Display {
 
     void cleanDomain()
     {
+        ++flushes;
+    }
+
+    void cleanDomainFresh()
+    {
+        ++freshPublishes;
+        ++flushes;
+    }
+
+    void cleanDomainGranules()
+    {
+        ++granuleFlushes;
         ++flushes;
     }
 

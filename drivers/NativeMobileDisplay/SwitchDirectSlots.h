@@ -77,9 +77,12 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         switch_native_scanout_release(&snapshot);
         return kNoBuffer;
     }
-    dropSlot(static_cast<unsigned>(victim));
+    const bool hadPages = slot.pages != 0;
+    dropSlotInternal(static_cast<unsigned>(victim), false);
     const uint64_t iova = kProbeSlot + static_cast<uint64_t>(victim) * kSlotSpan;
     if (memory->prepare(kIODirectionOut) != kIOReturnSuccess) {
+        if (hadPages)
+            cleanDomain();
         switch_native_scanout_release(&snapshot);
         return kNoBuffer;
     }
@@ -114,7 +117,10 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         dropSlot(static_cast<unsigned>(victim));
         return kNoBuffer;
     }
-    cleanDomain();
+    if (hadPages)
+        cleanDomain();
+    else
+        cleanDomainFresh();
     return kSlot0 + victim;
 }
 
@@ -186,8 +192,7 @@ static bool surfaceCompressed(IOMemoryDescriptor *memory)
     return surfaceCompressedPa(surfaceFirstPa(memory));
 }
 
-// A slot's mapping and its surface given back (it is neither scanned nor asked for).
-void dropSlot(unsigned k)
+void dropSlotInternal(unsigned k, bool publish)
 {
     releaseScanoutBacking(k);
     DirectSlot &slot = slots[k];
@@ -205,7 +210,14 @@ void dropSlot(unsigned k)
         switch_native_scanout_release(storage);
     slot = {};
     slot.read = storage;
-    cleanDomain();
+    if (publish)
+        cleanDomainGranules();
+}
+
+// A slot's mapping and its surface given back (it is neither scanned nor asked for).
+void dropSlot(unsigned k)
+{
+    dropSlotInternal(k, true);
 }
 
 void releaseIdleDirectReads()

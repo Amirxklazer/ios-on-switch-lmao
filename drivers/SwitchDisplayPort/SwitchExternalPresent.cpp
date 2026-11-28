@@ -293,7 +293,8 @@ bool SwitchExternalScreen::frameEnd(uint64_t stamp, uint64_t continuous)
     return true;
 }
 
-#if DEVELOPMENT || DEBUG
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_DISPLAY) && \
+    SWITCH_STATS_DISPLAY
 // One line for each layer shape a clone swap brings: the layers, their formats, layouts and rectangles, and the windows.
 void SwitchExternalScreen::noteShape(uint32_t updated, const native_planes::Layer layers[], const bool present[],
                                      const switch_external::Plan &plan, const int slotOf[])

@@ -149,6 +149,9 @@ private:
     }
 
     std::mutex publishLock_;
+    std::mutex registerLock_;
+    const uint8_t *registeredBase_ = nullptr;
+    uint64_t registeredBytes_ = 0;
 
     void persist();
 
@@ -258,6 +261,15 @@ void Service::persist()
                      errno);
     if (!log_.persist())
         os_log_error(logger(), "SwitchShaderCompiler: the request log not synced (%d)", errno);
+    if (store_.needsCompaction()) {
+        bool compacted = false;
+        std::string why;
+        if (!store_.compactIfCrowded(compacted, why)) {
+            os_log_error(logger(), "SwitchShaderCompiler: background store compaction failed: %{public}s", why.c_str());
+        } else if (compacted && !registerStore(uint64_t(TEGRA_STACK_KEY), why)) {
+            os_log_error(logger(), "SwitchShaderCompiler: registering compacted store failed: %{public}s", why.c_str());
+        }
+    }
 #if SWITCH_DEBUG && SWITCH_METAL_STATS
     static uint32_t syncs = 0;  // the persister's serial queue alone runs this
     os_log(logger(), "SwitchShaderCompiler: store and request log synced in %llu us (sync %u)",
@@ -445,7 +457,13 @@ bool Service::kernelGaveUp()
 
 bool Service::registerStore(uint64_t stack, std::string &why, StartFailure *failure)
 {
-    TegraGM20BAbiCompilerRegister in = {uint64_t(uintptr_t(store_.base())), store_.mappedBytes(), stack, restarts(), 0};
+    std::lock_guard<std::mutex> r(registerLock_);
+    const uint8_t *base = nullptr;
+    uint64_t bytes = 0;
+    store_.mapping(base, bytes);
+    if (base && base == registeredBase_ && bytes == registeredBytes_)
+        return true;
+    TegraGM20BAbiCompilerRegister in = {uint64_t(uintptr_t(base)), bytes, stack, restarts(), 0};
     TegraGM20BAbiCompilerRegisterReply reply = {};
     const int registered = call(TegraGM20BMethodCompilerRegister, &in, sizeof in, &reply, sizeof reply);
     if (registered) {
@@ -455,6 +473,8 @@ bool Service::registerStore(uint64_t stack, std::string &why, StartFailure *fail
             *failure = registrationFailure(registered);
         return why = text, false;
     }
+    registeredBase_ = base;
+    registeredBytes_ = bytes;
     os_log(logger(),
            "SwitchShaderCompiler: store registered at %llu ms of uptime: %{public}s, %u entries, generation %u, "
            "stack %016llx",

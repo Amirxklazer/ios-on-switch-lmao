@@ -256,7 +256,7 @@ void planeFlipOnly(const PlaneSet &p)
     uint32_t request = 0;
     if (!planeStage(p, update, request))
         return;
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
     dc[kDcStateControl] = update;
     dc[kDcStateControl] = request;
 }

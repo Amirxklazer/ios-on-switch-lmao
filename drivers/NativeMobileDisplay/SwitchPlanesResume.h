@@ -29,7 +29,7 @@ void planesResume()
     const bool over = now.on();
     planeBlending = !over;  // force the write: the cold init put hekate's values back
     planeBlendA(over, update, request);
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
     dc[kDcStateControl] = update;
     dc[kDcStateControl] = request;
     if (planeHeldSet) {

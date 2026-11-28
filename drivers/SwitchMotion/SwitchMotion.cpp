@@ -94,7 +94,8 @@ extern "C" bool switch_display_is_on(void);  // ../SwitchBrightness/SwitchBackli
 namespace {
 constexpr unsigned kBus = 4, kChipSelect = 0;
 constexpr uint32_t kWatchdogMS = 1000;  // with as much leeway (switch_check_after_ms): no wakeup of its own
-constexpr unsigned kStuckLimit = 64;    // data-ready interrupts in a row with no new data: INT2 is stuck high
+constexpr uint32_t kStepDownHoldoffMS = 2000;
+constexpr unsigned kStuckLimit = 64;  // data-ready interrupts in a row with no new data: INT2 is stuck high
 
 // Device orientation (file comment). Off: the service is not published (the device orientation stays unknown).
 // LandscapeOnly: face up/down and the two landscapes only (the interface can turn 180 degrees, never to portrait).
@@ -495,6 +496,7 @@ class SwitchMotion : public IOService {
     IOWorkLoop *loop = nullptr;
     IOFilterInterruptEventSource *irq = nullptr;  // PX2, data-ready
     IOInterruptEventSource *kick = nullptr;       // no provider: a report interval changed (feature handler)
+    IOTimerEventSource *stepDownTimer = nullptr;
     IOTimerEventSource *watchdog = nullptr;
     IOService *hid[2] = {}, *orientationHid = nullptr, *motionHid = nullptr;
     bool displayLit = true;  // the panel is on (switch_motion_display_power; atomics), so the detector runs
@@ -507,6 +509,7 @@ class SwitchMotion : public IOService {
 
     // Work loop state.
     bool converting = false, suspended = false, on[2] = {}, stream[2] = {};
+    bool stepDownPending = false;
     bool broken = false;       // the part misbehaved on its first boots: logged once, motion off for this boot (giveUp)
     int busError = 0;          // the first failed SPI transfer's error (transferFailed); none is attempted after it
     bool firstLogged = false;  // the boot's first trusted accelerometer sample was logged (post)
@@ -578,6 +581,7 @@ class SwitchMotion : public IOService {
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *sender);
     static void interruptOccurred(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void kicked(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void stepDownFired(OSObject *owner, IOTimerEventSource *sender);
     static void watchdogFired(OSObject *owner, IOTimerEventSource *sender);
     void readRegisters(uint8_t reg, uint8_t *buffer, size_t length);
     void writeRegister(uint8_t reg, uint8_t value);
@@ -590,7 +594,7 @@ class SwitchMotion : public IOService {
     void route(bool any, unsigned fifoWatermark);
     bool configureFifo(unsigned fifoWatermark);
     void fifoFailed(const char *what);
-    void apply();
+    void apply(bool allowStepDown = false);
     void sample();
     void drainFifo(uint64_t now);
     void post(Sensor sensor, const int16_t raw[3], uint64_t now);
@@ -910,6 +914,8 @@ void SwitchMotion::fifoFailed(const char *what)
 void SwitchMotion::giveUp()
 {
     broken = true;
+    stepDownTimer->cancelTimeout();
+    stepDownPending = false;
     if (converting) {
         program(false, false, 0);
         irq->disable();
@@ -920,8 +926,9 @@ void SwitchMotion::giveUp()
 }
 
 // Work loop: the clients' intervals (and the orientation detector, while the panel is lit) to a rate, sensors, routing
-// and decimation.
-void SwitchMotion::apply()
+// and decimation. Step-ups and full-off take effect immediately; step-downs hold off for kStepDownHoldoffMS to absorb
+// transient CoreMotion cadence toggles without SPI4 reconfigs.
+void SwitchMotion::apply(bool allowStepDown)
 {
     if (suspended || broken)
         return;
@@ -992,51 +999,71 @@ void SwitchMotion::apply()
     }
 
     if (!want[Accel] && !want[Gyro]) {
+        if (stepDownPending) {
+            stepDownTimer->cancelTimeout();
+            stepDownPending = false;
+        }
         if (converting) {
             program(false, false, 0);
             irq->disable();
             watchdog->cancelTimeout();
             converting = false;
-#if DEVELOPMENT || DEBUG
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
             os_log(OS_LOG_DEFAULT, "SwitchMotion: off");
 #endif
         }
         on[Accel] = on[Gyro] = false;
         return;
     }
-    if (!converting || next != rate || want[Accel] != on[Accel] || want[Gyro] != on[Gyro]) {
-        const uint64_t now = mach_absolute_time();
-        for (unsigned s = 0; s < 2; ++s) {
-            if (want[s] && !on[s])
-                settle[s] = now + msToAbs(s == Accel ? info->accelSettleMS : info->gyroSettleMS);
+    const bool hardwareDiffers = !converting || next != rate || want[Accel] != on[Accel] || want[Gyro] != on[Gyro];
+    const bool fifoDiffers = converting && part->family == Family::ICM42607 && fifoWatermark != watermark;
+    const bool stepUp = !converting || next > rate || (want[Accel] && !on[Accel]) || (want[Gyro] && !on[Gyro]) ||
+                        (part->family == Family::ICM42607 && fifoWatermark < watermark);
+    if (!allowStepDown && !stepUp && (hardwareDiffers || fifoDiffers)) {
+        if (!stepDownPending) {
+            stepDownPending = true;
+            stepDownTimer->setTimeoutMS(kStepDownHoldoffMS);
         }
-        program(want[Accel], want[Gyro], next, fifoWatermark);
-        on[Accel] = want[Accel];
-        on[Gyro] = want[Gyro];
-        rate = next;
-        nanoseconds_to_absolutetime(1000000000000ULL / info->rates[rate].milliHz, &periodAbs);
-        if (!converting) {
-            converting = true;
-            samples = empty = 0;
-            fusion.restart();  // after sleep or the panel off, the console may lie any way up
-            lastGyro = 0;
-            switch_hid_forget_latest(motionHid);
-            irq->enable();
-            switch_check_after_ms(watchdog, kWatchdogMS);
+    } else {
+        if (stepDownPending) {
+            stepDownTimer->cancelTimeout();
+            stepDownPending = false;
         }
-#if DEVELOPMENT || DEBUG
-        os_log(OS_LOG_DEFAULT,
-               "SwitchMotion: %u mHz, accel %d (%u us), gyro %d (%u us), motion %u us, batch %u us, FIFO watermark %u",
-               info->rates[rate].milliHz, on[Accel], interval[Accel], on[Gyro], interval[Gyro], motionUS, batch,
-               watermark);
+        if (hardwareDiffers) {
+            const uint64_t now = mach_absolute_time();
+            for (unsigned s = 0; s < 2; ++s) {
+                if (want[s] && !on[s])
+                    settle[s] = now + msToAbs(s == Accel ? info->accelSettleMS : info->gyroSettleMS);
+            }
+            program(want[Accel], want[Gyro], next, fifoWatermark);
+            on[Accel] = want[Accel];
+            on[Gyro] = want[Gyro];
+            rate = next;
+            nanoseconds_to_absolutetime(1000000000000ULL / info->rates[rate].milliHz, &periodAbs);
+            if (!converting) {
+                converting = true;
+                samples = empty = 0;
+                fusion.restart();  // after sleep or the panel off, the console may lie any way up
+                lastGyro = 0;
+                switch_hid_forget_latest(motionHid);
+                irq->enable();
+                switch_check_after_ms(watchdog, kWatchdogMS);
+            }
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+            os_log(
+                OS_LOG_DEFAULT,
+                "SwitchMotion: %u mHz, accel %d (%u us), gyro %d (%u us), motion %u us, batch %u us, FIFO watermark %u",
+                info->rates[rate].milliHz, on[Accel], interval[Accel], on[Gyro], interval[Gyro], motionUS, batch,
+                watermark);
 #endif
-    } else if (part->family == Family::ICM42607 && fifoWatermark != watermark) {
-        // Only the batch interval changed: the FIFO again from empty (route), the sensors untouched.
-        writeRegister(icm42607::IntSource3, 0);
-        route(true, fifoWatermark);
-#if DEVELOPMENT || DEBUG
-        os_log(OS_LOG_DEFAULT, "SwitchMotion: batch %u us, FIFO watermark %u", batch, watermark);
+        } else if (fifoDiffers) {
+            // Only the batch interval changed: the FIFO again from empty (route), the sensors untouched.
+            writeRegister(icm42607::IntSource3, 0);
+            route(true, fifoWatermark);
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+            os_log(OS_LOG_DEFAULT, "SwitchMotion: batch %u us, FIFO watermark %u", batch, watermark);
 #endif
+        }
     }
     for (unsigned s = 0; s < 2; ++s) {
         const uint64_t perReport = static_cast<uint64_t>(info->rates[rate].milliHz) * interval[s] / 1000000000ULL;
@@ -1430,6 +1457,16 @@ void SwitchMotion::kicked(OSObject *owner, IOInterruptEventSource *, int)
     }
 }
 
+void SwitchMotion::stepDownFired(OSObject *owner, IOTimerEventSource *)
+{
+    if (auto *self = OSDynamicCast(SwitchMotion, owner)) {
+        self->stepDownPending = false;
+        self->apply(true);
+        if (self->busError)
+            self->giveUp();
+    }
+}
+
 // Armed only while converting. No sample in a whole period: either the latched line is high and its interrupt never
 // reached us (tegra_gpio_check_delivery panics and says where it stopped), or the part stopped producing data-ready.
 void SwitchMotion::watchdogFired(OSObject *owner, IOTimerEventSource *sender)
@@ -1494,9 +1531,11 @@ bool SwitchMotion::start(IOService *provider)
     irq = IOFilterInterruptEventSource::filterInterruptEventSource(this, &SwitchMotion::interruptOccurred,
                                                                    &SwitchMotion::interruptFilter, nub, 0);
     kick = IOInterruptEventSource::interruptEventSource(this, &SwitchMotion::kicked, nullptr, 0);
+    stepDownTimer = IOTimerEventSource::timerEventSource(this, &SwitchMotion::stepDownFired);
     watchdog = IOTimerEventSource::timerEventSource(this, &SwitchMotion::watchdogFired);
-    if (!loop || !irq || !kick || !watchdog || loop->addEventSource(irq) != kIOReturnSuccess ||
-        loop->addEventSource(kick) != kIOReturnSuccess || loop->addEventSource(watchdog) != kIOReturnSuccess) {
+    if (!loop || !irq || !kick || !stepDownTimer || !watchdog || loop->addEventSource(irq) != kIOReturnSuccess ||
+        loop->addEventSource(kick) != kIOReturnSuccess || loop->addEventSource(stepDownTimer) != kIOReturnSuccess ||
+        loop->addEventSource(watchdog) != kIOReturnSuccess) {
         panic("SwitchMotion: work loop setup failed");
     }
     irq->disable();  // enabled while converting
@@ -1538,11 +1577,14 @@ void SwitchMotion::free()
             loop->removeEventSource(irq);
         if (kick)
             loop->removeEventSource(kick);
+        if (stepDownTimer)
+            loop->removeEventSource(stepDownTimer);
         if (watchdog)
             loop->removeEventSource(watchdog);
     }
     OSSafeReleaseNULL(irq);
     OSSafeReleaseNULL(kick);
+    OSSafeReleaseNULL(stepDownTimer);
     OSSafeReleaseNULL(watchdog);
     OSSafeReleaseNULL(loop);
     IOService::free();
@@ -1557,6 +1599,8 @@ void SwitchMotion::suspend()
             auto *self = static_cast<SwitchMotion *>(owner);
             if (self->suspended)
                 return kIOReturnSuccess;
+            self->stepDownTimer->cancelTimeout();
+            self->stepDownPending = false;
             if (self->converting) {
                 self->program(false, false, 0);
                 self->irq->disable();

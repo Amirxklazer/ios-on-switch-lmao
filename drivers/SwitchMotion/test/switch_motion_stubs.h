@@ -330,6 +330,7 @@ public:
     bool armed = false;
     uint32_t ms = 0;
     static inline IOTimerEventSource *last = nullptr;
+    static inline std::vector<IOTimerEventSource *> all;
 
     static IOTimerEventSource *timerEventSource(OSObject *owner, Action action)
     {
@@ -337,6 +338,7 @@ public:
         source->owner = owner;
         source->action = action;
         last = source;
+        all.push_back(source);
         return source;
     }
 

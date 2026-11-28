@@ -17,8 +17,12 @@ void publishCompletionPass()
     const bool folds = latchRetire && !kickWaiting && !scanoutStopped && !hwSuspended;
     if (folds == completionPassFolds)
         return;
-    __atomic_store_n(&completionPassFolds, folds, __ATOMIC_SEQ_CST);
-    if (!folds && gpuDoneSource &&
+    if (folds) {
+        __atomic_store_n(&completionPassFolds, true, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&completionPassFolds, false, __ATOMIC_SEQ_CST);
+    if (gpuDoneSource &&
         SwitchFlipWord::stateOf(__atomic_load_n(&completionFlip.bits, __ATOMIC_SEQ_CST)) == SwitchFlipWord::kWritten)
         gpuDoneSource->interruptOccurred(nullptr, nullptr, 0);
 }

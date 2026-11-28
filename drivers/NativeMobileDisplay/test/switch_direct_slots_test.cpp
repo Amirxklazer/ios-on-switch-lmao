@@ -136,9 +136,22 @@ struct Display {
     Domain probeDomain;
     uint64_t slotUses = 0;
     int gpuDirect = -1, gpuPresentedEntry = -1;
+    unsigned cleanDomainCalls = 0, cleanDomainFreshCalls = 0, cleanDomainGranulesCalls = 0;
 
     void cleanDomain()
-    {}
+    {
+        ++cleanDomainCalls;
+    }
+
+    void cleanDomainFresh()
+    {
+        ++cleanDomainFreshCalls;
+    }
+
+    void cleanDomainGranules()
+    {
+        ++cleanDomainGranulesCalls;
+    }
 
     // SwitchDirectVisibleDisplay.h's: the slot's backing held scanned from its mapping to its drop.
     switch_gpu_backing *scanoutHeld[kSlots] = {};
@@ -454,4 +467,21 @@ TEST_F(DirectSlots, DirectScanoutCacheHitDoesZeroPrepareAndZeroSegmentLookups)
     }
     EXPECT_EQ(memory.prepareCalls, preparesAfterMiss);
     EXPECT_EQ(memory.segmentCalls, segmentsAfterMiss);
+}
+
+TEST_F(DirectSlots, FreshMapPublishesFreshAndEvictionRemapMergesIntoOnePublish)
+{
+    for (unsigned i = 0; i < Display::kSlots; ++i) {
+        next.allocation.allocation_id = 10 + i;
+        ASSERT_GE(offer(), Display::kSlot0);
+    }
+    EXPECT_EQ(display->cleanDomainFreshCalls, Display::kSlots);
+    EXPECT_EQ(display->cleanDomainCalls, 0u);
+    EXPECT_EQ(display->cleanDomainGranulesCalls, 0u);
+
+    next.allocation.allocation_id = 99;
+    ASSERT_GE(offer(), Display::kSlot0);
+    EXPECT_EQ(display->cleanDomainCalls, 1u);
+    EXPECT_EQ(display->cleanDomainFreshCalls, Display::kSlots);
+    EXPECT_EQ(display->cleanDomainGranulesCalls, 0u);
 }

@@ -148,8 +148,8 @@ bool SwitchExternalScreen::begin(SwitchDisplayPort *port, IOWorkLoop *workLoop)
     auto *node = IORegistryEntry::fromPath("/arm-io/display-external", gIODTPlane);
     auto *nub = OSTypeAlloc(IOPlatformDevice);
     auto *platform = IOService::getPlatform();
-    const bool nubReady = node && nub && platform && nub->init(node, gIODTPlane) && nub->attach(platform) &&
-                          nub->start(platform);
+    const bool nubReady =
+        node && nub && platform && nub->init(node, gIODTPlane) && nub->attach(platform) && nub->start(platform);
     OSSafeReleaseNULL(node);
     if (!nubReady) {
         OSSafeReleaseNULL(nub);
@@ -209,8 +209,11 @@ IOReturn SwitchExternalScreen::setPowerState(unsigned long ordinal, IOService *w
                 if (state == 0) {
                     self->drainSwapQueue();
                 } else if (self->dcb != nullptr) {
-                    struct { uint32_t skipRequested, requested, skipPowered, powered; uint8_t changed; uint8_t pad[11]; }
-                        power = {1, 0, 0, 1, 1, {}};
+                    struct {
+                        uint32_t skipRequested, requested, skipPowered, powered;
+                        uint8_t changed;
+                        uint8_t pad[11];
+                    } power = {1, 0, 0, 1, 1, {}};
                     self->setDisplayPowerState(&power, false);
                     self->kickSwapQueue();
                 }
@@ -222,7 +225,11 @@ IOReturn SwitchExternalScreen::setPowerState(unsigned long ordinal, IOService *w
 }
 
 namespace {
-struct Limit { const char *key; uint64_t value; };
+struct Limit {
+    const char *key;
+    uint64_t value;
+};
+
 bool publishLimits(IOService *screen, const char *name, const Limit *limits, unsigned count, unsigned bits)
 {
     auto *dictionary = OSDictionary::withCapacity(count);
@@ -273,9 +280,12 @@ bool SwitchExternalScreen::publishSourceLimits(uint32_t clockHz)
 {
     const Limit source[] = {{"MaxSrcRectWidth", SWITCH_DP_MAX_WIDTH},
                             {"MaxSrcRectTotal", uint64_t{SWITCH_DP_MAX_WIDTH} * SWITCH_DP_MAX_HEIGHT},
-                            {"MaxSrcBufferWidth", SWITCH_DP_MAX_WIDTH}, {"MaxSrcBufferHeight", SWITCH_DP_MAX_HEIGHT},
-                            {"MaxVideoSrcDownscalingWidth", SWITCH_DP_MAX_WIDTH}, {"VideoClock", clockHz},
-                            {"PixelClock", clockHz}, {"IOMFBCompressionSupport", 0}};
+                            {"MaxSrcBufferWidth", SWITCH_DP_MAX_WIDTH},
+                            {"MaxSrcBufferHeight", SWITCH_DP_MAX_HEIGHT},
+                            {"MaxVideoSrcDownscalingWidth", SWITCH_DP_MAX_WIDTH},
+                            {"VideoClock", clockHz},
+                            {"PixelClock", clockHz},
+                            {"IOMFBCompressionSupport", 0}};
     return publishLimits(this, "IOMFBMaxSrcPixels", source, 8, 64);
 }
 
@@ -395,8 +405,10 @@ void SwitchExternalScreen::linkUp(const struct switch_dp_mode &timing, TegraDisp
 #if DEVELOPMENT || DEBUG
     __atomic_store_n(&diagValidateRejects, 0u, __ATOMIC_RELAXED);
     diagScanoutFailures = 0;
+#if defined(SWITCH_STATS_DISPLAY) && SWITCH_STATS_DISPLAY
     diagShapeLogs = 0;
     diagShape = 0;
+#endif
 #endif
     mode = timing;
     dcb = controller;
@@ -407,8 +419,13 @@ void SwitchExternalScreen::linkUp(const struct switch_dp_mode &timing, TegraDisp
     if (!native_legacy_set_display_refresh_properties(this))
         IOLog("SwitchDisplayPort: could not publish the selected refresh interval\n");
     dcb->frameInterrupt(true);
-    struct { uint32_t skipRequested, requested, skipPowered, powered; uint8_t changed; uint8_t pad[11]; }
-        power = {1, 0, 0, 1, 1, {}};
+
+    struct {
+        uint32_t skipRequested, requested, skipPowered, powered;
+        uint8_t changed;
+        uint8_t pad[11];
+    } power = {1, 0, 0, 1, 1, {}};
+
     setDisplayPowerState(&power, false);
     kickSwapQueue();
 }
@@ -432,8 +449,13 @@ void SwitchExternalScreen::linkDown()
         retire(pending, false);
         pending = nullptr;
     }
-    struct { uint32_t skipRequested, requested, skipPowered, powered; uint8_t changed; uint8_t pad[11]; }
-        power = {1, 0, 0, 0, 1, {}};
+
+    struct {
+        uint32_t skipRequested, requested, skipPowered, powered;
+        uint8_t changed;
+        uint8_t pad[11];
+    } power = {1, 0, 0, 0, 1, {}};
+
     setDisplayPowerState(&power, false);
 }
 
@@ -580,53 +602,58 @@ IOReturn SwitchExternalScreen::setDigitalOutMode(uint32_t color, uint32_t timing
 
 IOReturn SwitchExternalScreen::selectOutput(bool timing, uint32_t value)
 {
-    struct Selection { bool timing; uint32_t value; } selection = {timing, value};
-    return loop->runAction([](OSObject *owner, void *argument, void *, void *, void *) -> IOReturn {
-        auto *self = static_cast<SwitchExternalScreen *>(owner);
-        const auto &s = *static_cast<Selection *>(argument);
-        if (s.timing && (!self->connected || s.value >= self->modes.count))
-            return kIOReturnUnsupported;
-        const int index = s.timing ? static_cast<int>(s.value) : self->selectedMode;
-        const uint32_t device = s.timing ? self->device : s.value;
-        if (device == 2 && !self->connected)
-            return kIOReturnNotReady;
-        const int prevMode = self->selectedMode;
-        const uint32_t prevDevice = self->device;
-        uint32_t prevWidth = 0, prevHeight = 0;
-        self->getDisplayDimensions(&prevWidth, &prevHeight);
-        const uint64_t selGen = ++self->selectionGeneration;
-        self->selectedMode = index;
-        self->device = device;
-        if (device == 2 && index >= 0) {
-            self->setDisplayWidth(self->modes.modes[index].hactive);
-            self->setDisplayHeight(self->modes.modes[index].vactive);
-        }
-        self->publishActiveGeometry();
-        const auto result = index < 0 && device == 2
-                                ? kIOReturnSuccess
-                                : self->transport->selectMode(index, device == 2);
-        if (result == kIOReturnSuccess) {
-            if (self->selectionGeneration == selGen) {
-                if (device != 2)
-                    self->drainSwapQueue();
-            }
-        } else if (self->selectionGeneration == selGen) {
-            self->device = prevDevice;
-            if (!self->dcb) {
-                self->selectedMode = -1;
-                self->setDisplayWidth(0);
-                self->setDisplayHeight(0);
-            } else {
-                self->selectedMode = prevMode;
-                self->setDisplayWidth(prevWidth);
-                self->setDisplayHeight(prevHeight);
+    struct Selection {
+        bool timing;
+        uint32_t value;
+    } selection = {timing, value};
+
+    return loop->runAction(
+        [](OSObject *owner, void *argument, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchExternalScreen *>(owner);
+            const auto &s = *static_cast<Selection *>(argument);
+            if (s.timing && (!self->connected || s.value >= self->modes.count))
+                return kIOReturnUnsupported;
+            const int index = s.timing ? static_cast<int>(s.value) : self->selectedMode;
+            const uint32_t device = s.timing ? self->device : s.value;
+            if (device == 2 && !self->connected)
+                return kIOReturnNotReady;
+            const int prevMode = self->selectedMode;
+            const uint32_t prevDevice = self->device;
+            uint32_t prevWidth = 0, prevHeight = 0;
+            self->getDisplayDimensions(&prevWidth, &prevHeight);
+            const uint64_t selGen = ++self->selectionGeneration;
+            self->selectedMode = index;
+            self->device = device;
+            if (device == 2 && index >= 0) {
+                self->setDisplayWidth(self->modes.modes[index].hactive);
+                self->setDisplayHeight(self->modes.modes[index].vactive);
             }
             self->publishActiveGeometry();
-            if (!self->dcb)
-                self->drainSwapQueue();
-        }
-        return result;
-    }, this, &selection);
+            const auto result =
+                index < 0 && device == 2 ? kIOReturnSuccess : self->transport->selectMode(index, device == 2);
+            if (result == kIOReturnSuccess) {
+                if (self->selectionGeneration == selGen) {
+                    if (device != 2)
+                        self->drainSwapQueue();
+                }
+            } else if (self->selectionGeneration == selGen) {
+                self->device = prevDevice;
+                if (!self->dcb) {
+                    self->selectedMode = -1;
+                    self->setDisplayWidth(0);
+                    self->setDisplayHeight(0);
+                } else {
+                    self->selectedMode = prevMode;
+                    self->setDisplayWidth(prevWidth);
+                    self->setDisplayHeight(prevHeight);
+                }
+                self->publishActiveGeometry();
+                if (!self->dcb)
+                    self->drainSwapQueue();
+            }
+            return result;
+        },
+        this, &selection);
 }
 
 // Refuses only what the published limits keep out (Core Animation sends a refused swap again every frame): a layer no
@@ -739,7 +766,8 @@ int SwitchExternalScreen::readyQuery(void *owner)
             // Disarm on the display loop. A delayed GPU callback could otherwise cancel a new attachment's watch.
             switch_gpu_ready_cancel(&screen->ready);
             return 1;
-        }, self);
+        },
+        self);
 }
 
 void SwitchExternalScreen::readyFired(OSObject *owner, IOInterruptEventSource *, int)

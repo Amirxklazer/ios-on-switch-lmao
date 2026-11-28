@@ -92,27 +92,45 @@ TEST_F(NativeScanoutMapping, SteadyPlaybackMapsEachPoolBufferOnce)
     EXPECT_EQ(pool.flushes, 3u);
 }
 
-TEST_F(NativeScanoutMapping, IdleWindowReturnsSurfacesAndKeepsEngineMappings)
+TEST_F(NativeScanoutMapping, IdleWindowKeepsGpuMappingsWarmWithHysteresisAndKeepsEngineMappings)
 {
     ASSERT_EQ(admit(), 0);
+    auto *backing = reinterpret_cast<switch_gpu_backing *>(0x3000);
     IOMemoryDescriptor memory;
-    memory.refs = 2;
-    display->planeSlots[1].memory = &memory;
-    display->planeSlots[1].low = 0;
-    display->planeSlots[1].high = 4096;
-    display->planeSlots[1].iova = uint32_t(display->planeSpace.alloc(4096));
+    memory.length = 4096;
+    findPaBackings[memory.pa] = backing;
+    const int gpuSlot = display->planeSlotFor(&memory, 0, memory.length, false);
+    ASSERT_EQ(gpuSlot, 1);
+    EXPECT_EQ(backingScanoutHolds[backing], 1);
+
+    // Active window: idle engine slot drops lease, idle GPU slot releases per-frame scanout hold but stays mapped.
     display->planeReleaseIdle();
     EXPECT_EQ(leases, 0u);
     EXPECT_EQ(memory.completes, 0u);
+    EXPECT_EQ(backingScanoutHolds[backing], 0);
+    EXPECT_EQ(display->probeDomain.unmaps, 0u);
+
+    // Single idle vblank must NOT thrash SMMU + memory->complete() for GPU plane slots.
     display->windowIdle = true;
     display->planeReleaseIdle();
+    EXPECT_EQ(memory.completes, 0u);
+    EXPECT_EQ(memory.refs, 2u);
+    EXPECT_EQ(display->probeDomain.unmaps, 0u);
+    EXPECT_EQ(display->planeSlotFor(&memory, 0, memory.length, false), gpuSlot);
+    EXPECT_EQ(memory.prepares, 1u);
+    EXPECT_EQ(backingScanoutHolds[backing], 1);
+
+    // Sustained idle past hysteresis drops the GPU slot while engine mappings remain cached.
+    for (unsigned f = 0; f < Display<2>::kPlaneIdleDropFrames; ++f)
+        display->planeReleaseIdle();
     EXPECT_EQ(memory.completes, 1u);
     EXPECT_EQ(memory.refs, 1u);
+    EXPECT_EQ(backingScanoutHolds[backing], 0);
     EXPECT_EQ(display->probeDomain.unmaps, 1u);
     EXPECT_EQ(display->planeSlots[0].mappedAllocation, 1u);
     ++nextNative.allocation.content_generation;
     EXPECT_EQ(admit(), 0);
-    EXPECT_EQ(display->probeDomain.maps, 1u);
+    EXPECT_EQ(display->probeDomain.maps, 2u);
     EXPECT_EQ(leases, 1u);
 }
 

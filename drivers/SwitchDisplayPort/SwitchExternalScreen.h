@@ -189,10 +189,12 @@ private:
 #if DEVELOPMENT || DEBUG
     uint32_t diagValidateRejects = 0;
     uint32_t diagScanoutFailures = 0;
+#if defined(SWITCH_STATS_DISPLAY) && SWITCH_STATS_DISPLAY
     uint32_t diagShapeLogs = 0;
     uint64_t diagShape = 0;
     void noteShape(uint32_t updated, const native_planes::Layer layers[], const bool present[],
                    const switch_external::Plan &plan, const int slotOf[]);
+#endif
 #endif
     void noteUnshown(unsigned layer, int why);
     static void completionFired(OSObject *owner, IOInterruptEventSource *, int);
@@ -212,7 +214,9 @@ private:
     bool applyLayout(Slot &slot, uint64_t firstPage, uint64_t bytes);
     bool mapDomain();
     void cleanDomain();
-    void releaseSlot(unsigned slot);
+    void cleanDomainFresh();
+    void cleanDomainGranules();
+    void releaseSlot(unsigned slot, bool publish = true);
     void releaseRead(unsigned slot);
     bool slotShown(int slot) const;
     int prepareSlot(OSObject *surface, uint32_t building);

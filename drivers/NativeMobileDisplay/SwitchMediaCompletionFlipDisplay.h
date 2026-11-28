@@ -283,7 +283,7 @@ bool mediaFlipRefused(bool out, int scanned)
     for (unsigned window = 0; window != 2; ++window)
         planeWriteWindowRegisters(planeWindowOf(set, window), set.window[window],
                                   planeOnScreen(static_cast<int>(window)));
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
     dc[kDcStateControl] = kGeneralUpdate | switch_landscape::overlayUpdates(set.landscape);
     dc[kDcStateControl] = kGeneralActReq | switch_landscape::overlayRequests(set.landscape);
     planeRequestedAt = frameEnds;

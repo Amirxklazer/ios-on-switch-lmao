@@ -937,6 +937,22 @@ static void fireWatchdog()
     timer->action(timer->owner, timer);
 }
 
+static void driveBringUp()
+{
+    IOTimerEventSource *timer = IOTimerEventSource::last;
+    check(timer && timer->armed, "touch bring-up timer armed");
+    if (!timer)
+        return;
+    unsigned steps = 0;
+    while (timer->armed && timer->ms <= 20 && steps < 100) {
+        gRunUntil(gNow + static_cast<uint64_t>(timer->ms) * 1000000ULL);
+        timer->armed = false;
+        timer->action(timer->owner, timer);
+        ++steps;
+    }
+    gRunUntil(gNow + 1000000);
+}
+
 static void bringUp()
 {
     gControllers[3].devices[0x49] = &gFtm4;
@@ -946,8 +962,8 @@ static void bringUp()
     gAfterEvent = deliver;
     gFtm4.fifo.push_back({0x10, 0, 0, 0, 0, 0, 0, 0});  // power-on ready
     check(switch_touch_start() == 0, "switch_touch_start");
-    fireWatchdog();  // the 1 ms timer: power-up and bring-up on the work loop
-    gRunUntil(gNow + 1000000);
+    driveBringUp();  // timer-driven non-blocking power-up and bring-up on the work loop
+    check(!IOTimerEventSource::last->armed, "watchdog stays disarmed while idle");
     check((gPmic.regs[0x2f] & 0xc0) == 0xc0 && (gPmic.regs[0x2f] & 0x3f) == (2900 - 800) / 50, "LDO6 on at 2.9 V");
     check(gResetLine == 1, "touch reset released");
     check(gFtm4.intEnabled && gFtm4.sensing && gFtm4.mode == 0x01, "FTM4 sensing in finger mode, INT on");
@@ -1106,8 +1122,7 @@ static void scenarioDrag()
     check(line.find("I2C3 62 interrupts (1.0 per interrupt), 0 DMA reads; stamps irq") != std::string::npos,
           "1 I2C interrupt per touch interrupt, no DMA for 16-byte burst reads");
     gLog.clear();
-    fireWatchdog();
-    check(!logged("SwitchTouch stats:"), "no stats line for a window without interrupts");
+    check(!IOTimerEventSource::last->armed, "watchdog disarms after flushing stats when idle");
 }
 
 static void scenarioFiveFingers(bool dmaWorks)
@@ -1237,8 +1252,7 @@ static void scenarioNack()
     check(!IOTimerEventSource::last->armed, "NACK: no watchdog while off");
     gControllers[3].devices[0x49] = &gFtm4;
     switch_touch_display_power(true);
-    fireWatchdog();
-    gRunUntil(gNow + 1000000);
+    driveBringUp();
     check(gResetLine == 1 && gFtm4.intEnabled && gFtm4.sensing, "NACK: up again at the next display power-on");
 }
 
@@ -1271,8 +1285,7 @@ static void scenarioAbsent()
         gControllers[bus].bus = bus;
     gAfterEvent = deliver;
     check(switch_touch_start() == 0, "absent: switch_touch_start");
-    fireWatchdog();
-    gRunUntil(gNow + 1000000);
+    driveBringUp();
     check(logged("IOLog: SwitchTouch: off: FTM4 on I2C3 0x49 did not come up: I2C error -4, chip id 0000"),
           "absent: one line");
     check(!logged("SwitchTouch: started"), "absent: not started");
@@ -1642,10 +1655,17 @@ static void scenarioCadence200Hz()
     gRunUntil(start + (s + 4) * k5ms);
 
     const size_t totalReports = gReports.size() - before;
-    // 38 scans at 200 Hz should coalesce to ~18-20 reports (down + ~10 moving + ~5-6 stationary + pre-lift + lift).
-    check(totalReports >= 15 && totalReports <= 22,
-          format("200 Hz drag+hold+flick coalesced to %zu reports (expected 15..22 from 38 scans)", totalReports));
-    // Verify timestamps strictly increase and max gap during hold stays <= 20 ms (well inside 42 ms window).
+    // Scan 1 at 5 ms is held inside SwitchTouchFilter's still radius, then remaining 18 moving scans report 1:1 at
+    // 200 Hz (19), plus ~5 stationary heartbeats + flick + lift = 25..28 reports.
+    check(totalReports >= 24 && totalReports <= 29,
+          format("200 Hz drag+hold+flick emitted %zu reports (expected 24..29 from 38 scans)", totalReports));
+    // Verify active moving scans (after escaping touch-down still radius) stay at full 200 Hz (5 ms gaps), while
+    // stationary holds pace to 16..20 ms (50-60 Hz inside SpringBoard's 42 ms window).
+    uint64_t maxMoveGapNs = 0;
+    for (size_t i = before + 2; i < before + 19 && i < gReports.size(); ++i)
+        maxMoveGapNs = std::max(maxMoveGapNs, gReports[i].stamp - gReports[i - 1].stamp);
+    check(maxMoveGapNs <= 5500000ULL,
+          format("200 Hz active drag gap %" PRIu64 " us keeps full 200 Hz cadence", maxMoveGapNs / 1000));
     uint64_t maxGapNs = 0;
     for (size_t i = before + 1; i < gReports.size(); ++i) {
         check(gReports[i].stamp > gReports[i - 1].stamp, "200 Hz stamps strictly increasing");
@@ -1801,10 +1821,7 @@ static void scenarioJoyConTouchPreemptHook()
 
     // Display back on, panel brings up, contact down, then panel goes dark before IRQ (shown == false -> releaseAll).
     switch_touch_display_power(true);
-    if (IOTimerEventSource::last && IOTimerEventSource::last->armed) {
-        IOTimerEventSource::last->armed = false;
-        IOTimerEventSource::last->action(IOTimerEventSource::last->owner, IOTimerEventSource::last);
-    }
+    driveBringUp();
     gSchedule(gNow + 2000000, [] {
         gFtm4.scan({contactEvent(3, 0, 520, 360)});
     });
@@ -1841,19 +1858,17 @@ static void scenarioSharedWorkLoop()
         gControllers[bus].bus = bus;
     gAfterEvent = deliver;
     gFtm4.fifo.push_back({0x10, 0, 0, 0, 0, 0, 0, 0});
-    check(switch_touch_start() == 0, "shared workloop: switch_touch_start");
+    check(switch_touch_start() == 0, "own workloop: switch_touch_start");
     check(IOWorkLoop::created == 1 && IOWorkLoop::last != nullptr,
-          format("shared workloop: SwitchTouch creates one IOWorkLoop (got %u)", IOWorkLoop::created));
-    check(gHidLoop == IOWorkLoop::last, "shared workloop: touch HID device shares SwitchTouch's IOWorkLoop");
-    fireWatchdog();
-    gRunUntil(gNow + 1000000);
+          format("own workloop: SwitchTouch creates one IOWorkLoop (got %u)", IOWorkLoop::created));
+    check(gHidLoop == nullptr, "own workloop: touch HID device uses its own IOWorkLoop");
+    driveBringUp();
     const size_t before = gReports.size();
     drag(1, 3, 10000000);
-    check(gReports.size() > before, "shared workloop: touch reports dispatch after bring-up");
+    check(gReports.size() > before, "own workloop: touch reports dispatch after bring-up");
     switch_touch_display_power(false);
     switch_touch_display_power(true);
-    fireWatchdog();
-    gRunUntil(gNow + 1000000);
+    driveBringUp();
 }
 
 // --- One process per scenario (the drivers keep boot-wide state) ------------------------------------------------------

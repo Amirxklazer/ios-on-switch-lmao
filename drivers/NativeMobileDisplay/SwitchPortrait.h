@@ -17,3 +17,7 @@
 #ifndef SWITCH_PORTRAIT_NATIVE
 #define SWITCH_PORTRAIT_NATIVE 1  // 11-04 r7e: on (user: landscape-only). 0 restores the rotated 1280x720 path.
 #endif
+
+// Stable primary internal display UUID shared between NativeLegacyDisplay (IOMFBUUID) and SwitchHIDDevice
+// (DisplayUUID on kSwitchHIDTouch) so backboardd's AttentionAwareness binds the built-in touch screen to Display 1.
+inline constexpr const char *kSwitchPrimaryDisplayUUID = "A7E4B910-5357-4954-8348-444953503031";

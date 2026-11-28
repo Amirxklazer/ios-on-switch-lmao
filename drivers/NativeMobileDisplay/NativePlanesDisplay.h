@@ -486,7 +486,7 @@ bool planeDomainAttach()
     uintptr_t low = 0;
     uintptr_t high = 0;
     if (probeDomain.takeDirty(&low, &high))
-        switch_dcache_clean_invalidate(reinterpret_cast<const void *>(low), high - low);
+        switch_dcache_clean(reinterpret_cast<const void *>(low), high - low);
     if (tegra_smmu_attach(TEGRA_SMMU_ASID_DISPLAY, probeDomain.ptb(), TEGRA_SMMU_DC_ASID,
                           TEGRA_SMMU_TRANSLATION_ENABLE_0,
                           kDisplay0bTranslation | kDisplay0cTranslation | (directAttached ? kDisplay0aTranslation : 0),

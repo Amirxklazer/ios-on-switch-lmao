@@ -250,6 +250,8 @@ class SwitchALS : public IOService {
     bool supplied = false;  // LDO6 has come on at least once
     uint64_t supplyAt = 0;  // when LDO6 last came on (switch_als_supply)
     uint32_t sampleUS = 0;  // 0 until a client sets ReportInterval > 0
+    uint32_t pollUS = 0;    // current adaptive steady-light polling interval
+    unsigned steadyCount = 0;
     bool oneShot = false;
     unsigned oneShotSteps = 0;
     bool hasDispatched = false;
@@ -268,6 +270,13 @@ class SwitchALS : public IOService {
                                const char **why = nullptr);
     static void supplyLate(OSObject *owner, IOTimerEventSource *sender);
     void armClock(IOTimerEventSource *sender, uint32_t intervalUS);
+
+    void resetBackoff()
+    {
+        steadyCount = 0;
+        pollUS = sampleUS ? sampleUS : kSampleUS;
+    }
+
     void update();
     void giveUp();
     int configure();
@@ -348,6 +357,7 @@ void SwitchALS::update()
         oneShot = false;
         __atomic_store_n(&oneShotRequested, false, __ATOMIC_RELEASE);
         hasDispatched = false;
+        resetBackoff();
         clock->cancelTimeout();
         if (wasRunning)
             (void)writeRegister(RegControl, 0);  // power down; a sensor that is gone shows on the next start
@@ -357,6 +367,7 @@ void SwitchALS::update()
         return;
     errors = 0;
     hasDispatched = false;
+    resetBackoff();
     state = State::Configuring;
     clock->setTimeoutUS(kFirstSampleUS);
     const int err = configure();
@@ -609,8 +620,15 @@ void SwitchALS::sample()
         const uint32_t level = lux(visible, ir, gain);
         const uint64_t now = mach_absolute_time();
         recordSample(level, visible, ir, now);
-        if (sampleUS > 0 && shouldReport(hasDispatched, lastLevel, level))
-            dispatch(level, visible, ir, now);
+        if (sampleUS > 0) {
+            if (shouldReport(hasDispatched, lastLevel, level)) {
+                dispatch(level, visible, ir, now);
+                resetBackoff();
+            } else {
+                ++steadyCount;
+                pollUS = nextPollIntervalUS(sampleUS, pollUS, steadyCount);
+            }
+        }
 #if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
         if (sampleUS > 0)
             noteStats(level, visible, ir);
@@ -621,6 +639,7 @@ void SwitchALS::sample()
     if (next != gain && !writeRegister(RegGain, static_cast<uint8_t>(next))) {
         gain = next;
         skip = 1;  // the conversion in flight finishes at the old gain
+        resetBackoff();
     }
     if (oneShot && sampleUS == 0 && (valid || ++oneShotSteps >= kGains)) {
         oneShot = false;
@@ -633,18 +652,24 @@ void SwitchALS::ticked(OSObject *owner, IOTimerEventSource *sender)
     auto *self = static_cast<SwitchALS *>(owner);
     if (self->state != State::Configuring && self->state != State::Running)
         return;
-    self->armClock(sender, self->sampleUS ? self->sampleUS : kSampleUS);
     self->sample();
+    if (self->state == State::Configuring || self->state == State::Running) {
+        const uint32_t interval = self->sampleUS ? (self->pollUS ? self->pollUS : self->sampleUS) : kSampleUS;
+        self->armClock(sender, interval);
+    }
 }
 
 void SwitchALS::intervalChanged(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *self = static_cast<SwitchALS *>(owner);
     const uint32_t prev = self->sampleUS;
+    const uint32_t prevPoll = self->pollUS;
     const uint32_t next = __atomic_load_n(&self->requestedSampleUS, __ATOMIC_ACQUIRE);
     self->sampleUS = next;
-    if (next > 0)
+    if (next > 0) {
         self->hasDispatched = false;
+        self->resetBackoff();
+    }
     if (next == 0 && __atomic_load_n(&self->oneShotRequested, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&self->oneShotRequested, false, __ATOMIC_RELAXED);
         if (!self->oneShot && self->lit && !self->suspended && self->supply && self->state != State::Broken) {
@@ -653,7 +678,8 @@ void SwitchALS::intervalChanged(OSObject *owner, IOInterruptEventSource *, int)
         }
     }
     self->update();
-    if ((self->state == State::Running || self->state == State::Configuring) && prev > 0 && next > 0 && next < prev)
+    if ((self->state == State::Running || self->state == State::Configuring) && prev > 0 && next > 0 &&
+        (next < prev || next < prevPoll))
         self->armClock(self->clock, next);
 }
 

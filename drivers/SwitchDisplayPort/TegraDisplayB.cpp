@@ -184,7 +184,7 @@ void TegraDisplayB::select(unsigned window)
 void TegraDisplayB::commit(uint32_t update)
 {
 #if defined(__aarch64__) && !defined(SWITCH_MMIO_HOST_MODEL)
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
 #endif
     write(DC_CMD_STATE_CONTROL, update << 8);
     write(DC_CMD_STATE_CONTROL, update);

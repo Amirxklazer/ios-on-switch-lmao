@@ -121,7 +121,7 @@ static int windowProbePrepare(const display_window_probe::Plan &plan, const char
     auto *bytes = static_cast<uint8_t *>(s.buffer->getBytesNoCopy());
     for (unsigned i = 0; i < plan.surfaces; ++i)
         display_window_probe::fill(bytes, plan.surface[i]);
-    switch_dcache_clean_invalidate(bytes, plan.bytes);
+    switch_dcache_clean(bytes, plan.bytes);
     return 0;
 }
 
