@@ -52,9 +52,12 @@ void aPrivateBufferTakesNoLease()
     id<MTLBuffer> shared = [device newBufferWithLength:kLength options:MTLResourceStorageModeShared];
     ASSERT_TRUE(shared != nil);
     EXPECT_NE(shared.contents, nullptr);
-    EXPECT_FALSE(((SwitchMetalBuffer *)shared)->_raw.wc);
+    EXPECT_TRUE(((SwitchMetalBuffer *)shared)->_raw.wc);
     EXPECT_FALSE(((SwitchMetalBuffer *)shared)->_raw.gpuVolatile)
-        << "an app's default-cache shared buffer is WB + L2-cached";
+        << "an app's default-cache shared buffer is WC + L2-cached";
+    const kernel_model::BoState *sharedBo = boAt(((SwitchMetalBuffer *)shared)->_raw.va);
+    ASSERT_NE(sharedBo, nullptr);
+    EXPECT_FALSE(sharedBo->cpuReached) << "a write-combined shared buffer's creation took a lease";
     id<MTLBuffer> wcShared =
         [device newBufferWithLength:kLength
                             options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
@@ -62,9 +65,9 @@ void aPrivateBufferTakesNoLease()
     EXPECT_NE(wcShared.contents, nullptr);
     EXPECT_TRUE(((SwitchMetalBuffer *)wcShared)->_raw.wc);
     EXPECT_FALSE(((SwitchMetalBuffer *)wcShared)->_raw.gpuVolatile);
-    const kernel_model::BoState *sharedBo = boAt(((SwitchMetalBuffer *)wcShared)->_raw.va);
-    ASSERT_NE(sharedBo, nullptr);
-    EXPECT_FALSE(sharedBo->cpuReached) << "a write-combined shared buffer's creation took a lease";
+    const kernel_model::BoState *wcSharedBo = boAt(((SwitchMetalBuffer *)wcShared)->_raw.va);
+    ASSERT_NE(wcSharedBo, nullptr);
+    EXPECT_FALSE(wcSharedBo->cpuReached) << "a write-combined shared buffer's creation took a lease";
 }
 
 // The job of one blit encoder, committed and waited for
@@ -142,7 +145,7 @@ void aSharedBufferIsReadAndWrittenThroughTheL2()
     EXPECT_NE(copiedInto.flags & TegraGM20BJobExternal, 0u);
 }
 
-void theRenderServersSharedBuffersStayL2Cached()
+void theRenderServersSharedBuffersBypassL2()
 {
     const std::string pack = writePack(packKey(MTLPixelFormatBGRA8Unorm));
     metal_prepare(pack.c_str(), 0);
@@ -152,10 +155,13 @@ void theRenderServersSharedBuffersStayL2Cached()
     id<MTLBuffer> wcShared =
         [device newBufferWithLength:4096 options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
     ASSERT_TRUE(defaultShared != nil && wcShared != nil);
-    EXPECT_FALSE(((SwitchMetalBuffer *)defaultShared)->_raw.wc);
-    EXPECT_FALSE(((SwitchMetalBuffer *)defaultShared)->_raw.gpuVolatile);
+    EXPECT_TRUE(((SwitchMetalBuffer *)defaultShared)->_raw.wc);
+    EXPECT_TRUE(((SwitchMetalBuffer *)defaultShared)->_raw.gpuVolatile);
     EXPECT_TRUE(((SwitchMetalBuffer *)wcShared)->_raw.wc);
-    EXPECT_FALSE(((SwitchMetalBuffer *)wcShared)->_raw.gpuVolatile);
+    EXPECT_TRUE(((SwitchMetalBuffer *)wcShared)->_raw.gpuVolatile);
+    const kernel_model::BoState *bo = boAt(((SwitchMetalBuffer *)defaultShared)->_raw.va);
+    ASSERT_NE(bo, nullptr);
+    EXPECT_FALSE(bo->cpuReached) << "the render server's shared buffer stays in the resource set";
 }
 
 void theProbeMakesAnL2BypassingSharedBuffer()
@@ -164,11 +170,10 @@ void theProbeMakesAnL2BypassingSharedBuffer()
     ASSERT_TRUE(device != nil);
     NSObject *probe = (NSObject *)device;
     ASSERT_TRUE([probe respondsToSelector:@selector(switchMetalSharedBypassesL2:)]);
-    const MTLResourceOptions wcOpts = MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined;
     EXPECT_TRUE([[probe switchMetalSharedBypassesL2:@YES] isEqualToString:@"0"]);
-    id<MTLBuffer> streamed = [device newBufferWithLength:4096 options:wcOpts];
+    id<MTLBuffer> streamed = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
     EXPECT_TRUE([[probe switchMetalSharedBypassesL2:@NO] isEqualToString:@"1"]);
-    id<MTLBuffer> cached = [device newBufferWithLength:4096 options:wcOpts];
+    id<MTLBuffer> cached = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
     ASSERT_TRUE(streamed != nil && cached != nil);
     EXPECT_TRUE(((SwitchMetalBuffer *)streamed)->_raw.gpuVolatile);
     EXPECT_FALSE(((SwitchMetalBuffer *)cached)->_raw.gpuVolatile);
@@ -237,9 +242,9 @@ TEST(GM20BFacadePrivateBuffer, ASharedBufferIsReadAndWrittenThroughTheL2)
     switch_ios::test::ExpectPassesInFreshProcess(aSharedBufferIsReadAndWrittenThroughTheL2);
 }
 
-TEST(GM20BFacadePrivateBuffer, TheRenderServersSharedBuffersStayL2Cached)
+TEST(GM20BFacadePrivateBuffer, TheRenderServersSharedBuffersBypassL2)
 {
-    switch_ios::test::ExpectPassesInFreshProcess(theRenderServersSharedBuffersStayL2Cached);
+    switch_ios::test::ExpectPassesInFreshProcess(theRenderServersSharedBuffersBypassL2);
 }
 
 TEST(GM20BFacadePrivateBuffer, TheProbeMakesAnL2BypassingSharedBuffer)

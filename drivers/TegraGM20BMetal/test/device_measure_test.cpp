@@ -160,17 +160,31 @@ TEST_F(DeviceMeasure, OnlyALearnedWholeDrawAloneInItsPassIsMeasured)
     EXPECT_EQ(pass(1).stamps.size(), 2u);
 }
 
-TEST_F(DeviceMeasure, UnmeasuredLargeDrawInSecondSlotOfPassGoesInMaxBandsAndTeachesState)
+TEST_F(DeviceMeasure, SmallUnmeasuredDrawInSecondSlotStaysWholeWhileHeavyOneBandsAndTeaches)
 {
     std::string why;
     gm20b::Pipeline *fast = dev.addRecord(plainRecord(0x3e02), false, why);
     ASSERT_NE(fast, nullptr) << why;
     gm20b::learn(fast->bandRate, 100'000, uint64_t(kSide) * kSide);
 
+    const uint64_t smallBandsBefore = dev.stats.bands.load();
+    const Words smallWords = passOn(target, 2, fast);
+    EXPECT_EQ(dev.stats.bands.load(), smallBandsBefore);
+    EXPECT_EQ(smallWords.progressReleases, 0u);
+    EXPECT_TRUE(smallWords.stamps.empty());
+
+    gm20b::RuntimeRecord heavyRec = plainRecord(0x3e04);
+    heavyRec.programs[1].id = "fs_heavy";
+    heavyRec.programs[1].image.assign(128 + 4096 * 8, 0);
+    gm20b::Pipeline *heavy = dev.addRecord(heavyRec, false, why);
+    ASSERT_NE(heavy, nullptr) << why;
+    pl = heavy;
+
     const uint64_t bandsBefore = dev.stats.bands.load();
     const Words w = passOn(target, 2, fast);
-    EXPECT_EQ(dev.stats.bands.load() - bandsBefore, gm20b::kMaxBands);
-    EXPECT_EQ(w.progressReleases, gm20b::kMaxBands + 1);
+    const uint64_t emittedBands = dev.stats.bands.load() - bandsBefore;
+    EXPECT_EQ(emittedBands, 6u);
+    EXPECT_EQ(w.progressReleases, emittedBands + 1);
     EXPECT_EQ(w.internalFences, 0u);
     EXPECT_EQ(w.jobs, 1u);
     ASSERT_EQ(w.stamps.size(), 2u);
@@ -197,12 +211,12 @@ TEST_F(DeviceMeasure, BackToBackHeavyUnmeasuredDrawsVaryBandCountAndSeparateOver
     const uint64_t bandsBefore = dev.stats.bands.load();
     const Words w = passOn(target, 2);
     const uint64_t totalBands = dev.stats.bands.load() - bandsBefore;
-    EXPECT_EQ(totalBands, gm20b::kMaxBands + (gm20b::kMaxBands * 3) / 4);
+    EXPECT_EQ(totalBands, 9u);
     ASSERT_EQ(w.stamps.size(), 4u);
-    const uint32_t bandsPerDraw[2] = {gm20b::kMaxBands, (gm20b::kMaxBands * 3) / 4};
+    const uint32_t bandsPerDraw[2] = {6, 3};
     for (size_t d = 0; d < 2; d++) {
         const uint64_t msTicks = (1 + bandsPerDraw[d] * 2) * 614'400ull;  // 1 ms pixels + 2 ms/band
-        const uint64_t ticks[2] = {1000 + d * 100'000'000, 1000 + d * 100'000'000 + msTicks};
+        const uint64_t ticks[2] = {1000 + d * 10'000'000, 1000 + d * 10'000'000 + msTicks};
         for (size_t i = 0; i < 2; i++) {
             const gm20b::StampRelease r{w.stamps[d * 2 + i].second, 0, ticks[i]};
             memcpy(kernel_model::model.host(w.stamps[d * 2 + i].first), &r, sizeof r);

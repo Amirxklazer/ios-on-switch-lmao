@@ -314,12 +314,11 @@
     SwitchMetalBuffer *b = [SwitchMetalBuffer new];
     b->_device = self;
     b->_options = o;
-    const bool shared = (o & MTLResourceStorageModeMask) == MTLResourceStorageModeShared;
-    const bool wc = shared && (o & MTLResourceCPUCacheModeMask) == MTLResourceCPUCacheModeWriteCombined;
+    const bool wc = (o & MTLResourceStorageModeMask) == MTLResourceStorageModeShared;
     const bool hostVisible = (o & MTLResourceStorageModeMask) != MTLResourceStorageModePrivate;
-    bool bypassL2 = false;
+    bool bypassL2 = wc && gRM->raw->role() == gm20b::Device::Role::RenderServer;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-    bypassL2 = wc && gRM->raw->probeSharedBypassesL2.load(std::memory_order_relaxed);
+    bypassL2 |= wc && gRM->raw->probeSharedBypassesL2.load(std::memory_order_relaxed);
 #endif
     if (!gRM->raw->createBuffer(n ? n : 16, b->_raw, wc, hostVisible, bypassL2, zero)) {
         os_log_error(gm20bLog(), "SwitchMetal: %{public}s: no memory for a %lu-byte buffer: none made", getprogname(),

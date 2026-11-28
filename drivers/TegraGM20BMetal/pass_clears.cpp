@@ -70,6 +70,7 @@ bool RenderEncoder::continueClearPass(const PassDesc &next)
             pass_.depthStencil.stencil = next.depthStencil.stencil;
         }
         pass_.depthStencil.stored = next.depthStencil.stored;
+        pass_.depthStencil.resolved = next.depthStencil.resolved;
         pass_.depthStencil.loaded = !pass_.depthStencil.clearDepth && !pass_.depthStencil.clearStencil &&
                                     (pass_.depthStencil.loaded || next.depthStencil.loaded);
     }

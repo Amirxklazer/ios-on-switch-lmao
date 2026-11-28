@@ -541,7 +541,7 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
     }
     // the formats the GM20B renders none of (runtime/format_standin.h): their stand-ins' load and store states and their
     // mip states, each into its words' integer view
-    for (const char *out : {"115 | v fmt_vert | f fmt_load_frag",
+    for (const char *out : {"125 | v fmt_vert | f fmt_load_frag",
                             "115 | v fmt_vert | f fmt_load_rgb9e5_frag",
                             "23 | v fmt_vert | f fmt_store_abgr4_frag",
                             "23 | v fmt_vert | f fmt_store_a1bgr5_frag",
@@ -624,7 +624,7 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
     // a multisampled format stand-in's per-sample load and store states (runtime/format_standin.h bySamples), drawn at
     // the target's sample count; RGB9E5Float's resolve of one (runtime/attachment_target.h formatResolveState)
     for (const char *samples : {"2", "4"})
-        for (const char *out : {"115 | v fmt_vert | f fmt_load_ms", "115 | v fmt_vert | f fmt_load_rgb9e5_ms",
+        for (const char *out : {"125 | v fmt_vert | f fmt_load_ms", "115 | v fmt_vert | f fmt_load_rgb9e5_ms",
                                 "23 | v fmt_vert | f fmt_store_abgr4_ms", "23 | v fmt_vert | f fmt_store_bgra4_ms",
                                 "23 | v fmt_vert | f fmt_store_a1bgr5_ms", "53 | v fmt_vert | f fmt_store_rgb9e5_ms",
                                 "115 | v xr_target_vert | f xr_target_load_bgr10_ms",

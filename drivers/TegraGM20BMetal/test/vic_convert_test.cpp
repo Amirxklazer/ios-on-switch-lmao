@@ -103,43 +103,20 @@ void eligibilityRulesMatchVicCapabilities()
     f.levels = 1;
     gm20b::YcbcrPlan plan;
     plan.output = gm20b::YcbcrConverted;
-    EXPECT_TRUE(gm20b::vicYcbcrEligible(f, plan));
+    EXPECT_FALSE(gm20b::vicYcbcrEligible(f, plan));
 
     f.fourcc = gm20b::vicFourcc('4', '2', '0', 'f');
-    EXPECT_TRUE(gm20b::vicYcbcrEligible(f, plan));
-
-    gm20b::YcbcrPlan srgbPlan = plan;
-    srgbPlan.output = gm20b::YcbcrSrgb;
-    EXPECT_FALSE(gm20b::vicYcbcrEligible(f, srgbPlan));
-
-    gm20b::YcbcrPlan windowPlan = plan;
-    windowPlan.window = true;
-    EXPECT_FALSE(gm20b::vicYcbcrEligible(f, windowPlan));
-
-    gm20b::YcbcrFacts sub = f;
-    sub.width = 640;
-    EXPECT_FALSE(gm20b::vicYcbcrEligible(sub, plan));
-
-    gm20b::YcbcrFacts small = f;
-    small.width = small.surfaceWidth = 2;
-    small.height = small.surfaceHeight = 2;
-    EXPECT_FALSE(gm20b::vicYcbcrEligible(small, plan));
-
-    gm20b::YcbcrFacts tenBit = f;
-    tenBit.pixelFormat = 505;
-    tenBit.fourcc = gm20b::vicFourcc('x', '4', '2', '0');
-    EXPECT_FALSE(gm20b::vicYcbcrEligible(tenBit, plan));
+    EXPECT_FALSE(gm20b::vicYcbcrEligible(f, plan));
 
     gm20b::YcbcrFacts onePlane = f;
     onePlane.pixelFormat = 562;
     onePlane.fourcc = gm20b::vicFourcc('2', 'v', 'u', 'y');
     onePlane.planes = 0;
-    EXPECT_TRUE(gm20b::vicYcbcrEligible(onePlane, plan));
+    EXPECT_FALSE(gm20b::vicYcbcrEligible(onePlane, plan));
 
     onePlane.pixelFormat = 501;
-    EXPECT_FALSE(gm20b::vicYcbcrEligible(onePlane, plan)) << "'2vuy' is reversed (562), not 501";
     onePlane.fourcc = gm20b::vicFourcc('y', 'u', 'v', 's');
-    EXPECT_TRUE(gm20b::vicYcbcrEligible(onePlane, plan));
+    EXPECT_FALSE(gm20b::vicYcbcrEligible(onePlane, plan));
 
     const gm20b::SwitchVicRequest req = gm20b::makeVicConvertRequest(11, 22, 1280, 720, 33, 44);
     EXPECT_EQ(req.src_id, 11u);
@@ -154,7 +131,7 @@ void eligibilityRulesMatchVicCapabilities()
     EXPECT_EQ(req.alpha_override, 0xffu);
 }
 
-void eligibleYcbcrOffloadsToVicWithSharedEventSync()
+void ycbcrStaysOnGpuConversionWithoutVicJobs()
 {
     gVicRequests.clear();
     gJobWaits.clear();
@@ -177,9 +154,52 @@ void eligibleYcbcrOffloadsToVicWithSharedEventSync()
     SwitchMetalTexture *ycbcr = (SwitchMetalTexture *)[device newTextureWithDescriptor:d iosurface:s plane:0];
     CFRelease(s);
     ASSERT_TRUE(ycbcr != nil && ycbcr->_gm20bOk);
-    EXPECT_TRUE(ycbcr->_vicEligible);
-    EXPECT_NE(ycbcr->_vicDstSurface, nullptr);
-    EXPECT_EQ(ycbcr->_raw.format, 70u) << "VIC destination surface is imported as RGBA8Unorm";
+    EXPECT_FALSE(ycbcr->_vicEligible);
+    EXPECT_EQ(ycbcr->_vicDstSurface, nullptr);
+    EXPECT_EQ(ycbcr->_raw.format, 115u);
+    EXPECT_NE(ycbcr->_raw.luma, nullptr);
+
+    // 4:2:2 biplanar exercises the GPU conversion draw under kernel_model (which lacks 4:2:0 native plane views).
+    const uint32_t pw = 64, ph = 48;
+    const uint32_t lumaPitch = (pw + 63u) & ~63u;
+    const uint32_t chromaPitch = (pw + 63u) & ~63u;
+    const uint32_t lumaSize = lumaPitch * ph;
+    const uint32_t chromaOffset = (lumaSize + 4095u) & ~4095u;
+    const uint32_t chromaSize = chromaPitch * ph;
+    IOSurfaceRef planarSurface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+        (id)kIOSurfaceWidth : @(pw),
+        (id)kIOSurfaceHeight : @(ph),
+        (id)kIOSurfacePixelFormat : @(gm20b::vicFourcc('4', '2', '2', 'f')),
+        (id)kIOSurfaceAllocSize : @(chromaOffset + chromaSize),
+        (id)kIOSurfacePlaneInfo : @[
+            @{
+                (id)kIOSurfacePlaneWidth : @(pw),
+                (id)kIOSurfacePlaneHeight : @(ph),
+                (id)kIOSurfacePlaneBytesPerElement : @1,
+                (id)kIOSurfacePlaneBytesPerRow : @(lumaPitch),
+                (id)kIOSurfacePlaneOffset : @0,
+                (id)kIOSurfacePlaneSize : @(lumaSize),
+            },
+            @{
+                (id)kIOSurfacePlaneWidth : @(pw / 2),
+                (id)kIOSurfacePlaneHeight : @(ph),
+                (id)kIOSurfacePlaneBytesPerElement : @2,
+                (id)kIOSurfacePlaneBytesPerRow : @(chromaPitch),
+                (id)kIOSurfacePlaneOffset : @(chromaOffset),
+                (id)kIOSurfacePlaneSize : @(chromaSize),
+            },
+        ],
+    });
+    ASSERT_TRUE(planarSurface != nullptr);
+    IOSurfaceSetValue(planarSurface, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("ITU_R_709_2"));
+    MTLTextureDescriptor *pd =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(502) width:pw height:ph mipmapped:NO];
+    pd.usage = MTLTextureUsageShaderRead;
+    SwitchMetalTexture *planar =
+        (SwitchMetalTexture *)[device newTextureWithDescriptor:pd iosurface:planarSurface plane:0];
+    CFRelease(planarSurface);
+    ASSERT_TRUE(planar != nil && planar->_gm20bOk);
+    EXPECT_FALSE(planar->_vicEligible);
 
     MTLTextureDescriptor *dstDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                        width:64
@@ -193,7 +213,6 @@ void eligibleYcbcrOffloadsToVicWithSharedEventSync()
         [device newRenderPipelineStateWithDescriptor:descriptor(lib, MTLPixelFormatBGRA8Unorm) error:nil];
     ASSERT_TRUE(dst != nil && pso != nil);
 
-    const size_t firstJob = kernel_model::model.jobs.size();
     id<MTLCommandQueue> q = [device newCommandQueue];
     id<MTLCommandBuffer> cb = [q commandBuffer];
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -202,102 +221,17 @@ void eligibleYcbcrOffloadsToVicWithSharedEventSync()
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     [enc setRenderPipelineState:pso];
-    [enc setFragmentTexture:(id<MTLTexture>)ycbcr atIndex:0];
+    [enc setFragmentTexture:(id<MTLTexture>)planar atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
     expectCompletedRaw(cb);
 
-    ASSERT_EQ(gVicRequests.size(), 1u);
-    EXPECT_EQ(gVicRequests[0].src_id, ycbcr->_vicSrcId);
-    EXPECT_EQ(gVicRequests[0].dst_id, ycbcr->_vicDstId);
-    EXPECT_NE(gVicRequests[0].dst_event_port, 0u);
-    EXPECT_EQ(gVicRequests[0].dst_signal, 1u);
-
-    ASSERT_GT(kernel_model::model.jobs.size(), firstJob);
-    size_t eventJobs = 0;
-    for (size_t j = firstJob; j < kernel_model::model.jobs.size(); ++j)
-        if (kernel_model::model.jobs[j].flags & TegraGM20BJobHasEvents)
-            ++eventJobs;
-    EXPECT_EQ(eventJobs, 1u) << "GM20B render job must carry shared-event wait on VIC completion";
-    ASSERT_EQ(gJobWaits.size(), 1u) << "GM20B job must hardware-wait on VIC's shared-event signal";
-    EXPECT_EQ(gJobWaits[0].value, 1u);
-    ASSERT_TRUE(kernel_model::model.events.count(gJobWaits[0].handle));
-    EXPECT_EQ(kernel_model::model.events[gJobWaits[0].handle], gVicRequests[0].dst_event_port);
-
-    id<MTLCommandBuffer> cb2 = [q commandBuffer];
-    id<MTLRenderCommandEncoder> enc2 = [cb2 renderCommandEncoderWithDescriptor:rp];
-    [enc2 setRenderPipelineState:pso];
-    [enc2 setFragmentTexture:(id<MTLTexture>)ycbcr atIndex:0];
-    [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc2 endEncoding];
-    [cb2 commit];
-    [cb2 waitUntilCompleted];
-    expectCompletedRaw(cb2);
-    EXPECT_EQ(gVicRequests.size(), 1u);
+    EXPECT_TRUE(gVicRequests.empty());
+    EXPECT_TRUE(gJobWaits.empty());
 
     kernel_model::arriving.store(nullptr, std::memory_order_release);
-    gm20b::setSwitchVicSubmitHookForTest(nullptr);
-}
-
-void vicRefusalFallsBackToGpuConversionWithoutError()
-{
-    gVicRequests.clear();
-    gVicResult.store(kIOReturnUnsupported, std::memory_order_release);
-    kernel_model::model.kernelEvents = true;
-    gm20b::setSwitchVicSubmitHookForTest(mockVicSubmit);
-
-    gm20b::PackEntry texEntry = {};
-    texEntry.kind = gm20b::EntryTexture;
-    texEntry.stage = 2;
-    id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "",
-                                          {{"raw.ycbcr.ycbcr_converted_frag", MTLPixelFormatRGBA16Float}}, {texEntry}));
-    ASSERT_TRUE(device != nil);
-    IOSurfaceRef s = makeNv12Surface(64, 64);
-    ASSERT_TRUE(s != nullptr);
-    MTLTextureDescriptor *d =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(500) width:64 height:64 mipmapped:NO];
-    d.usage = MTLTextureUsageShaderRead;
-    SwitchMetalTexture *ycbcr = (SwitchMetalTexture *)[device newTextureWithDescriptor:d iosurface:s plane:0];
-    CFRelease(s);
-    ASSERT_TRUE(ycbcr != nil && ycbcr->_gm20bOk && ycbcr->_vicEligible);
-    const uint32_t originalTic = ycbcr->_raw.tic;
-
-    MTLTextureDescriptor *dstDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                       width:64
-                                                                                      height:64
-                                                                                   mipmapped:NO];
-    dstDesc.usage = MTLTextureUsageRenderTarget;
-    id<MTLTexture> dst = [device newTextureWithDescriptor:dstDesc];
-    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:nil];
-    ASSERT_TRUE(lib != nil);
-    id<MTLRenderPipelineState> pso =
-        [device newRenderPipelineStateWithDescriptor:descriptor(lib, MTLPixelFormatBGRA8Unorm) error:nil];
-    ASSERT_TRUE(dst != nil && pso != nil);
-
-    id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = dst;
-    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-    [enc setRenderPipelineState:pso];
-    [enc setFragmentTexture:(id<MTLTexture>)ycbcr atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    expectCompletedRaw(cb);
-
-    EXPECT_EQ(gVicRequests.size(), 1u);
-    EXPECT_TRUE(ycbcr->_vicFailed);
-    EXPECT_FALSE(ycbcr->_vicEligible);
-    EXPECT_EQ(ycbcr->_vicDstSurface, nullptr);
-    EXPECT_EQ(ycbcr->_raw.format, 115u) << "fallback switches backing to standard RGBA16Float GPU conversion image";
-    EXPECT_EQ(ycbcr->_raw.tic, originalTic) << "TIC slot index is preserved across in-place GPU fallback";
-    EXPECT_NE(ycbcr->_raw.luma, nullptr);
-
     gm20b::setSwitchVicSubmitHookForTest(nullptr);
 }
 
@@ -308,12 +242,7 @@ TEST(GM20BVicConvert, EligibilityRulesMatchVicCapabilities)
     eligibilityRulesMatchVicCapabilities();
 }
 
-TEST(GM20BVicConvert, EligibleYcbcrOffloadsToVicWithSharedEventSync)
+TEST(GM20BVicConvert, YcbcrStaysOnGpuConversionWithoutVicJobs)
 {
-    switch_ios::test::ExpectPassesInFreshProcess(eligibleYcbcrOffloadsToVicWithSharedEventSync);
-}
-
-TEST(GM20BVicConvert, VicRefusalFallsBackToGpuConversionWithoutError)
-{
-    switch_ios::test::ExpectPassesInFreshProcess(vicRefusalFallsBackToGpuConversionWithoutError);
+    switch_ios::test::ExpectPassesInFreshProcess(ycbcrStaysOnGpuConversionWithoutVicJobs);
 }

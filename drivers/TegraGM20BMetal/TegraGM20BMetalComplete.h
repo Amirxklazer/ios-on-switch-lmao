@@ -151,7 +151,7 @@ private:
     std::string failureOf(const CacheKey &k, bool creation);
     // `qos`: the asker's class, which the record is placed at (answer_class.h)
     void place(const Ask &a, const CacheKey &key, std::shared_ptr<const RuntimeRecord> record, uint32_t qos,
-               std::shared_ptr<Pending> pending);
+               std::shared_ptr<Pending> pending, bool askFull = true);
 
     // TegraGM20BMetalCompleteForms.mm: what a pack would give `made`, placed of `record`, beside it: a storage form's
     // barrier twin (RequestForm::Barrier, as Device::pipeline gives a pack state its own), and the split and program
@@ -169,7 +169,7 @@ private:
         Retry
     };
 
-    void askForms(const Ask &a, const CacheKey &k, Pipeline *made, const RuntimeRecord &record);
+    void askForms(const Ask &a, const CacheKey &k, Pipeline *made, const RuntimeRecord &record, bool askFull = true);
     void enqueueForms(const Ask &a, const CacheKey &k, std::array<FormAsk, 2> forms, uint32_t count);
     void formOf(const Ask &a, const CacheKey &k, Pipeline *made, RequestForm form, bool again);
     void attachForm(const Ask &a, const CacheKey &k, Pipeline *made, const RuntimeRecord &record, RequestForm form);

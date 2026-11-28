@@ -134,14 +134,15 @@ TEST(BandRates, ProbeBandsBreaksZeroSpreadTrapAcrossBackToBackAndSequentialDraws
 {
     constexpr uint64_t kUnits = 520ull * 520 * 10;
     constexpr uint64_t kPixelNs = 500'000, kPerBandNs = 1'000'000;
-    const uint64_t staticNs = gm20b::workNs(gm20b::laneWork(kUnits, 4096u));
+    const uint64_t cappedStaticNs =
+        gm20b::workNs(gm20b::laneWork(kUnits, std::min(15152u, gm20b::kMaxStaticInstructions)));
 
     {
         BandRate rate;
         uint32_t encodedBands[2] = {};
         for (int i = 0; i < 2; i++) {
             BandDraw d;
-            d.fragmentNs = gm20b::estimatedNs(rate, kUnits, staticNs);
+            d.fragmentNs = gm20b::estimatedNs(rate, kUnits, cappedStaticNs);
             d.vertexNs = rate.nsPerBand.load();
             d.rows = 520;
             d.cols = 520;
@@ -153,16 +154,16 @@ TEST(BandRates, ProbeBandsBreaksZeroSpreadTrapAcrossBackToBackAndSequentialDraws
             gm20b::noteProbeBands(rate, b);
             encodedBands[i] = b;
         }
-        EXPECT_EQ(encodedBands[0], gm20b::kMaxBands);
+        EXPECT_EQ(encodedBands[0], gm20b::kMaxUnmeasuredBands);
         EXPECT_LT(encodedBands[1], encodedBands[0]);
         for (uint32_t b : encodedBands)
             gm20b::learn(rate, kPixelNs + b * kPerBandNs, kUnits, b);
         EXPECT_TRUE(rate.separated.load());
-        EXPECT_NEAR(double(gm20b::estimatedNs(rate, kUnits, staticNs)), double(kPixelNs), kPixelNs * 0.1);
+        EXPECT_NEAR(double(gm20b::estimatedNs(rate, kUnits, cappedStaticNs)), double(kPixelNs), kPixelNs * 0.1);
         EXPECT_NEAR(double(rate.nsPerBand.load()), double(kPerBandNs), kPerBandNs * 0.1);
 
         BandDraw next;
-        next.fragmentNs = gm20b::estimatedNs(rate, kUnits, staticNs);
+        next.fragmentNs = gm20b::estimatedNs(rate, kUnits, cappedStaticNs);
         next.vertexNs = rate.nsPerBand.load();
         next.rows = 520;
         next.cols = 520;
@@ -173,7 +174,7 @@ TEST(BandRates, ProbeBandsBreaksZeroSpreadTrapAcrossBackToBackAndSequentialDraws
         BandRate rate;
         for (int round = 0; round < 6; round++) {
             BandDraw d;
-            d.fragmentNs = gm20b::estimatedNs(rate, kUnits, staticNs);
+            d.fragmentNs = gm20b::estimatedNs(rate, kUnits, cappedStaticNs);
             d.vertexNs = rate.nsPerBand.load();
             d.rows = 520;
             d.cols = 520;
@@ -182,9 +183,9 @@ TEST(BandRates, ProbeBandsBreaksZeroSpreadTrapAcrossBackToBackAndSequentialDraws
                 gm20b::bandGrid(d, TGM_APP_BAND_NS, gm20b::kMaxTileBands, gm20b::kMaxTileBands).total();
             const uint32_t b = gm20b::probeBands(rate, kUnits, base, true);
             if (round == 0)
-                EXPECT_EQ(b, gm20b::kMaxBands);
+                EXPECT_EQ(b, gm20b::kMaxUnmeasuredBands);
             else if (round == 1)
-                EXPECT_LT(b, gm20b::kMaxBands);
+                EXPECT_LT(b, gm20b::kMaxUnmeasuredBands);
             else
                 EXPECT_EQ(b, 1u) << "round " << round;
             if (gm20b::measure(rate, kUnits)) {
@@ -197,12 +198,12 @@ TEST(BandRates, ProbeBandsBreaksZeroSpreadTrapAcrossBackToBackAndSequentialDraws
 
     {
         constexpr uint64_t kMemPixelNs = 10'000'000, kMemBandNs = 50'000;
-        const uint64_t memStaticNs = gm20b::workNs(gm20b::laneWork(kScreen, 40));
+        const uint64_t staticNs = gm20b::workNs(gm20b::laneWork(kScreen, 40));
         BandRate rate;
         uint32_t roundBands[7] = {};
         for (int round = 0; round < 7; round++) {
             BandDraw d;
-            d.fragmentNs = gm20b::estimatedNs(rate, kScreen, memStaticNs);
+            d.fragmentNs = gm20b::estimatedNs(rate, kScreen, staticNs);
             d.vertexNs = rate.nsPerBand.load();
             d.rows = 720;
             d.cols = 1280;
@@ -216,7 +217,7 @@ TEST(BandRates, ProbeBandsBreaksZeroSpreadTrapAcrossBackToBackAndSequentialDraws
                 gm20b::learn(rate, kMemPixelNs + b * kMemBandNs, kScreen, b);
             }
         }
-        EXPECT_EQ(roundBands[0], gm20b::kMaxBands);
+        EXPECT_EQ(roundBands[0], 1u);
         EXPECT_GE(roundBands[1], 10u);
         for (int round = 2; round < 7; round++)
             EXPECT_EQ(roundBands[round], roundBands[2]) << "round " << round;

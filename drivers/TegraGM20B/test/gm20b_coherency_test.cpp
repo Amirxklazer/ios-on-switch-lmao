@@ -1102,3 +1102,29 @@ TEST_F(Coherency, NoTileLruRetainsHotSurfaceAcrossMoreThan64Ids)
 	EXPECT_EQ(tgm_coherency_layout_fitted(cold, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
 	tgm_coherency_put(cold);
 }
+
+TEST_F(Coherency, RecycledSurfaceIdWithNewBackingPagesIsAllowedToTile)
+{
+	constexpr uint32_t kRecycledId = 8105;
+	const auto oldPages = pages(0xa0100000, 16);
+	tgm_coh *oldSurface = add(oldPages[0], kRecycledId, oldPages.data(), 16, 1);
+	ASSERT_EQ(tgm_coherency_layout_fitted(oldSurface, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES),
+		  1);
+	void *client = reinterpret_cast<void *>(0x1014);
+	void *task = reinterpret_cast<void *>(0x2014);
+	gViews.mappings[{client, kRecycledId}] = {client, task, 0x260000, 16 * 4096, 0, 0, nullptr};
+	for (int i = 0; i < 3; ++i) {
+		tgm_coherency_wrote(oldSurface, 1, uint32_t(i + 1));
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, kRecycledId, 0), 0);
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kUnlock, kRecycledId, 0), 0);
+	}
+	tgm_coherency_put(oldSurface);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(oldPages[0]));
+
+	const auto newPages = pages(0xa0200000, 16);
+	tgm_coh *recycled = add(newPages[0], kRecycledId, newPages.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(recycled, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES),
+		  1);
+	EXPECT_TRUE(tegra_gm20b_surface_tiled(newPages[0]));
+	tgm_coherency_put(recycled);
+}

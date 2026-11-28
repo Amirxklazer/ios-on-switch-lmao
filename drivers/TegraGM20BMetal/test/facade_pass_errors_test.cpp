@@ -391,12 +391,12 @@ std::vector<std::pair<std::string, MTLPixelFormat>> a1bgr5States(uint32_t sample
 {
     const auto view = MTLPixelFormat(gm20b::formatStoreView(gm20b::kA1Bgr5Unorm));
     std::vector<std::pair<std::string, MTLPixelFormat>> states = {
-        {gm20b::formatLoadState(gm20b::kA1Bgr5Unorm), MTLPixelFormatRGBA16Float},
+        {gm20b::formatLoadState(gm20b::kA1Bgr5Unorm), MTLPixelFormatRGBA32Float},
         {gm20b::formatStoreState(gm20b::kA1Bgr5Unorm), view}};
     if (samples > 1) {
-        states.push_back({gm20b::formatLoadState(gm20b::kA1Bgr5Unorm, samples), MTLPixelFormatRGBA16Float});
+        states.push_back({gm20b::formatLoadState(gm20b::kA1Bgr5Unorm, samples), MTLPixelFormatRGBA32Float});
         states.push_back({gm20b::formatStoreState(gm20b::kA1Bgr5Unorm, samples), view});
-        states.push_back({gm20b::resolveState(115, samples), MTLPixelFormatRGBA16Float});
+        states.push_back({gm20b::resolveState(125, samples), MTLPixelFormatRGBA32Float});
     }
     return states;
 }

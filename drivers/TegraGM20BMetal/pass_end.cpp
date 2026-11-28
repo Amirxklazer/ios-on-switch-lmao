@@ -551,7 +551,8 @@ void RenderEncoder::end()
     bodies_.clear();
     // shadow targets the pass stores: their pool images back over what it rendered (the render area; a Clear's reach past it),
     // after the 3D engine is done with them
-    bool stores = zetaShadowOf_ && pass_.depthStencil.stored;
+    const bool zetaKept = pass_.depthStencil.stored || pass_.depthStencil.resolved;
+    bool stores = zetaShadowOf_ && zetaKept;
     for (uint32_t j = 0; j < pass_.count && j < 8; j++)
         stores |= shadowOf_[j] && pass_.color[j].store;
     if (stores) {
@@ -585,7 +586,7 @@ void RenderEncoder::end()
                           r.y1 - r.y0, o->bpp, d.stats);
             SWITCH_METAL_DIAGNOSTIC(d.stats.compCopies += pass_.color[j].texture->comptags);
         }
-        if (zetaShadowOf_ && pass_.depthStencil.stored)
+        if (zetaShadowOf_ && zetaKept)
             copyZetaShadow(q, false);
         checkRoom(q, "a pass's shadow stores");
         cb_->segment(at, q.at);

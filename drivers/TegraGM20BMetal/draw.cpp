@@ -160,7 +160,7 @@ void RenderEncoder::barrier()
     kit(p_, switch_gm20b_pass_barrier, tiledCache(dev_->k_.info()));
     attachmentWrites_ = {};
     written_.clear();
-#if SWITCH_METAL_PROBES
+#if SWITCH_METAL_DIAGNOSTICS
     anyWritten_ = false;
     ropWritten_ = storageWritten_ = 0;
 #endif

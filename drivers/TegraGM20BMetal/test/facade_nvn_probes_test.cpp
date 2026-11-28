@@ -3,6 +3,8 @@
 // GPURatesKnobs.swift), through the facade over the kernel model: the plugin's counters for the subtiling knob and the
 // discards, the header's SECTOR_PROMOTION field, the facts line's kind= and the forms' taken flushes.
 #include "scale_frames.h"
+#include "../record.h"
+#include "../samples.h"
 
 #include <gtest/gtest.h>
 #include <objc/message.h>
@@ -187,6 +189,71 @@ TEST(GM20BFacadeNvnProbes, APassUnderNoflushFormsCountsTheFlushItLeftOut)
     NSString *droppedTaken = taken(dropped, sel_registerName("switchMetalProbeTaken"));
     EXPECT_TRUE([keptTaken containsString:@"flushes=0"]) << keptTaken.UTF8String;
     EXPECT_TRUE([droppedTaken containsString:@"flushes=1"]) << droppedTaken.UTF8String;
+}
+
+TEST(GM20BFacadeNvnProbes, MultisampleDepthResolveDoesNotDiscardDepthBeforeResolve)
+{
+    ASSERT_NE(device(), nil);
+    const char *resolveState = gm20b::depthResolveState(252, 0);
+    ASSERT_NE(resolveState, nullptr);
+    if (!gRM->raw->ownPipeline(resolveState)) {
+        gm20b::RuntimeRecord r;
+        r.keyString = "samples=1 ds=252/0 " + std::string(resolveState);
+        for (gm20b::CapturedProgram &p : r.programs) {
+            p.image.assign(80 + 64, 0);
+            p.id = resolveState;
+            p.gprs = 8;
+            p.cbufTypes = {gm20b::CbufRoot, gm20b::CbufSet};
+        }
+        r.pipeline.vertexSlot = 0xff;
+        for (gm20b::PackUniformRange &u : r.pipeline.uniform)
+            u.entry = gm20b::kNoUniform;
+        gm20b::setEntryCount(r.pipeline, 1);
+        r.pipeline.entry[0] = {0, gm20b::EntryTexture, 2, 0, gm20b::SamplerNone, 0, 0};
+        r.pipeline.setBytes = 32;
+        r.pipeline.memoryEntries = 1;
+        r.pipeline.keyHash = gm20b::Pack::fnv(resolveState, strlen(resolveState));
+        r.blob = {0x1a00, 0x1111};
+        std::string why;
+        ASSERT_NE(gRM->raw->addRecord(r, false, why), nullptr) << why;
+    }
+
+    MTLTextureDescriptor *msDesc = [MTLTextureDescriptor new];
+    msDesc.textureType = MTLTextureType2DMultisample;
+    msDesc.pixelFormat = MTLPixelFormatDepth32Float;
+    msDesc.width = 64;
+    msDesc.height = 64;
+    msDesc.sampleCount = 4;
+    msDesc.storageMode = MTLStorageModePrivate;
+    msDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> msDepth = [device() newTextureWithDescriptor:msDesc];
+    ASSERT_NE(msDepth, nil);
+
+    MTLTextureDescriptor *resDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                       width:64
+                                                                                      height:64
+                                                                                   mipmapped:NO];
+    resDesc.storageMode = MTLStorageModePrivate;
+    resDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> resolvedDepth = [device() newTextureWithDescriptor:resDesc];
+    ASSERT_NE(resolvedDepth, nil);
+
+    const long discardsBefore = counter(@"nvn_discards");
+    id<MTLCommandBuffer> cb = [[device() newCommandQueue] commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.depthAttachment.texture = msDepth;
+    rp.depthAttachment.resolveTexture = resolvedDepth;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.clearDepth = 0.5;
+    rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(counter(@"nvn_discards") - discardsBefore, 0)
+        << "a depth attachment with MTLStoreActionMultisampleResolve must not emit DISCARD_RENDER_TARGET before "
+           "resolve";
 }
 
 }  // namespace

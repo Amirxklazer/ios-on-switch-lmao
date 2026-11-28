@@ -81,14 +81,14 @@ switch_power_budget_input coolHandheld()
     };
 }
 
-TEST(SwitchPowerBudget, StockHandheldClampsGpuAt768AndCpuAt1785)
+TEST(SwitchPowerBudget, StockHandheldAllowsFullStockGpuAndCpuAt1785)
 {
     const switch_power_budget_input in = coolHandheld();
     switch_power_budget out = {};
     switch_power_budget_step(0, &in, &out);
     EXPECT_EQ(out.tier, 0u);
     EXPECT_EQ(out.cpu_max_khz, 1785000u);
-    EXPECT_EQ(out.gpu_max_khz, 768000u);
+    EXPECT_EQ(out.gpu_max_khz, SWITCH_BUDGET_GPU_STOCK_KHZ);
     EXPECT_FALSE(out.gpu_boost_allowed);
     EXPECT_FALSE(out.emc_lpm);
 }
@@ -110,13 +110,13 @@ TEST(SwitchPowerBudget, DockedOrGameModeAllowsGpuBoostOnlyWithinThermalHeadroom)
 
     in.soc_mc = 68000;
     switch_power_budget_step(0, &in, &out);
-    EXPECT_EQ(out.gpu_max_khz, 768000u);
+    EXPECT_EQ(out.gpu_max_khz, SWITCH_BUDGET_GPU_STOCK_KHZ);
     EXPECT_FALSE(out.gpu_boost_allowed);
 
     in.soc_mc = 60000;
     in.skin_mc = 44000;
     switch_power_budget_step(0, &in, &out);
-    EXPECT_EQ(out.gpu_max_khz, 768000u);
+    EXPECT_EQ(out.gpu_max_khz, SWITCH_BUDGET_GPU_STOCK_KHZ);
     EXPECT_FALSE(out.gpu_boost_allowed);
 }
 

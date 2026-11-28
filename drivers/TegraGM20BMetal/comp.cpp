@@ -130,7 +130,9 @@ void Device::compStart()
                 compRearm_ = false;
                 compMake(l);
                 zbcMake(l);
-                SWITCH_METAL_DIAGNOSTIC(compSettledRun(l));
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+                compSettledRun(l);
+#endif
                 if (stopping_)
                     return;
                 DeferredFrees deferred(*this);

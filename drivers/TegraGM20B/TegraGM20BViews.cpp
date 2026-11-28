@@ -136,7 +136,7 @@ void dropDead(tgm_coh *c, tgm_tiled &t, bool &released)
 	}
 }
 
-void noteBusy(tgm_tiled &t, uint32_t id, bool moved)
+void noteBusy(tgm_coh *c, tgm_tiled &t, uint32_t id, bool moved)
 {
 	const uint64_t now = tgm_timestamp_ns();
 	if (!t.window_locks || now - t.window_ns > 1000000000ULL) {
@@ -148,7 +148,7 @@ void noteBusy(tgm_tiled &t, uint32_t id, bool moved)
 	if (moved && ++t.window_moves > kUntileMovesPerSec && !t.untileRequested) {
 		__atomic_store_n(&t.untileRequested, 1, __ATOMIC_RELEASE);
 		t.noRetile = 1;
-		tgm_tiled_forbid_surface(id);
+		tgm_tiled_forbid_entry(c);
 	}
 #if TGM_STATS
 	if (t.window_locks > kBusyLocks && !t.named) {
@@ -161,6 +161,8 @@ void noteBusy(tgm_tiled &t, uint32_t id, bool moved)
 		       "a lock after each GPU write moves its texels",
 		       id, kBusyLocks, name, proc_selfpid());
 	}
+#else
+	(void)id;
 #endif
 }
 
@@ -438,7 +440,7 @@ int lock(tgm_coh *c, tgm_tiled &t, void *client, uint32_t id, uint32_t options, 
 		t.wrote = 1;
 		unmarkScratch(t);
 	}
-	noteBusy(t, id, moved || writeLock);
+	noteBusy(c, t, id, moved || writeLock);
 	if (i < 0) {
 		i = static_cast<int>(t.nviews++);
 		t.views[i].view = v;

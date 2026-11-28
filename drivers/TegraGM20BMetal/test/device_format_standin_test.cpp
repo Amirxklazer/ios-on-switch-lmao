@@ -138,8 +138,9 @@ TEST(FormatStandIn, AnUncompressedTexturesClearIsADrawOfItsColour)
 TEST(FormatStandIn, EachFormatsStandIn)
 {
     EXPECT_EQ(gm20b::formatStandIn(11), 71u);
-    for (uint32_t format : {41u, 42u, 44u, 93u})
-        EXPECT_EQ(gm20b::formatStandIn(format), 115u);
+    for (uint32_t format : {41u, 42u, 44u})
+        EXPECT_EQ(gm20b::formatStandIn(format), 125u);
+    EXPECT_EQ(gm20b::formatStandIn(93u), 115u);
     for (uint32_t format : {10u, 70u, 71u, 80u, 125u, 540u})
         EXPECT_EQ(gm20b::formatStandIn(format), 0u);
     EXPECT_TRUE(gm20b::formatHoldsAlpha(41) && gm20b::formatHoldsAlpha(42));
@@ -241,12 +242,13 @@ TEST_F(DeviceFormatStandIn, WithoutThePacksStatesAPackedFormatHasNoStandIn)
 TEST_F(DeviceFormatStandIn, APackedTargetIsFilledByTheLoadStateAndStoredIntoItsWords)
 {
     for (uint32_t format : {gm20b::kA1Bgr5Unorm, gm20b::kAbgr4Unorm, gm20b::kRgb9e5Float}) {
-        addState(gm20b::formatLoadState(format), 115);
+        addState(gm20b::formatLoadState(format), gm20b::formatStandIn(format));
         addState(gm20b::formatStoreState(format), gm20b::formatStoreView(format));
     }
     const std::map<uint32_t, uint32_t> view = {
         {gm20b::kA1Bgr5Unorm, 0xf1}, {gm20b::kAbgr4Unorm, 0xf1}, {gm20b::kRgb9e5Float, 0xe4}};  // R16_UINT, R32_UINT
     for (const auto &[format, rt] : view) {
+        const uint32_t expectedStandIn = gm20b::formatStandIn(format);
         gm20b::Texture t;
         ASSERT_TRUE(dev.createTexture(64, 16, format, t, false, true));
         gm20b::CommandBuffer *cb = dev.begin();
@@ -255,7 +257,7 @@ TEST_F(DeviceFormatStandIn, APackedTargetIsFilledByTheLoadStateAndStoredIntoItsW
         const char *why = nullptr;
         gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 1, true, &why);
         ASSERT_NE(s, nullptr) << why;
-        EXPECT_EQ(s->format, 115u) << "RGBA16Float";
+        EXPECT_EQ(s->format, expectedStandIn) << format;
         const uint64_t standIn = s->va;
         ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why)) << why;
         uint32_t seq = 0;
@@ -266,7 +268,7 @@ TEST_F(DeviceFormatStandIn, APackedTargetIsFilledByTheLoadStateAndStoredIntoItsW
         const auto passes = targets(methods);
         ASSERT_EQ(passes.size(), 2u) << format;
         EXPECT_EQ(passes[0].first, standIn) << "the load state's pass into the stand-in";
-        EXPECT_EQ(passes[0].second, gm20b::formatInfo(115)->rt) << "RGBA16Float's target";
+        EXPECT_EQ(passes[0].second, gm20b::formatInfo(expectedStandIn)->rt) << format;
         EXPECT_EQ(passes[1].first, t.va) << "the store state's pass into the texture's words";
         EXPECT_EQ(passes[1].second, rt) << format;
     }
@@ -449,7 +451,7 @@ TEST_F(DeviceFormatStandIn, ATurnedTargetsStandInIsStoredAsThePlaneLies)
 TEST_F(DeviceFormatStandIn, ALevelOfAChainRendersThroughItsOwnStandIn)
 {
     for (uint32_t format : {gm20b::kA1Bgr5Unorm, gm20b::kAbgr4Unorm, gm20b::kRgb9e5Float}) {
-        addState(gm20b::formatLoadState(format), 115);
+        addState(gm20b::formatLoadState(format), gm20b::formatStandIn(format));
         addState(gm20b::formatStoreState(format), gm20b::formatStoreView(format));
     }
     for (uint32_t format : {gm20b::kR8UnormSrgb, gm20b::kA1Bgr5Unorm, gm20b::kAbgr4Unorm, gm20b::kRgb9e5Float}) {

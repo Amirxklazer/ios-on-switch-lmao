@@ -92,10 +92,41 @@ static bool bitcodeOf(id function, gm20b::codegen::Bitcode &out)
 }
 
 namespace {
-constexpr size_t kMaxSpecializedLibraries = 128;
-constexpr size_t kMaxSpecializedBytes = 8u << 20;
-constexpr size_t kMaxCompiledLibraries = 128;
-constexpr size_t kMaxCompiledBytes = 16u << 20;
+constexpr size_t kRenderServerMaxSpecializedLibraries = 64;
+constexpr size_t kRenderServerMaxSpecializedBytes = 2u << 20;
+constexpr size_t kRenderServerMaxCompiledLibraries = 64;
+constexpr size_t kRenderServerMaxCompiledBytes = 4u << 20;
+// Daemons like iconservicesagent have a 15 MiB InactiveHard jetsam limit; keep client caches tight so
+// compiled metallib dirty heap never drives a daemon over its inactive limit.
+constexpr size_t kClientMaxSpecializedLibraries = 16;
+constexpr size_t kClientMaxSpecializedBytes = 512u << 10;
+constexpr size_t kClientMaxCompiledLibraries = 16;
+constexpr size_t kClientMaxCompiledBytes = 1u << 20;
+
+bool isRenderServerRole()
+{
+    return gRM && gRM->raw && gRM->raw->role() == gm20b::Device::Role::RenderServer;
+}
+
+size_t maxCompiledLibraries()
+{
+    return isRenderServerRole() ? kRenderServerMaxCompiledLibraries : kClientMaxCompiledLibraries;
+}
+
+size_t maxCompiledBytes()
+{
+    return isRenderServerRole() ? kRenderServerMaxCompiledBytes : kClientMaxCompiledBytes;
+}
+
+size_t maxSpecializedLibraries()
+{
+    return isRenderServerRole() ? kRenderServerMaxSpecializedLibraries : kClientMaxSpecializedLibraries;
+}
+
+size_t maxSpecializedBytes()
+{
+    return isRenderServerRole() ? kRenderServerMaxSpecializedBytes : kClientMaxSpecializedBytes;
+}
 
 struct CompiledLibraryKey {
     uint32_t type = 0;
@@ -114,7 +145,6 @@ struct CompiledLibraryKey {
 
 struct CompiledLibraryEntry {
     CompiledLibraryKey key;
-    std::string request;
     std::shared_ptr<gm20b::LibrarySource> source;
     gm20b::MetallibFunctions functions;
     std::map<std::string, gm20b::AirHash> airHashes;
@@ -127,11 +157,11 @@ struct CompiledLibraryCache {
     std::map<CompiledLibraryKey, std::list<CompiledLibraryEntry>::iterator> index;
     size_t totalBytes = 0;
 
-    SwitchMetalLibrary *find(id device, const CompiledLibraryKey &key, const std::string &request)
+    SwitchMetalLibrary *find(id device, const CompiledLibraryKey &key)
     {
         std::lock_guard<gm20b::UnfairMutex> guard(lock);
         const auto it = index.find(key);
-        if (it == index.end() || it->second->request != request)
+        if (it == index.end())
             return nil;
         lru.splice(lru.begin(), lru, it->second);
         SwitchMetalLibrary *library = [SwitchMetalLibrary new];
@@ -142,18 +172,19 @@ struct CompiledLibraryCache {
         return library;
     }
 
-    void put(const CompiledLibraryKey &key, const std::string &request, SwitchMetalLibrary *library)
+    void put(const CompiledLibraryKey &key, SwitchMetalLibrary *library)
     {
         if (!library || !library->_source)
             return;
-        const size_t bytes = library->_source->size + request.size();
-        if (bytes > kMaxCompiledBytes)
+        const size_t maxBytes = maxCompiledBytes();
+        const size_t maxEntries = maxCompiledLibraries();
+        const size_t bytes = library->_source->size;
+        if (bytes > maxBytes)
             return;
         std::lock_guard<gm20b::UnfairMutex> guard(lock);
         const auto existing = index.find(key);
         if (existing != index.end()) {
             totalBytes -= existing->second->bytes;
-            existing->second->request = request;
             existing->second->source = library->_source;
             existing->second->functions = library->_functions;
             existing->second->airHashes = library->_airHashes;
@@ -161,11 +192,11 @@ struct CompiledLibraryCache {
             totalBytes += bytes;
             lru.splice(lru.begin(), lru, existing->second);
         } else {
-            lru.push_front({key, request, library->_source, library->_functions, library->_airHashes, bytes});
+            lru.push_front({key, library->_source, library->_functions, library->_airHashes, bytes});
             index.emplace(key, lru.begin());
             totalBytes += bytes;
         }
-        while (lru.size() > kMaxCompiledLibraries || totalBytes > kMaxCompiledBytes) {
+        while (lru.size() > maxEntries || totalBytes > maxBytes) {
             const CompiledLibraryEntry &oldest = lru.back();
             totalBytes -= oldest.bytes;
             index.erase(oldest.key);
@@ -212,7 +243,9 @@ struct SpecializedCache {
 
     void put(const std::string &key, SwitchMetalLibrary *library, size_t bytes)
     {
-        if (!library || bytes > kMaxSpecializedBytes)
+        const size_t maxBytes = maxSpecializedBytes();
+        const size_t maxEntries = maxSpecializedLibraries();
+        if (!library || bytes > maxBytes)
             return;
         std::lock_guard<gm20b::UnfairMutex> guard(lock);
         const auto existing = index.find(key);
@@ -227,7 +260,7 @@ struct SpecializedCache {
             index.emplace(key, lru.begin());
             totalBytes += bytes;
         }
-        while (lru.size() > kMaxSpecializedLibraries || totalBytes > kMaxSpecializedBytes) {
+        while (lru.size() > maxEntries || totalBytes > maxBytes) {
             const SpecializedEntry &oldest = lru.back();
             totalBytes -= oldest.bytes;
             index.erase(oldest.key);
@@ -267,7 +300,7 @@ std::string specializationCacheKey(const gm20b::AirHash &air, const std::string 
 static id<MTLLibrary> compiled(id device, uint32_t type, const std::string &request, const char *what, NSError **error)
 {
     const CompiledLibraryKey cacheKey{type, gm20b::sha256(request.data(), request.size()), request.size()};
-    if (SwitchMetalLibrary *cached = compiledLibraryCache().find(device, cacheKey, request)) {
+    if (SwitchMetalLibrary *cached = compiledLibraryCache().find(device, cacheKey)) {
         if (error)
             *error = nil;
         return (id<MTLLibrary>)cached;
@@ -293,7 +326,7 @@ static id<MTLLibrary> compiled(id device, uint32_t type, const std::string &requ
     if (!library)
         return failed(MTLLibraryErrorInternal,
                       std::string("the shader compiler's ") + what + " is no metallib Metal loads", error);
-    compiledLibraryCache().put(cacheKey, request, library);
+    compiledLibraryCache().put(cacheKey, library);
 #if SWITCH_METAL_STATS
     os_log(gm20bLog(), "SwitchMetal: %{public}s: %{public}s made by the shader compiler in %llu ms", getprogname(),
            what, (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1000000));

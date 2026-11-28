@@ -99,6 +99,7 @@ int main(int argc, char **argv)
         gm20b::PackRules rules;
         rules.varying = gm20b::emittableMethods();
         gm20b::Direct direct(rules, true, offline::translator());
+        direct.makeVariants(true);
         NSMutableArray *rows = [NSMutableArray new];
         std::map<uint64_t, Compiled> compiled;
         bool derived = false, failed = false;

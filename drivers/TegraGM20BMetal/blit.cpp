@@ -301,10 +301,8 @@ void BlitEncoder::access(const void *read, const void *write)
 void BlitEncoder::barrier()
 {
     room(8);
-    if (usedTwoD_) {
-        p_.m(WAIT_FOR_IDLE, 0);
-        usedTwoD_ = false;
-    }
+    p_.m(WAIT_FOR_IDLE, 0);
+    usedTwoD_ = false;
     p_.inc(CE_LINE_LENGTH_IN, {0, 0}, SUBC_COPY);
     constexpr uint32_t kNonPipelined = 2, kFlush = 1u << 2, kPitchToPitch = 1u << 7 | 1u << 8, kRemap = 1u << 10;
     p_.m(CE_LAUNCH_DMA, kNonPipelined | kFlush | kPitchToPitch | kRemap, SUBC_COPY);

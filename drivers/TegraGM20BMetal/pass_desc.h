@@ -34,6 +34,7 @@ struct DepthStencilAttachment {
     float depth = 1;
     uint32_t stencil = 0;
     bool loaded = true, stored = true;  // an aspect is loaded, or stored: its contents outside the pass matter
+    bool resolved = false;              // resolved after the pass (store may be DontCare while resolve reads it)
     bool depthEnabled = true, stencilEnabled = true;
 };
 

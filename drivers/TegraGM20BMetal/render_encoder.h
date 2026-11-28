@@ -278,7 +278,7 @@ struct RenderEncoderPass {
     const uint8_t *drawIndices_ = nullptr;
     bool drawIndexCpuSafe_ = false;
     uint32_t drawIndexSize_ = 0, drawIndexCount_ = 0;
-#if SWITCH_METAL_PROBES
+#if SWITCH_METAL_DIAGNOSTICS
     bool anyWritten_ = false;
     uint8_t ropWritten_ = 0, storageWritten_ = 0;
 #endif
@@ -773,7 +773,7 @@ private:
     void refuseFetch(const Pipeline &pl, FetchRefusal refusal, uint32_t primitive, uint32_t count, uint32_t instances,
                      const char **why);
     DrawGeometry geometry(const Pipeline &pl, uint32_t primitive, int32_t first, uint32_t count, const PixelBox &limit);
-#if SWITCH_METAL_PROBES
+#if SWITCH_METAL_DIAGNOSTICS
     void countRules(const Pipeline &pl);
 #endif
     void fetchBarrier(Push &p);

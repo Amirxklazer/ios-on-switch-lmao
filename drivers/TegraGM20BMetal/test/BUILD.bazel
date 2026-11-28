@@ -6045,6 +6045,7 @@ facade_test(
         "facade_full_form.h",
         "facade_made_full_test.cpp",
         "facade_variant_compiler.h",
+        "//kits/SwitchSeedPack:SwitchSeedPackWriter.h",
         ":librecord_count.dylib",
     ],
 )
@@ -6056,6 +6057,7 @@ facade_test(
         "facade_full_form.h",
         "facade_made_full_test.cpp",
         "facade_variant_compiler.h",
+        "//kits/SwitchSeedPack:SwitchSeedPackWriter.h",
         ":librecord_count.dylib",
     ],
     copts = ["-fsanitize=thread"],

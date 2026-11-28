@@ -103,9 +103,9 @@ constexpr ResolveRoute resolveRoute(const ResolveAsk &a)
     return twodResolveAcceptable(a) ? ResolveByTwod : ResolveByPass;
 }
 
-constexpr bool srgbRopResolveAcceptable(const ResolveAsk &a)
+constexpr bool srgbRopResolveAcceptable(const ResolveAsk &)
 {
-    return (a.format == 71 || a.format == 81) && a.samples == 4 && !a.readable;
+    return false;
 }
 
 constexpr uint32_t resolveSampleSlot(uint32_t samples)

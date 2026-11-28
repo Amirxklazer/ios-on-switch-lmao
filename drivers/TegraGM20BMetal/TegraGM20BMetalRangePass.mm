@@ -91,8 +91,8 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     if (continuing_) {
         continuing_ = false;
         uint8_t stores = 0, discards = 0;
-        bool hasClear =
-            (pass.depth && (pass.depthLoad == MTLLoadActionClear || pass.stencilLoad == MTLLoadActionClear));
+        bool hasClear = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear) ||
+                        (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear);
         const uint8_t mask = pass.colorMask ? pass.colorMask : 0xffu;
         for (uint8_t m = mask; m; m &= uint8_t(m - 1)) {
             const uint32_t i = uint32_t(__builtin_ctz(m));
@@ -104,7 +104,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
                 hasClear = true;
         }
         bool coalescedClear = false;
-        if (hasClear) {
+        if (hasClear && isClearOnlyPassHeader(header)) {
             gm20b::PassDesc clearNext;
             for (uint8_t m = mask; m; m &= uint8_t(m - 1)) {
                 const uint32_t i = uint32_t(__builtin_ctz(m));
@@ -125,12 +125,14 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
                 clearNext.count = i + 1;
             }
             if (__unsafe_unretained SwitchMetalTexture *z = (SwitchMetalTexture *)pass.depth) {
-                clearNext.depthStencil.clearDepth = pass.depthLoad == MTLLoadActionClear;
-                clearNext.depthStencil.clearStencil = pass.stencilLoad == MTLLoadActionClear;
-                clearNext.depthStencil.loaded =
-                    pass.depthLoad == MTLLoadActionLoad || pass.stencilLoad == MTLLoadActionLoad;
+                clearNext.depthStencil.clearDepth = pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear;
+                clearNext.depthStencil.clearStencil = pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear;
+                clearNext.depthStencil.loaded = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionLoad) ||
+                                                (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionLoad);
                 clearNext.depthStencil.stored =
-                    pass.zeta[0].store != MTLStoreActionDontCare || pass.zeta[1].store != MTLStoreActionDontCare;
+                    (pass.zeta[0].texture && pass.zeta[0].store != MTLStoreActionDontCare) ||
+                    (pass.zeta[1].texture && pass.zeta[1].store != MTLStoreActionDontCare);
+                clearNext.depthStencil.resolved = pass.depthResolve != nil || pass.stencilResolve != nil;
                 clearNext.depthStencil.depth = gm20b::metalClearDepth(pass.clearDepth, z->_raw.format);
                 clearNext.depthStencil.stencil = pass.clearStencil;
             }
@@ -345,11 +347,13 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
                 return fail(PredPassRotated, kNoHeader, level | pass.depthSlice << 8);
             }
         }
-        p.depthStencil.clearDepth = pass.depthLoad == MTLLoadActionClear;
-        p.depthStencil.clearStencil = pass.stencilLoad == MTLLoadActionClear;
-        p.depthStencil.loaded = pass.depthLoad == MTLLoadActionLoad || pass.stencilLoad == MTLLoadActionLoad;
-        p.depthStencil.stored =
-            pass.zeta[0].store != MTLStoreActionDontCare || pass.zeta[1].store != MTLStoreActionDontCare;
+        p.depthStencil.clearDepth = pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear;
+        p.depthStencil.clearStencil = pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear;
+        p.depthStencil.loaded = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionLoad) ||
+                                (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionLoad);
+        p.depthStencil.stored = (pass.zeta[0].texture && pass.zeta[0].store != MTLStoreActionDontCare) ||
+                                (pass.zeta[1].texture && pass.zeta[1].store != MTLStoreActionDontCare);
+        p.depthStencil.resolved = pass.depthResolve != nil || pass.stencilResolve != nil;
         p.depthStencil.depthEnabled = (pass.zetaAspects & 1) != 0;
         p.depthStencil.stencilEnabled = (pass.zetaAspects & 2) != 0;
         p.depthStencil.depth = gm20b::metalClearDepth(pass.clearDepth, z->_raw.format);

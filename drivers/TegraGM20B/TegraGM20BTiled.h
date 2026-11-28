@@ -100,6 +100,7 @@ void tgm_coh_clear_gpu_dirty(struct tgm_coh *c);
 void tgm_coh_tiled_index_add(struct tgm_coh *c);
 void tgm_coh_tiled_index_remove(struct tgm_coh *c);
 void tgm_tiled_forbid_surface(uint32_t surface_id);
+void tgm_tiled_forbid_entry(struct tgm_coh *c);
 void tgm_tiled_mark_pages(const uint64_t *pas, uint32_t npages);
 void tgm_tiled_unmark_pages(const uint64_t *pas, uint32_t npages);
 void tgm_cpu_disconnect_pages(const uint64_t *pas, uint32_t npages);

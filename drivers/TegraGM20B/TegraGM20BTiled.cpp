@@ -33,15 +33,27 @@ namespace
 {
 uint32_t gTiledLive;  // atomic: surfaces block-linear now
 constexpr uint32_t kNoTileSlots = 256;
-uint32_t gNoTileIds[kNoTileSlots];
-uint64_t gNoTileStamps[kNoTileSlots];
+
+// Keyed by surface ID plus backing-page identity (npages + pagesHash; 0/0 = ID-only wildcard) so
+// recycled IOSurface IDs with new backing pages evict the stale entry instead of refusing tiling.
+struct NoTileEntry {
+	uint32_t id;
+	uint32_t npages;
+	uint64_t pagesHash;
+	uint64_t stamp;
+};
+
+NoTileEntry gNoTile[kNoTileSlots];
 uint64_t gNoTileClock;
 uint32_t gNoTileLock;
 
 void noTileLock()
 {
-	while (__atomic_exchange_n(&gNoTileLock, 1u, __ATOMIC_ACQUIRE))
-		;
+	while (__atomic_exchange_n(&gNoTileLock, 1u, __ATOMIC_ACQUIRE)) {
+#if defined(__aarch64__)
+		__asm__ volatile("yield" ::: "memory");
+#endif
+	}
 }
 
 void noTileUnlock()
@@ -49,18 +61,85 @@ void noTileUnlock()
 	__atomic_store_n(&gNoTileLock, 0u, __ATOMIC_RELEASE);
 }
 
-bool surfaceForbidden(uint32_t surfaceId)
+uint64_t pagesHashOf(const tgm_relayout_pages &pages)
 {
-	if (!surfaceId)
-		return false;
-	for (uint32_t i = 0; i < kNoTileSlots; ++i) {
-		if (__atomic_load_n(&gNoTileIds[i], __ATOMIC_ACQUIRE) == surfaceId) {
-			const uint64_t stamp =
-				__atomic_add_fetch(&gNoTileClock, 1u, __ATOMIC_RELAXED);
-			__atomic_store_n(&gNoTileStamps[i], stamp, __ATOMIC_RELAXED);
-			return true;
+	if (!pages.npages || !pages.pas)
+		return 0;
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (uint32_t i = 0; i < pages.npages; ++i) {
+		uint64_t pa = pages.pas[i];
+		for (int b = 0; b < 8; ++b) {
+			h ^= static_cast<uint8_t>(pa);
+			h *= 0x100000001b3ull;
+			pa >>= 8;
 		}
 	}
+	return h ? h : 1u;
+}
+
+void forbidEntry(uint32_t surfaceId, uint32_t npages, uint64_t pagesHash)
+{
+	if (!surfaceId)
+		return;
+	noTileLock();
+	const uint64_t stamp = ++gNoTileClock;
+	uint32_t victim = 0;
+	uint64_t oldest = UINT64_MAX;
+	for (uint32_t i = 0; i < kNoTileSlots; ++i) {
+		if (gNoTile[i].id == surfaceId) {
+			gNoTile[i].npages = npages;
+			gNoTile[i].pagesHash = pagesHash;
+			gNoTile[i].stamp = stamp;
+			noTileUnlock();
+			return;
+		}
+		if (!gNoTile[i].id) {
+			victim = i;
+			oldest = 0;
+			break;
+		}
+		if (gNoTile[i].stamp < oldest) {
+			oldest = gNoTile[i].stamp;
+			victim = i;
+		}
+	}
+	gNoTile[victim] = {surfaceId, npages, pagesHash, stamp};
+	noTileUnlock();
+}
+
+void forbidSurface(tgm_coh *c)
+{
+	const uint32_t surfaceId = tgm_coh_surface_id(c);
+	if (!surfaceId)
+		return;
+	const tgm_relayout_pages pages = tgm_coh_pages(c);
+	forbidEntry(surfaceId, pages.npages, pagesHashOf(pages));
+}
+
+bool surfaceForbidden(tgm_coh *c)
+{
+	const uint32_t surfaceId = tgm_coh_surface_id(c);
+	if (!surfaceId)
+		return false;
+	const tgm_relayout_pages pages = tgm_coh_pages(c);
+	const uint64_t hash = pagesHashOf(pages);
+	noTileLock();
+	for (uint32_t i = 0; i < kNoTileSlots; ++i) {
+		if (gNoTile[i].id != surfaceId)
+			continue;
+		const bool wildcard = gNoTile[i].npages == 0 && gNoTile[i].pagesHash == 0;
+		const bool sameBacking =
+			gNoTile[i].npages == pages.npages && gNoTile[i].pagesHash == hash;
+		if (wildcard || sameBacking) {
+			gNoTile[i].stamp = ++gNoTileClock;
+			noTileUnlock();
+			return true;
+		}
+		gNoTile[i] = {};
+		noTileUnlock();
+		return false;
+	}
+	noTileUnlock();
 	return false;
 }
 
@@ -96,7 +175,7 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 {
 	if (!writes && !samples)
 		return PitchSampledFirst;
-	if (surfaceForbidden(tgm_coh_surface_id(c)))
+	if (surfaceForbidden(c))
 		return PitchSampledFirst;
 	if (!tgm_coh_unshared(c) || !tgm_coh_pinned(c))
 		return PitchShared;
@@ -311,7 +390,7 @@ extern "C" int tgm_tiled_untile_requested(struct tgm_coh *c, uint32_t caller_ref
 		if (!ret) {
 			t->noRetile = 1;
 			__atomic_store_n(&t->untileRequested, 0, __ATOMIC_RELEASE);
-			tgm_tiled_forbid_surface(tgm_coh_surface_id(c));
+			forbidSurface(c);
 		}
 	}
 	tgm_coh_unlock(c);
@@ -320,33 +399,12 @@ extern "C" int tgm_tiled_untile_requested(struct tgm_coh *c, uint32_t caller_ref
 
 extern "C" void tgm_tiled_forbid_surface(uint32_t surface_id)
 {
-	if (!surface_id)
-		return;
-	noTileLock();
-	const uint64_t stamp = __atomic_add_fetch(&gNoTileClock, 1u, __ATOMIC_RELAXED);
-	uint32_t victim = 0;
-	uint64_t oldest = UINT64_MAX;
-	for (uint32_t i = 0; i < kNoTileSlots; ++i) {
-		const uint32_t existing = __atomic_load_n(&gNoTileIds[i], __ATOMIC_RELAXED);
-		if (existing == surface_id) {
-			__atomic_store_n(&gNoTileStamps[i], stamp, __ATOMIC_RELAXED);
-			noTileUnlock();
-			return;
-		}
-		if (!existing) {
-			victim = i;
-			oldest = 0;
-			break;
-		}
-		const uint64_t seen = __atomic_load_n(&gNoTileStamps[i], __ATOMIC_RELAXED);
-		if (seen < oldest) {
-			oldest = seen;
-			victim = i;
-		}
-	}
-	__atomic_store_n(&gNoTileStamps[victim], stamp, __ATOMIC_RELAXED);
-	__atomic_store_n(&gNoTileIds[victim], surface_id, __ATOMIC_RELEASE);
-	noTileUnlock();
+	forbidEntry(surface_id, 0, 0);
+}
+
+extern "C" void tgm_tiled_forbid_entry(struct tgm_coh *c)
+{
+	forbidSurface(c);
 }
 
 extern "C" int tgm_tiled_any(void)

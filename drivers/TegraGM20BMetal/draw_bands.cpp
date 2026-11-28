@@ -106,7 +106,7 @@ void RenderEncoder::noteReleaseDraw(uint64_t units, uint32_t bands)
     const Pipeline &pl = *emitted_;
     const uint32_t b = std::max<uint32_t>(bands, 1u);
     const uint64_t staticNs =
-        std::max(workNs(laneWork(units, pl.fragmentInstructions)),
+        std::max(workNs(laneWork(units, std::min(pl.fragmentInstructions, kMaxStaticInstructions))),
                  releaseMemoryFloorNs(units, pl.writesMemory[1], pl.storageBits != 0 || pl.readBits != 0, samples_));
     if (!cb_->releaseRate_) {
         cb_->releaseRate_ = &pl.bandRate;

@@ -510,10 +510,9 @@ std::vector<uint32_t> recordSetReads(const RuntimeRecord &rec)
     };
     for (const RuntimeRecord::Variant &v : rec.variants)
         add(v.program);
-    if (rec.split) {
+    // Split prologues bind CbufSplitParams (not CbufRoot) at slot 0 and never bind set 0.
+    if (rec.split)
         add(rec.splitPrograms[0]);
-        add(rec.splitPrograms[1]);
-    }
     return reads;
 }
 

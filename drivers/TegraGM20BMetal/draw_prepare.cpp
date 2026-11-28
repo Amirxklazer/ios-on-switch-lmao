@@ -928,7 +928,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     if (cb_->splitCapturing_ && twin->splitOf && !indexed)
         captureSplit(*pl, *geometryAnalysis, primitive, vFirst, count);
 #endif
-#if SWITCH_METAL_PROBES
+#if SWITCH_METAL_DIAGNOSTICS
     countRules(*pl);
 #endif
     // framebuffer fetch reads a color attachment through the texture unit: a barrier where a draw since the last one wrote
@@ -995,7 +995,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     SWITCH_METAL_ENCODE_END(barrierSpan);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.interlockDraws += pl->storageBits != 0);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.rasterOrderedDraws += pl->rec && (pl->rec->flags & PipelineRasterOrdered));
-#if SWITCH_METAL_PROBES
+#if SWITCH_METAL_DIAGNOSTICS
     if (pl->rec && pl->storageBits)
         dev_->stats.fetch.interlockKeys.note(pl->rec->keyHash);
     if (pl->rec && __atomic_load_n(&pl->genericState, __ATOMIC_RELAXED))
@@ -1066,7 +1066,7 @@ void RenderEncoder::fetchBarrier(Push &p)
     kit(p, switch_gm20b_pixel_shader_barrier);
 }
 
-#if SWITCH_METAL_PROBES
+#if SWITCH_METAL_DIAGNOSTICS
 void RenderEncoder::countRules(const Pipeline &pl)
 {
     if (pl.fetchBits && anyWritten_) {

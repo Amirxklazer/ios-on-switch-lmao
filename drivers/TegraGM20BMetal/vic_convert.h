@@ -62,35 +62,11 @@ constexpr uint32_t vicFourcc(char a, char b, char c, char d)
     return uint32_t(uint8_t(a)) << 24 | uint32_t(uint8_t(b)) << 16 | uint32_t(uint8_t(c)) << 8 | uint8_t(d);
 }
 
-inline bool vicYcbcrEligible(const YcbcrFacts &f, const YcbcrPlan &plan)
+inline bool vicYcbcrEligible(const YcbcrFacts &, const YcbcrPlan &)
 {
-    if (plan.output != YcbcrConverted || !f.simple || f.buffer || plan.window || plan.meet || plan.levels > 1 ||
-        f.plane != 0)
-        return false;
-    if (f.width != f.surfaceWidth || f.height != f.surfaceHeight)
-        return false;
-    if (f.width < kSwitchVicMinDim || f.height < kSwitchVicMinDim || f.width > kSwitchVicMaxDim ||
-        f.height > kSwitchVicMaxDim)
-        return false;
-    switch (f.pixelFormat) {
-    case 500:  // YCBCR8_420_2P
-        return f.planes == 2 &&
-               (f.fourcc == vicFourcc('4', '2', '0', 'v') || f.fourcc == vicFourcc('4', '2', '0', 'f')) &&
-               ((f.width | f.height) & 1u) == 0;
-    case 502:  // YCBCR8_422_2P
-        return f.planes == 2 &&
-               (f.fourcc == vicFourcc('4', '2', '2', 'v') || f.fourcc == vicFourcc('4', '2', '2', 'f')) &&
-               (f.width & 1u) == 0;
-    case 503:  // YCBCR8_444_2P
-        return f.planes == 2 &&
-               (f.fourcc == vicFourcc('4', '4', '4', 'v') || f.fourcc == vicFourcc('4', '4', '4', 'f'));
-    case 501:  // YCBCR8_422_1P (Y0 Cb Y1 Cr = 'yuvs')
-        return f.planes <= 1 && f.fourcc == vicFourcc('y', 'u', 'v', 's') && (f.width & 1u) == 0;
-    case 562:  // YCBCR8_422_1P_REV (Cb Y0 Cr Y1 = '2vuy')
-        return f.planes <= 1 && f.fourcc == vicFourcc('2', 'v', 'u', 'y') && (f.width & 1u) == 0;
-    default:
-        return false;
-    }
+    // Disabled: TegraVIC writes 8-bit RGBA without Metal's planar views or IOSurfaceYCbCrMatrix, breaking YCbCr
+    // contracts and submitting extra VIC jobs in backboardd.
+    return false;
 }
 
 inline SwitchVicRequest makeVicConvertRequest(uint32_t srcId, uint32_t dstId, uint32_t width, uint32_t height,

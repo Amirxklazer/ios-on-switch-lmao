@@ -960,7 +960,7 @@ TEST_F(DevicePassBarrier, DisjointDepthPassesSkipDrainWhileSameDepthDrains)
     dev.destroyTexture(colorA);
 }
 
-TEST_F(DevicePassBarrier, PureCopyBlitBarrierSkipsThreeDWfi)
+TEST_F(DevicePassBarrier, PureCopyBlitBarrierEmitsWaitForIdle)
 {
     gm20b::Buffer a, b, c;
     ASSERT_TRUE(dev.createBuffer(4096, a, true));
@@ -981,7 +981,7 @@ TEST_F(DevicePassBarrier, PureCopyBlitBarrierSkipsThreeDWfi)
     uint32_t seqno = 0;
     ASSERT_TRUE(cb->commit(seqno));
     const std::vector<uint32_t> m = methods(kernel_model::model.jobs.back().words);
-    EXPECT_EQ(std::count(m.begin(), m.end(), kWaitForIdle), 0);
+    EXPECT_EQ(std::count(m.begin(), m.end(), kWaitForIdle), 1);
     dev.destroyBuffer(c);
     dev.destroyBuffer(b);
     dev.destroyBuffer(a);

@@ -855,11 +855,13 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
                 useTexture(rc, z, true);
                 noteWrittenTex(z);
                 p.depthStencil.texture = &z->_raw;
-                p.depthStencil.clearDepth = pass.depthLoad == MTLLoadActionClear;
-                p.depthStencil.clearStencil = pass.stencilLoad == MTLLoadActionClear;
-                p.depthStencil.loaded = pass.depthLoad == MTLLoadActionLoad || pass.stencilLoad == MTLLoadActionLoad;
-                p.depthStencil.stored =
-                    pass.zeta[0].store != MTLStoreActionDontCare || pass.zeta[1].store != MTLStoreActionDontCare;
+                p.depthStencil.clearDepth = pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear;
+                p.depthStencil.clearStencil = pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear;
+                p.depthStencil.loaded = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionLoad) ||
+                                        (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionLoad);
+                p.depthStencil.stored = (pass.zeta[0].texture && pass.zeta[0].store != MTLStoreActionDontCare) ||
+                                        (pass.zeta[1].texture && pass.zeta[1].store != MTLStoreActionDontCare);
+                p.depthStencil.resolved = pass.depthResolve != nil || pass.stencilResolve != nil;
                 p.depthStencil.depthEnabled = (pass.zetaAspects & 1) != 0;
                 p.depthStencil.stencilEnabled = (pass.zetaAspects & 2) != 0;
                 p.depthStencil.depth = gm20b::metalClearDepth(pass.clearDepth, z->_raw.format);

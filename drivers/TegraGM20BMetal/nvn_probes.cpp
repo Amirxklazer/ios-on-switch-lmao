@@ -16,7 +16,7 @@ uint32_t nvnEmitPassEnd(Push &p, const PassDesc &pass, ZcullPass &zcull)
             discards++;
         }
     const DepthStencilAttachment &zs = pass.depthStencil;
-    if (zs.texture && !zs.stored && !zcull.store) {
+    if (zs.texture && !zs.stored && !zs.resolved && !zcull.store) {
         p.m(kDiscardRenderTarget, kDiscardDepthStencil);
         discards++;
     }
