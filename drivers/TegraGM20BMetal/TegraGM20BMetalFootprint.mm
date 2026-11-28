@@ -3,7 +3,6 @@
 // daemon's limits: iconservicesagent's InactiveHard is 15 MB), by the kernel's own ledger entries, each named with what
 // of the Metal driver lies in it.
 #import "TegraGM20BMetalInternal.h"
-#import "TegraGM20BMetalPassCache.h"
 
 #include <dlfcn.h>
 #include <atomic>
@@ -178,8 +177,7 @@ void gm20bMemoryTick()
            kb(int64_t(h.parkedHeaps)), h.parkedHeapCount, kb(f.footprint), limit, kb(f.iokit));
 }
 
-void logGivenBack(size_t relieved, const SwitchMetalPassTrim &passes, const gm20b::Device::Trimmed &kept,
-                  const gm20b::Device::PurgeStats &purge)
+void logGivenBack(size_t relieved, const gm20b::Device::Trimmed &kept, const gm20b::Device::PurgeStats &purge)
 {
     Footprint f;
     const bool ledgered = ledgerFootprint(f);
@@ -218,8 +216,8 @@ void logGivenBack(size_t relieved, const SwitchMetalPassTrim &passes, const gm20
         kb(int64_t(d.controlMappedBytes())), kb(f.iokit - iokitClaimed), kb(f.alternate + f.alternateCompressed),
         kb(f.purgeable), kb(f.pageTable), ledgered ? "" : " (no ledger: IOKit counts page tables too)",
         kb(int64_t(d.heapInPlaceBytes())), kb(int64_t(store.mapped)), int(store.external), kb(int64_t(store.resident)),
-        kb(int64_t(relieved)), kept.keptImports, kb(int64_t(kept.keptImportBytes)), passes.passes, passes.textures,
-        purge.purged, kb(int64_t(purge.purgedBytes)), purge.skipped, kb(int64_t(purge.skippedBytes)), purge.committed,
+        kb(int64_t(relieved)), kept.keptImports, kb(int64_t(kept.keptImportBytes)), size_t(0), size_t(0), purge.purged,
+        kb(int64_t(purge.purgedBytes)), purge.skipped, kb(int64_t(purge.skippedBytes)), purge.committed,
         purge.committedCount, purge.leases, purge.inFlight, purge.busy, purge.nonEmpty, kb(int64_t(held.parkedChunks)),
         held.parkedChunkCount, kb(int64_t(held.parkedHeaps)), held.parkedHeapCount);
 }

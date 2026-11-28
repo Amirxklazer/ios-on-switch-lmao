@@ -118,7 +118,7 @@ public:
     size_t storageBytes() const
     {
         return headers_.capacity() * sizeof(Header) + chunks_.capacity() * sizeof(Chunk) +
-               changed_.capacity() * sizeof(Mask);
+               changed_.capacity() * sizeof(Mask) + boundMasks_.capacity() * sizeof(Mask);
     }
 
     template <typename Edit> bool update(Edit edit)
@@ -126,7 +126,7 @@ public:
         if (!edit(current_))
             return false;
         ++generation_;
-        pending_ = edited_ = kAllSlots;
+        pending_ = edited_ = bound_ = kAllSlots;
         return true;
     }
 
@@ -139,6 +139,7 @@ public:
         const Mask bit = oneSlot<Mask>(slot);
         pending_ |= bit;
         edited_ |= bit;
+        bound_ |= bit;
         return true;
     }
 
@@ -151,6 +152,7 @@ public:
         const Mask bit = oneSlot<Mask>(slot);
         pending_ |= bit;
         edited_ |= bit;
+        bound_ |= bit;
     }
 
     uint32_t capture()
@@ -176,6 +178,7 @@ public:
         index_ = static_cast<uint32_t>(headers_.size());
         headers_.push_back(header);
         changed_.push_back(pending_ & kAllSlots);
+        boundMasks_.push_back(bound_ & kAllSlots);
         pending_ = Mask{};
         captured_ = generation_;
         return index_;
@@ -186,6 +189,11 @@ public:
     Mask changedFrom(uint32_t from, uint32_t index, bool own = false) const
     {
         return index == from + 1 ? (own ? changed_.own(index) : changed_[index]) : kAllSlots;
+    }
+
+    Mask boundAt(uint32_t index, bool own = false) const
+    {
+        return own ? boundMasks_.own(index) : boundMasks_[index];
     }
 
     // Only the slots edited since the last reset differ from the empty table
@@ -201,6 +209,7 @@ public:
         ++generation_;
         pending_ = (pending_ | edited) & kAllSlots;
         edited_ = Mask{};
+        bound_ = Mask{};
     }
 
     void clear()
@@ -208,8 +217,10 @@ public:
         headers_.clear();
         chunks_.clear();
         changed_.clear();
+        boundMasks_.clear();
         pending_ = kAllSlots;
         edited_ = Mask{};
+        bound_ = Mask{};
         if (generation_)
             current_ = {};
         generation_ = 0;
@@ -223,6 +234,7 @@ public:
         headers_.swap(other.headers_);
         chunks_.swap(other.chunks_);
         changed_.swap(other.changed_);
+        boundMasks_.swap(other.boundMasks_);
     }
 
 private:
@@ -265,8 +277,10 @@ private:
     GrowList<Header> headers_;
     GrowList<Chunk> chunks_;
     GrowList<Mask> changed_;
+    GrowList<Mask> boundMasks_;
     Mask pending_ = kAllSlots;
     Mask edited_{};
+    Mask bound_{};
 };
 
 // A table of N object slots (textures, samplers) kept as SlotSnapshots keeps a buffer table, each capture with its mask of

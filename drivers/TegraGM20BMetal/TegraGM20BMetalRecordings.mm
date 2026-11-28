@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalInternal.h"
-#import "TegraGM20BMetalPassCache.h"
 #include "take_pool.h"
 
-// A finished command buffer's recording storage, kept for the next one (its capacity a frame's): Core Animation's steady frames
-// allocate none of it. As many are kept as were live at once (an app that commits a batch before it waits records each into
-// kept storage), up to kKeptTotal bytes and kKeptMost recordings; gRawRelease gives back all but kKeptIdle. TakePool
-// transfers exclusive ownership: a command buffer takes one where it is made and returns it after completion, or at
-// dealloc if it was never submitted. Public completion results stay with the command buffer.
 struct SwitchMetalRecording {
     SwitchMetalCommandPlan plan;
     gm20b::GrowList<SwitchMetalPass> passes;
@@ -16,9 +10,9 @@ struct SwitchMetalRecording {
     gm20b::GrowList<uint8_t> shadow;
     gm20b::GrowList<uint64_t> extra;
     std::vector<id> owners;
+    std::vector<uint32_t> ownerStamps;
+    uint32_t ownerEpoch = 1;
     gm20b::PointerMap<bool> ownerKeys;
-    SwitchMetalPassCachePtr passCache;
-    std::vector<uint8_t> passKey;
     SwitchMetalRenderSlots renderSlots;
     size_t kept = 0;
 };
@@ -43,9 +37,9 @@ static void swapRecording(SwitchMetalCommandBuffer *b, SwitchMetalRecording &r)
     b->_shadow.swap(r.shadow);
     b->_extra.swap(r.extra);
     b->_owners.swap(r.owners);
+    b->_ownerStamps.swap(r.ownerStamps);
+    std::swap(b->_ownerEpoch, r.ownerEpoch);
     b->_ownerKeys.swap(r.ownerKeys);
-    b->_passCache.swap(r.passCache);
-    b->_passKey.swap(r.passKey);
     b->_renderSlots.swapClean(r.renderSlots);
 }
 
@@ -70,10 +64,14 @@ void gm20bTakeRecording(SwitchMetalCommandBuffer *b)
     if (!r) {
         SWITCH_METAL_RECORDING_COUNT(gRecordingMisses);
         b->_owners.reserve(256);
-        b->_passCache = gm20bNewPassCache();
+        b->_ownerEpoch = 1;
+        b->_plan.setSlotLookup(gm20bPlanSlotOf);
         return;
     }
     swapRecording(b, *r);
+    if (!b->_ownerEpoch)
+        b->_ownerEpoch = 1;
+    b->_plan.setSlotLookup(gm20bPlanSlotOf);
     gRecordingBytes.fetch_sub(r->kept, std::memory_order_relaxed);
     r->kept = 0;
     gRecordings.giveBack(node);
@@ -216,13 +214,12 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
         return;
     b->_recordingReturned = true;
     b->_recycledRenderEncoder = nil;
-    gm20bPassCacheUnbind(b->_passCache.get());
     constexpr size_t kKeptBytes = 1 << 20;  // (a command buffer of a few megabytes of setBytes: its own, freed)
     uint64_t bytes = 0;
     for (const gm20b::Buffer &k : b->_bytes.chunks)
         bytes += k.va ? k.length : kKeptBytes;  // (heap chunks are not kept)
     bytes += b->_plan.storageBytes() + b->_extra.capacity() * 8 + b->_shadow.capacity() +
-             gm20bPassCacheBytes(b->_passCache.get());
+             b->_ownerStamps.capacity() * sizeof(uint32_t);
     if (bytes > kKeptBytes) {
         SWITCH_METAL_RECORDING_COUNT(gRecordingDropsLarge);
         b->_plan.clear();
@@ -253,42 +250,13 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
     r->shadow.clear();
     r->extra.clear();
     r->owners.clear();
+    if (!++r->ownerEpoch) {
+        std::fill(r->ownerStamps.begin(), r->ownerStamps.end(), 0u);
+        r->ownerEpoch = 1;
+    }
     r->ownerKeys.clear();
     coalesceBytes(r->bytes);
     gRecordings.keep(node);
-}
-
-// `count` of each kept recording's pass bank, owned while it is read and kept again in the order it had: the next command
-// buffer takes the recording returned last
-template <typename Count> static SwitchMetalPassTrim sumKeptBanks(Count &&count)
-{
-    SwitchMetalPassTrim total{};
-    uint32_t nodes[kKeptMost], taken = 0;
-    for (; taken < kKeptMost; taken++) {
-        SwitchMetalRecording *r = gRecordings.take(nodes[taken]);
-        if (!r)
-            break;
-        const SwitchMetalPassTrim part = count(r->passCache.get());
-        total.passes += part.passes;
-        total.textures += part.textures;
-    }
-    while (taken)
-        gRecordings.keep(nodes[--taken]);
-    return total;
-}
-
-SwitchMetalPassTrim gm20bPassTrim()
-{
-    return sumKeptBanks(gm20bPassCacheTrim);
-}
-
-SwitchMetalPassTrim gm20bPassHeld()
-{
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-    return sumKeptBanks(gm20bPassCacheHeld);
-#else
-    return {};
-#endif
 }
 
 void releaseRecordings()

@@ -36,8 +36,9 @@ void applyBuffers(const BufferSnapshots &table, uint32_t from, uint32_t to, uint
     const auto &toHeader = headers[to];
     const bool hasOld = from != kNoSnapshot;
     const auto &fromHeader = headers[hasOld ? from : to];
-    const uint32_t edited = hasOld ? table.changedFrom(from, to, own) : ~0u;
-    for (uint32_t slots = slotsToCompare(edited, from, 31, cursor); slots; slots &= slots - 1) {
+    const uint32_t edited = hasOld ? table.changedFrom(from, to, own) : table.boundAt(to, own);
+    for (uint32_t slots = hasOld ? slotsToCompare(edited, from, 31, cursor) : (edited & firstSlots<uint32_t>(31));
+         slots; slots &= slots - 1) {
         const uint32_t slot = uint32_t(__builtin_ctz(slots));
         const auto &cur = chunks[toHeader[slot >> 2]][slot & 3];
         if (cur.source != BufferBinding::Source::Unset && (!hasOld || cur != chunks[fromHeader[slot >> 2]][slot & 3]))

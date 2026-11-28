@@ -65,8 +65,15 @@ const gm20b::Texture &imageOf(SwitchMetalTexture *m)
 // outlive the job. The tape's resource plan, which the encode walks, is left as it is.
 void holdUntilComplete(SwitchMetalCommandBuffer *cb, SwitchMetalTexture *m)
 {
-    if (cb->_ownerKeys.insert((__bridge void *)m, true).second)
-        cb->_owners.push_back(m);
+    const uint32_t slot = gm20bEnsureStampSlot(m);
+    if (!cb->_ownerEpoch)
+        cb->_ownerEpoch = 1;
+    if (slot >= cb->_ownerStamps.size())
+        cb->_ownerStamps.resize(size_t(slot) + 64u, 0u);
+    if (cb->_ownerStamps[slot] == cb->_ownerEpoch)
+        return;
+    cb->_ownerStamps[slot] = cb->_ownerEpoch;
+    cb->_owners.push_back(m);
 }
 
 }  // namespace

@@ -138,7 +138,7 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
     if (e.kind == EntryUbo || e.kind == EntryTessBuffer) {
         const Bound b = e.kind == EntryUbo ? bufs_[e.stage - 1][e.slot] : tessBuffer(e.slot);
         if (bufferStorage(e))
-            cb_->bufferWrites_.note(b.va, b.size);
+            cb_->scratch_->bufferWrites.note(b.va, b.size);
         if (b.buffer)
             cb_->use(*b.buffer, bufferStorage(e));
         else if (!b.named || bufferStorage(e))
@@ -434,7 +434,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         else
             g.limit = limit;
         geometryAnalysis.emplace(
-            geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->geometryPool_));
+            geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool));
     }
     SWITCH_METAL_ENCODE_BEGIN(variantSpan, Variant);
     if (hasSplit)
@@ -741,43 +741,74 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         // run of words that change
         const bool anyPush = pl->pushMask || pl->guestBases[0].word || r.rootSlots[0] || r.rootSlots[1];
         if (anyPush) {
-            uint32_t want[32];
-            memcpy(want, pl->push, sizeof want);
-            if (patches) {
-                controlWords(r, want);
-                tessWordsDirty_ = false;
-            }
-            drawnWords(*pl, want);
-            for (uint32_t m = residualMask; m; m &= m - 1)
-                want[__builtin_ctz(m)] = residuals[__builtin_ctz(m)];
-            patchBlendPush(r, blendColor_, want);
-            patchShaderTestPush(r.shaderTests, ds_, stencilRef_, depthRange_, false, want);
-            for (uint32_t k = 0; k < 2; k++)
-                if (const uint8_t word = r.rootTableWord[k]; r.rootSlots[k] && word && word <= 31) {
-                    if (rootTableDirty(k)) {
-                        rootTableVa_[k] = rootTable(r, k, pl->writesMemory[k]);
-                        rootTableSlots_[k] = r.rootSlots[k];
-                        rootTableWrites_[k] = pl->writesMemory[k];
-                        rootBufDirty_[k] &= ~r.rootSlots[k];
+            const bool hasDrawnWords = r.amplificationIdWord || r.amplificationCountWord || r.amplificationLayerWord ||
+                                       r.amplificationViewportWord || r.pulledStride[0][1] || r.arrayLengthWord ||
+                                       r.viewportCountWord;
+            const bool dynamicPush = patches || hasDrawnWords || r.halfBlendColorWord || r.shaderTests.flags ||
+                                     shadowStencil(r.shaderTests) || r.rootSlots[0] || r.rootSlots[1] ||
+                                     pl->guestBases[0].word;
+            if (!dynamicPush && !residualMask) {
+                const uint32_t pushMask = pl->pushMask;
+                for (uint32_t rem = pushMask; rem;) {
+                    const int i = __builtin_ctz(rem);
+                    if (root[i] == pl->push[i]) {
+                        rem &= rem - 1;
+                        continue;
                     }
-                    const uint64_t table = rootTableVa_[k];
-                    want[word - 1] = uint32_t(table);
-                    want[word] = uint32_t(table >> 32);
+                    int j = i + 1;
+                    while (j < 32 && (pushMask >> j & 1) && root[j] != pl->push[j])
+                        j++;
+                    p.m(LOAD_CB_OFFSET, 0x700 + 4 * i);
+                    p.nonInc(LOAD_CB, pl->push + i, j - i);
+                    memcpy(root + i, pl->push + i, (j - i) * 4);
+                    rem &= j < 32 ? (~0u << j) : 0u;
                 }
-            const uint32_t pushMask = pl->pushMask | (pl->guestBases[0].word ? guestBaseWords(*pl, want) : 0u);
-            for (uint32_t rem = pushMask; rem;) {
-                const int i = __builtin_ctz(rem);
-                if (root[i] == want[i]) {
-                    rem &= rem - 1;
-                    continue;
+                amplificationDirty_ = false;
+            } else {
+                uint32_t want[32];
+                for (uint32_t m = pl->pushMask; m; m &= m - 1) {
+                    const int i = __builtin_ctz(m);
+                    want[i] = pl->push[i];
                 }
-                int j = i + 1;
-                while (j < 32 && (pushMask >> j & 1) && root[j] != want[j])
-                    j++;
-                p.m(LOAD_CB_OFFSET, 0x700 + 4 * i);
-                p.nonInc(LOAD_CB, want + i, j - i);
-                memcpy(root + i, want + i, (j - i) * 4);
-                rem &= j < 32 ? (~0u << j) : 0u;
+                if (patches) {
+                    controlWords(r, want);
+                    tessWordsDirty_ = false;
+                }
+                if (hasDrawnWords)
+                    drawnWords(*pl, want);
+                else
+                    amplificationDirty_ = false;
+                for (uint32_t m = residualMask; m; m &= m - 1)
+                    want[__builtin_ctz(m)] = residuals[__builtin_ctz(m)];
+                patchBlendPush(r, blendColor_, want);
+                patchShaderTestPush(r.shaderTests, ds_, stencilRef_, depthRange_, false, want);
+                for (uint32_t k = 0; k < 2; k++)
+                    if (const uint8_t word = r.rootTableWord[k]; r.rootSlots[k] && word && word <= 31) {
+                        if (rootTableDirty(k)) {
+                            rootTableVa_[k] = rootTable(r, k, pl->writesMemory[k]);
+                            rootTableSlots_[k] = r.rootSlots[k];
+                            rootTableWrites_[k] = pl->writesMemory[k];
+                            rootBufDirty_[k] &= ~r.rootSlots[k];
+                        }
+                        const uint64_t table = rootTableVa_[k];
+                        want[word - 1] = uint32_t(table);
+                        want[word] = uint32_t(table >> 32);
+                    }
+                const uint32_t pushMask = pl->pushMask | (pl->guestBases[0].word ? guestBaseWords(*pl, want) : 0u);
+                for (uint32_t rem = pushMask; rem;) {
+                    const int i = __builtin_ctz(rem);
+                    if (root[i] == want[i]) {
+                        rem &= rem - 1;
+                        continue;
+                    }
+                    int j = i + 1;
+                    while (j < 32 && (pushMask >> j & 1) && root[j] != want[j])
+                        j++;
+                    p.m(LOAD_CB_OFFSET, 0x700 + 4 * i);
+                    p.nonInc(LOAD_CB, want + i, j - i);
+                    memcpy(root + i, want + i, (j - i) * 4);
+                    rem &= j < 32 ? (~0u << j) : 0u;
+                }
             }
         } else {
             if (patches)

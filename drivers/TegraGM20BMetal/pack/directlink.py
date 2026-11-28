@@ -532,6 +532,7 @@ def pipeline_of(
         'push': [(0x700 + 4 * i, words[i]) for i in range(32) if mask >> i & 1] if mask else [],
         'push_metadata': bool(flags & 4),
         'turn_refused': bool(flags & 64),
+        'amplification_instanced': bool(flags & 128),
         'raster_ordered': bool(flags & 256),
         'half_blend_color_word': half,
         'xr_slots': xr_slots,

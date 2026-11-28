@@ -92,7 +92,7 @@ bool ComputeEncoder::dispatchIndirect(const Buffer *arguments, uint64_t offset, 
         return false;
     if (!prepareDescriptors(why))
         return false;
-    cb_.bufferWrites_.anything();
+    cb_.scratch_->bufferWrites.anything();
     AccessRange extras[2];
     uint32_t extraCount = 0;
     extras[extraCount++] = {arguments->va + offset, arguments->va + offset + kArgumentBytes};

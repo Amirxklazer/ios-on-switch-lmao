@@ -88,6 +88,15 @@ void recordBytes(__unsafe_unretained SwitchMetalCommandBuffer *cb, Cmd m, const 
     [cb recordBinding:m];
 }
 
+static inline bool needsVertexShadow(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage, NSUInteger index)
+{
+    if (stage != 1 || (e->_drew && index > 2))
+        return false;
+    if (e->_pipe)
+        return e->_pipe->_caTransform;
+    return gGm20bAnyCaTransform.load(std::memory_order_relaxed);
+}
+
 static void bindBytes(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage, const void *bytes, NSUInteger length,
                       NSUInteger index)
 {
@@ -95,10 +104,11 @@ static void bindBytes(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
     if (stage >= 1 && stage <= 2 && index < 31)
         e->_bufBound[stage - 1] &= ~(1u << index);
     __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
+    const bool shadow = needsVertexShadow(e, stage, index);
     if (!cb->_commandLog && (stage == 1 || stage == 2) && index < 31) {
         uint32_t shadowOff = 0;
         constexpr NSUInteger kShadowed = 1024;
-        if (stage == 1 && (!e->_drew || index <= 2) && length <= kShadowed) {
+        if (shadow && length <= kShadowed) {
             shadowOff = uint32_t(cb->_shadow.size() + 1);
             cb->_shadow.appendBytes(static_cast<const uint8_t *>(bytes), length);
         }
@@ -118,8 +128,7 @@ static void bindBytes(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         cb->_plan.bindBytes(uint32_t(stage - 1), uint32_t(index), chunk, offset, uint32_t(length), shadowOff);
         return;
     }
-    recordBytes(cb, cmd(OpBytes, uint8_t(stage), uint16_t(index)), bytes, length,
-                stage == 1 && (!e->_drew || index <= 2));
+    recordBytes(cb, cmd(OpBytes, uint8_t(stage), uint16_t(index)), bytes, length, shadow);
 }
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
@@ -237,16 +246,20 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
     if (x && (x->_raw.sampled || gm20b::xrPlanesPooled(x->_raw) || x->_raw.texelRows)) {
         gm20bPipelineStop(cb, VetoShadows);
         cb->_sampledShadows = true;
+        cb->_directIneligible = true;
     }
     if (x && x->_raw.standIn) {
         gm20bPipelineStop(cb, VetoShadows);
         cb->_standIns = true;
+        cb->_directIneligible = true;
     }
+    if (x && (x->_raw.nativePlane != ~0u || x->_raw.xrPlanes || x->_raw.converted() || x->_raw.rotation))
+        cb->_directIneligible = true;
     if (x && x->_raw.xrPlanes)
         cb->_passes.own(e->_passAt).xrPlaneBinds = true;
     if (!cb->_commandLog && (stage == 1 || stage == 2)) {
-        if (t)
-            gm20bRetain(cb, t);
+        if (x)
+            gm20bRetainObject(cb, x);
         cb->_plan.bindTexture(uint32_t(stage - 1), uint32_t(index), (__bridge void *)t);
         return formsChanged;
     }
@@ -321,8 +334,12 @@ bool gm20bBindSampler(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
                           MTLCommandBufferErrorInternal, PredCallSamplerForeign);
         return false;
     }
-    if (r && r->_raw.desc.border)
+    if (r && r->_raw.desc.border) {
         cb->_borderSamplers = true;
+        cb->_directIneligible = true;
+    }
+    if (r && r->_raw.desc.cubic)
+        cb->_directIneligible = true;
     bool formsChanged = false;
     if (tracked) {
         formsChanged = !sameCubicSampler(slots.samp[stage - 1][index], r) &&
@@ -338,8 +355,8 @@ bool gm20bBindSampler(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         recorded = uint16_t(r ? recorded | bit : recorded & ~bit);
     }
     if (!cb->_commandLog && (stage == 1 || stage == 2)) {
-        if (s)
-            gm20bRetain(cb, s);
+        if (r)
+            gm20bRetainObject(cb, r);
         cb->_plan.bindSampler(uint32_t(stage - 1), uint32_t(index), (__bridge void *)s);
         return formsChanged;
     }

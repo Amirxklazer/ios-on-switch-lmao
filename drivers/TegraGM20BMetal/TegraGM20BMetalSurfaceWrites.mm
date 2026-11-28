@@ -77,7 +77,7 @@ void noteSurfaceWrites(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
     });
     if (!cached)
         plan.forEachWritten(from, to, [&](void *object) {
-            if (const SwitchMetalResourceFacts *facts = plan.factsOf(object))
+            if (const SwitchMetalResourceFacts *facts = plan.factsOf(object, gm20bStampSlot((__bridge id)object)))
                 noteWrite(static_cast<SurfaceWriteCount *>(facts->surfaceWrites));
         });
 }

@@ -265,6 +265,18 @@ static void build_amplify(struct mme_builder *b, bool indexed)
         {
             mme_if(b, ine, amplifications, mme_zero())
             {
+                struct mme_value mode = mme_state(b, AMP_SCRATCH(BARRIER));
+                mme_if(b, ieq, mode, mme_imm(SWITCH_GM20B_AMP_MODE_INSTANCED))
+                {
+                    mme_if(b, ieq, amplifications, mme_imm(2))
+                    {
+                        mme_add_to(b, instances, instances, instances);
+                    }
+                    nvk_mme_build_draw_loop(b, instances, first, count,
+                                            indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START);
+                    mme_mov_to(b, amplifications, mme_zero());
+                }
+                mme_free_reg(b, mode);
                 mme_while(b, ine, amplifications, mme_zero())
                 {
                     struct mme_value a = mme_state(b, AMP_SCRATCH(COUNT));

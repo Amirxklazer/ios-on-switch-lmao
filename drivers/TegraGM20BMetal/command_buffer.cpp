@@ -103,11 +103,11 @@ CommandBuffer *Device::begin()
     cb.dev_ = this;
     cb.segments_.clear();
     cb.batchWork_ = {};
-    cb.dirty_.clear();
+    cb.scratch_->dirty.clear();
     cb.backings_.clear();
     cb.heaps_.clear();
-    cb.surfaces_.clear();
-    cb.zcullPlanes_.clear();
+    cb.scratch_->surfaces.clear();
+    cb.scratch_->zcullPlanes.clear();
     cb.zcullOwner_ = ++zcullOwners_;
     cb.zcullTo_ = nullptr;
     cb.zcullKept_ = 0;
@@ -217,7 +217,7 @@ CommandBuffer *Device::begin()
     Push p{start, start + 64};
     emitStartStamp(p, stamps_.va, cb.stamp);
     cb.lastEngine_ = BarrierEngine::None;
-    cb.chain_.reset();
+    cb.scratch_->chain.reset();
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     cb.forms_ = nextForms;
     nextForms = {};
@@ -249,11 +249,11 @@ CommandBuffer *Device::begin()
     cb.prologueDwords_ = uint32_t(p.at - start);
     cb.splits_.clear();
     cb.splitRecords_.clear();
-    cb.splitReuse_.clear();
-    cb.bufferWrites_.clear();
-    cb.textureWrites_.clear();
+    cb.scratch_->splitReuse.clear();
+    cb.scratch_->bufferWrites.clear();
+    cb.scratch_->textureWrites.clear();
     cb.geometryBudget_ = {};
-    cb.geometryPool_.clear();
+    cb.scratch_->geometryPool.clear();
     cb.geometryRevision_ = 0;
     scrubInto(cb);
     return &cb;
@@ -340,7 +340,7 @@ std::shared_ptr<ResourceReadyCompletion> CommandBuffer::resourceReadiness(std::f
 {
     auto events = dev_->k_.sharedEvents();
     result = kIOReturnUnsupported;
-    return events ? events->resources(surfaces_.uses(), std::move(ready), result) : nullptr;
+    return events ? events->resources(scratch_->surfaces.uses(), std::move(ready), result) : nullptr;
 }
 
 #if SWITCH_METAL_DIAGNOSTICS
@@ -538,8 +538,8 @@ bool CommandBuffer::commit(uint32_t &seqno)
         const bool tablesDirty =
             d.k_.exactJobs() && d.tablesWritten_.load(std::memory_order_acquire) != d.tablesInvalidated_;
         const bool hostDirty = invalidates || memberHostWritten_ || tablesDirty || controlL2Invalidate ||
-                               arenaKindInvalidate_ || !dirty_.merged().empty() || !heaps_.empty();
-        const bool externalSurface = !surfaces_.uses().empty();
+                               arenaKindInvalidate_ || !scratch_->dirty.merged().empty() || !heaps_.empty();
+        const bool externalSurface = !scratch_->surfaces.uses().empty();
         if (shaderInvalidate_ && (newChannel || entryNeedsShaderData_ || hostDirty || externalSurface))
             *shaderInvalidate_ |= kEntryShaderData;
         if (newChannel || entryNeedsTexData_ || hostDirty || externalSurface)
@@ -574,7 +574,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
         emitEndStamp(p, d.stamps_.va, stamp);
         segment(tail, p.at);
     }
-    for (const auto &range : dirty_.merged()) {
+    for (const auto &range : scratch_->dirty.merged()) {
 #if defined(__aarch64__)
         if (range.invalidate) {
             for (uintptr_t address = range.begin; address < range.end; address += 64)
@@ -628,7 +628,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
     auto submit = [&](const TegraGM20BAbiPush *pushes, uint32_t count, SurfaceList &resources, JobVisibility visibility,
                       const JobEvents &events, bool last) {
         int result = KERN_SUCCESS;
-        SurfaceList &uses = admission ? surfaces_ : resources;
+        SurfaceList &uses = admission ? scratch_->surfaces : resources;
         const uint32_t admissionFlags =
             admission ? (published ? uint32_t(TegraGM20BJobAdmissionContinue) : uint32_t(TegraGM20BJobAdmissionBegin)) |
                             (last ? uint32_t(TegraGM20BJobAdmissionEnd) : 0u)
@@ -701,7 +701,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
                                signalCount ? sharedReleases_.data() : nullptr};
         const bool last =
             closing && waited + waitCount == sharedWaits_.size() && signaled + signalCount == sharedSignals_.size();
-        if (!submit(segments_.data() + at, uint32_t(n), surfaces_, visibility, events, last))
+        if (!submit(segments_.data() + at, uint32_t(n), scratch_->surfaces, visibility, events, last))
             return false;
         waited += waitCount;
         signaled += signalCount;
@@ -756,9 +756,9 @@ bool CommandBuffer::commit(uint32_t &seqno)
     parkZcull();
     if (texDataInvalidate_) {
         entryChannelGen_ = d.channelGeneration();
-        entryNeedsShaderData_ = hadPendingShaderFlush || bufferWrites_.meets(0, ~uint64_t(0)) || prevBufferWrites_ ||
-                                lastEngine_ == BarrierEngine::Compute;
-        entryNeedsTexData_ = textureWrites_.meets(0, ~uint64_t(0)) || blits > 0 ||
+        entryNeedsShaderData_ = hadPendingShaderFlush || scratch_->bufferWrites.meets(0, ~uint64_t(0)) ||
+                                prevBufferWrites_ || lastEngine_ == BarrierEngine::Compute;
+        entryNeedsTexData_ = scratch_->textureWrites.meets(0, ~uint64_t(0)) || blits > 0 ||
                              lastEngine_ == BarrierEngine::Compute || hadPendingShaderFlush;
     } else if (d.channelGeneration() != entryChannelGen_) {
         entryNeedsShaderData_ = true;
@@ -827,12 +827,12 @@ void CommandBuffer::settleZcull()
 {
     uint32_t kept = zcullTo_ ? zcullKept_ : 0u;
     if (!zcullTo_) {
-        const auto &regions = zcullPlanes_.regions();
+        const auto &regions = scratch_->zcullPlanes.regions();
         for (size_t i = 0; i < regions.size() && i < 32; ++i)
             if (regions[i].valid && (!regions[i].store || dev_->zcullCarry_.isWanted(regions[i].zetaVa)))
                 kept |= 1u << i;
     }
-    zcullPlanes_.settle(kept, [this](int slot) {
+    scratch_->zcullPlanes.settle(kept, [this](int slot) {
         if (!dev_->zcullCarry_.hasPersistentSlot(slot))
             dev_->zcullSlots_.release(slot);
     });
@@ -844,16 +844,18 @@ void CommandBuffer::parkZcull()
 {
     Device &d = *dev_;
     SWITCH_METAL_DIAGNOSTIC(d.stats.zcullPasses += zcullCounts_.passes; d.stats.zcullLoads += zcullCounts_.loads;
-                            d.stats.zcullCarried += zcullCounts_.carried; d.stats.zcullStores += zcullPlanes_.stores();
-                            d.stats.zcullUnstored += zcullPlanes_.unstored());
+                            d.stats.zcullCarried += zcullCounts_.carried;
+                            d.stats.zcullStores += scratch_->zcullPlanes.stores();
+                            d.stats.zcullUnstored += scratch_->zcullPlanes.unstored());
     ZcullCarry &carry = d.zcullCarry_;
     if (zcullResumed_)
         carry.to = nullptr;
     zcullResumed_ = false;
     for (auto it = carry.persistent.begin(); it != carry.persistent.end();) {
         const ZcullStored &s = it->stored;
-        if (textureWrites_.meets(s.memoryVa, s.memoryBytes) || bufferWrites_.meets(s.memoryVa, s.memoryBytes)) {
-            if (!zcullPlanes_.holdsSlot(s.slot))
+        if (scratch_->textureWrites.meets(s.memoryVa, s.memoryBytes) ||
+            scratch_->bufferWrites.meets(s.memoryVa, s.memoryBytes)) {
+            if (!scratch_->zcullPlanes.holdsSlot(s.slot))
                 d.zcullSlots_.release(s.slot);
             it = carry.persistent.erase(it);
             ++carry.writeGen;
@@ -862,9 +864,9 @@ void CommandBuffer::parkZcull()
         }
     }
     if (zcullTo_) {
-        if (zcullPlanes_.empty())
+        if (scratch_->zcullPlanes.empty())
             return;
-        carry.planes.carryFrom(zcullPlanes_);
+        carry.planes.carryFrom(scratch_->zcullPlanes);
         carry.to = zcullTo_;
         carry.from = zcullFrom_;
         carry.owner = zcullOwner_;
@@ -872,9 +874,9 @@ void CommandBuffer::parkZcull()
         carry.submitted = d.lastSubmitted();
         return;
     }
-    if (!zcullPlanes_.empty()) {
+    if (!scratch_->zcullPlanes.empty()) {
         const uint64_t chGen = d.channelGeneration();
-        for (const ZcullStored &s : zcullPlanes_.regions())
+        for (const ZcullStored &s : scratch_->zcullPlanes.regions())
             carry.persistRegion(s, chGen, [&d](int slot) {
                 d.zcullSlots_.release(slot);
             });
@@ -893,7 +895,7 @@ void CommandBuffer::resumeZcull(const void *cb, uint64_t from)
         SWITCH_METAL_DIAGNOSTIC(d.stats.zcullCarriesLost++);
         return;
     }
-    zcullPlanes_.copyFrom(carry.planes);
+    scratch_->zcullPlanes.copyFrom(carry.planes);
     zcullOwner_ = carry.owner;
     zcullResumed_ = true;
 }
@@ -943,12 +945,12 @@ void CommandBuffer::abandon()
         }
     }
     segments_.clear();
-    dirty_.clear();
+    scratch_->dirty.clear();
     dirtyBuffers_.clear();
     dirtyTextures_.clear();
     dirtyImports_.clear();
     dirtyHeaps_.clear();
-    surfaces_.clear();
+    scratch_->surfaces.clear();
     named_.clear();
     cbArenaKinds_.clear();
     cbCrossSeen_.clear();

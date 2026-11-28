@@ -38,7 +38,7 @@ uint64_t CommandBuffer::zcullSlot(uint64_t zetaVa, uint64_t bytes, int &slot)
     const uint64_t slotBytes = ZcullSlots::slotBytes(d.zcullInfo_);
     if (bytes > slotBytes)
         return 0;
-    slot = zcullPlanes_.slotOf(zetaVa);
+    slot = scratch_->zcullPlanes.slotOf(zetaVa);
     if (slot < 0) {
         if (const int persisted = d.zcullCarry_.persistentSlotOf(zetaVa, d.channelGeneration()); persisted >= 0)
             d.zcullCarry_.evictSlot(persisted, [&d](int s) {
@@ -57,7 +57,7 @@ uint64_t CommandBuffer::zcullSlot(uint64_t zetaVa, uint64_t bytes, int &slot)
     if (slot < 0)
         slot = takeSlot();
     if (slot < 0)
-        slot = zcullPlanes_.reclaim();
+        slot = scratch_->zcullPlanes.reclaim();
     if (slot < 0 && d.zcullCarry_.evictOldestPersistent([&d](int s) {
             d.zcullSlots_.release(s);
         }) >= 0)
@@ -151,7 +151,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     constexpr const char *kNoMemory =
         "no memory for a pass's attachment backing: MTLCommandBufferErrorOutOfMemory (MTLCommandBuffer.h)";
     SWITCH_METAL_ENCODE_SPAN(PassBegin);
-    RenderEncoder &e = render_;
+    RenderEncoder &e = scratch_->render;
     e.remake();
     e.bindingRevision_ = ++geometryRevision_;
     e.cb_ = this;
@@ -344,7 +344,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     deferred.flush();
     encodersOpened_++;
     // the depth's stored region (zcull_planes.h), taken before this pass's own write leaves it stale
-    ZcullStored zcullHeld = zeta ? zcullPlanes_.held(zeta->va) : ZcullStored();
+    ZcullStored zcullHeld = zeta ? scratch_->zcullPlanes.held(zeta->va) : ZcullStored();
     bool zcullFromPersistent = false;
     if (zeta && !zcullHeld.zetaVa && !pass.depthStencil.clearDepth) {
         zcullHeld = dev_->zcullCarry_.findPersistent(zeta->va, dev_->channelGeneration());
@@ -402,7 +402,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
                    return zcullSlot(zeta->va, bytes, slot);
                });
     if (e.zcull_.load) {
-        [[maybe_unused]] const bool carried = zcullFromPersistent ? true : zcullPlanes_.loaded(zeta->va);
+        [[maybe_unused]] const bool carried = zcullFromPersistent ? true : scratch_->zcullPlanes.loaded(zeta->va);
         SWITCH_METAL_DIAGNOSTIC(zcullCounts_.carried += carried);
         if (zcullFromPersistent)
             dev_->zcullCarry_.noteWanted(zeta->va);

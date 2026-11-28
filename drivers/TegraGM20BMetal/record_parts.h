@@ -75,6 +75,7 @@ struct RecordParts {
     uint8_t pulledStride[kPulledStrides][2] = {};        // PackPipeline's
     uint8_t vertexStreams[kPackVertexStreams - 1] = {};  // PackPipeline's
     uint8_t amplificationMax = 0, amplificationIdWord = 0, amplificationCountWord = 0;
+    bool amplificationInstanced = false;
     uint8_t arrayLengthWord = 0, viewportCountWord = 0;
     std::map<uint32_t, uint32_t> regs;  // the 3D registers at the state's draw
     std::map<uint32_t, uint32_t> push;  // the root words [0x700, 0x780) the draw writes

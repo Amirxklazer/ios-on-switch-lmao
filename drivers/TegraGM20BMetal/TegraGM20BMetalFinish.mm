@@ -87,7 +87,7 @@ const gm20b::RetirementWrites *captureWrittenRange(SwitchMetalCommandBuffer *cb,
                 }
         },
         [&](void *value) {
-            if (const SwitchMetalResourceFacts *facts = plan.factsOf(value))
+            if (const SwitchMetalResourceFacts *facts = plan.factsOf(value, gm20bStampSlot((__bridge id)value)))
                 return gm20b::RetirementWrites::Target{
                     facts->cpuBuffer, facts->kind == SwitchMetalResourceKind::Texture ? value : nullptr};
             id object = (__bridge id)value;
@@ -100,6 +100,14 @@ const gm20b::RetirementWrites *captureWrittenRange(SwitchMetalCommandBuffer *cb,
 void gm20bRangeHandedOff(SwitchMetalCommandBuffer *cb)
 {
     cb->_finishState.submitted();
+}
+
+void retireDirectRange(SwitchMetalCommandBuffer *cb, const gm20b::RetirementWrites *writes, gm20b::CpuCompletion &&cpu)
+{
+    gm20bRangeHandedOff(cb);
+    gRM->submitPromised.store(false, std::memory_order_release);
+    gRM->inflight.push({cb, cb->_seqno, writes, {}, {}, cb->_channelGeneration, std::move(cpu), false, 0u, 0u, 0u, 0u},
+                       true);
 }
 
 void retireRawRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to)

@@ -51,7 +51,6 @@ void gm20bCounterMarks(SwitchMetalCommandBuffer *cb, SwitchMetalEncoder *e, MTLR
             pend(cb, e, b, a.endOfVertexSampleIndex, CounterPoint::VertexEnd);
             pend(cb, e, b, a.endOfFragmentSampleIndex, CounterPoint::FragmentEnd);
         }
-        a.sampleBuffer = nil;
     }
 }
 

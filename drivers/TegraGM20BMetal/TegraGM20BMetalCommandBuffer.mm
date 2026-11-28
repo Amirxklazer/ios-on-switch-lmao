@@ -115,6 +115,10 @@ static void commandBufferDropped(void *object)
         e->_cb = nil;
     b->_active = nil;
     b->_recycledRenderEncoder = nil;
+    if (std::exchange(b->_uncommittedCounted, false))
+        gRM->uncommittedCBs.fetch_sub(1, std::memory_order_acq_rel);
+    if (std::exchange(b->_queuedCounted, false) && b->_queue)
+        b->_queue->_queuedOnSubmit.fetch_sub(1, std::memory_order_release);
     if (!completed) {
         b->_deferredPresents.clear();
         b->_scheduledPresents.clear();
@@ -139,9 +143,23 @@ void gm20bPoolCommandBuffers()
 
 - (void)retain:(__unsafe_unretained id)object
 {
-    if (!object || !_ownerKeys.insert((__bridge void *)object, true).second)
+    if (!object)
         return;
+    uint32_t slot = 0;
+    if (__unsafe_unretained SwitchMetalObject *stamped = gm20bAsStampedObject(object)) {
+        slot = gm20bEnsureStampSlot(stamped);
+        if (!_ownerEpoch)
+            _ownerEpoch = 1;
+        if (slot >= _ownerStamps.size())
+            _ownerStamps.resize(size_t(slot) + 64u, 0u);
+        if (_ownerStamps[slot] == _ownerEpoch)
+            return;
+        _ownerStamps[slot] = _ownerEpoch;
+    } else if (!_ownerKeys.insert((__bridge void *)object, true).second) {
+        return;
+    }
     _owners.push_back(object);
+    _plan.setSlotLookup(gm20bPlanSlotOf);
     SwitchMetalResourceFacts facts;
     if (__unsafe_unretained SwitchMetalTexture *texture = gm20bAsTexture(object)) {
         facts.kind = SwitchMetalResourceKind::Texture;
@@ -156,7 +174,7 @@ void gm20bPoolCommandBuffers()
         facts.kind = SwitchMetalResourceKind::Sampler;
     else if (gm20bAsHeap(object))
         facts.kind = SwitchMetalResourceKind::Heap;
-    _plan.registerResource((__bridge void *)object, facts);
+    _plan.registerResource((__bridge void *)object, facts, slot);
 }
 
 // A binding's state variant still being made (OpPipeline's obj2): an encode ahead would draw its draws with no state, as
@@ -176,6 +194,57 @@ static const gm20b::Pipeline *recordedPipeline(const gm20b::RasterState &raster)
     return pipeline ? pipeline->_raw : nullptr;
 }
 
+template <typename Emit>
+static void emitDrawBindingUses(const SwitchMetalCommandPlan &plan, const gm20b::Pipeline *native, Emit &&emit)
+{
+    const auto slotOf = [](void *ptr) -> uint32_t {
+        return ((__bridge SwitchMetalObject *)ptr)->_stampSlot.load(std::memory_order_relaxed);
+    };
+    const auto &record = *native->rec;
+    const gm20b::SetEntries &entries = native->entries;
+    for (uint32_t i = 0; i < entries.size(); ++i) {
+        const auto &entry = entries[i];
+        if (entry.kind == gm20b::EntryUbo && entry.stage >= 1 && entry.stage <= 2 && entry.slot < 31) {
+            const auto &binding = plan.buffers[entry.stage - 1].current()[entry.slot];
+            if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
+                emit(binding.object,
+                     uint8_t(gm20b::ResourceUse::Read | (gm20b::bufferStorage(entry) ? gm20b::ResourceUse::Write : 0)),
+                     slotOf(binding.object));
+        } else if ((entry.kind == gm20b::EntryTexture || entry.kind == gm20b::EntryTexture3d) &&
+                   entry.slot < gm20b::kStageTextures) {
+            const uint32_t at = gm20b::handleStage(entry);
+            if (void *tex = plan.textures[at].current().objects[entry.slot]) {
+                const bool written =
+                    entry.stage == 2 && entry.slot < gm20b::kWrittenSlots && (native->writtenSlots >> entry.slot & 1);
+                emit(tex,
+                     uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Sample |
+                             (written ? gm20b::ResourceUse::Write : 0)),
+                     slotOf(tex));
+            }
+        }
+        if ((entry.kind == gm20b::EntryTexture || entry.kind == gm20b::EntryTexture3d ||
+             entry.kind == gm20b::EntrySamplerOnly) &&
+            entry.samplerKind == gm20b::SamplerSlot && entry.sampler < gm20b::kStageSamplers) {
+            const uint32_t at = gm20b::handleStage(entry);
+            if (void *samp = plan.samplers[at].current().objects[entry.sampler])
+                emit(samp, gm20b::ResourceUse::Read, slotOf(samp));
+        }
+    }
+    if (record.vertexSlot < 31 && record.vertexStride) {
+        const auto &binding = plan.buffers[0].current()[record.vertexSlot];
+        if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
+            emit(binding.object, gm20b::ResourceUse::Read, slotOf(binding.object));
+    }
+    // the buffer slots a stage reaches through its root table, which may be written there too
+    for (uint32_t stage = 0; stage < 2; ++stage)
+        for (uint32_t slots = record.rootSlots[stage]; slots; slots &= slots - 1) {
+            const auto &binding = plan.buffers[stage].current()[__builtin_ctz(slots)];
+            if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
+                emit(binding.object, uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Write),
+                     slotOf(binding.object));
+        }
+}
+
 static void resolveDrawUses(__unsafe_unretained SwitchMetalCommandBuffer *cb, const gm20b::Pipeline *native,
                             bool captures)
 {
@@ -188,88 +257,73 @@ static void resolveDrawUses(__unsafe_unretained SwitchMetalCommandBuffer *cb, co
         native = recordedPipeline(plan.raster.own(state.raster));
     if (!native || !native->rec)
         return;
+    if (plan.inRenderEncoder()) {
+        plan.resolveRenderDrawUses(index, [&](auto add) {
+            emitDrawBindingUses(plan, native, add);
+        });
+        return;
+    }
     plan.resolveRenderUses(index, native, [&](std::vector<gm20b::ResourceUse> &bound) {
-        const auto &record = *native->rec;
-        const gm20b::SetEntries &entries = native->entries;
-        for (uint32_t i = 0; i < entries.size(); ++i) {
-            const auto &entry = entries[i];
-            if (entry.kind == gm20b::EntryUbo && entry.stage >= 1 && entry.stage <= 2 && entry.slot < 31) {
-                const auto &binding = plan.buffers[entry.stage - 1].current()[entry.slot];
-                if (binding.source == gm20b::BufferBinding::Source::Buffer)
-                    bound.push_back(
-                        {binding.object, uint8_t(gm20b::ResourceUse::Read |
-                                                 (gm20b::bufferStorage(entry) ? gm20b::ResourceUse::Write : 0))});
-            } else if ((entry.kind == gm20b::EntryTexture || entry.kind == gm20b::EntryTexture3d) &&
-                       entry.slot < gm20b::kStageTextures) {
-                const uint32_t at = gm20b::handleStage(entry);
-                const bool written =
-                    entry.stage == 2 && entry.slot < gm20b::kWrittenSlots && (native->writtenSlots >> entry.slot & 1);
-                bound.push_back({plan.textures[at].current().objects[entry.slot],
-                                 uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Sample |
-                                         (written ? gm20b::ResourceUse::Write : 0))});
-            }
-            if ((entry.kind == gm20b::EntryTexture || entry.kind == gm20b::EntryTexture3d ||
-                 entry.kind == gm20b::EntrySamplerOnly) &&
-                entry.samplerKind == gm20b::SamplerSlot && entry.sampler < gm20b::kStageSamplers) {
-                const uint32_t at = gm20b::handleStage(entry);
-                bound.push_back({plan.samplers[at].current().objects[entry.sampler], gm20b::ResourceUse::Read});
-            }
-        }
-        if (record.vertexSlot < 31 && record.vertexStride) {
-            const auto &binding = plan.buffers[0].current()[record.vertexSlot];
-            if (binding.source == gm20b::BufferBinding::Source::Buffer)
-                bound.push_back({binding.object, gm20b::ResourceUse::Read});
-        }
-        // the buffer slots a stage reaches through its root table, which may be written there too
-        for (uint32_t stage = 0; stage < 2; ++stage)
-            for (uint32_t slots = record.rootSlots[stage]; slots; slots &= slots - 1) {
-                const auto &binding = plan.buffers[stage].current()[__builtin_ctz(slots)];
-                if (binding.source == gm20b::BufferBinding::Source::Buffer)
-                    bound.push_back({binding.object, uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Write)});
-            }
+        emitDrawBindingUses(plan, native, [&](void *object, uint8_t access, uint32_t slot) {
+            bound.push_back({object, access, slot});
+        });
     });
 }
 
-void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t start,
-                     uint32_t count, uint32_t instances, uint32_t base, const gm20b::Pipeline *native)
+static void appendPassUses(std::vector<gm20b::ResourceUse> &uses, const SwitchMetalPass &facts)
 {
-    const bool captures = cb->_plan.capturesRender();
-    cb->_plan.recordDraw(primitive, start, count, instances, base, captures && native && native->rec);
-    resolveDrawUses(cb, native, captures);
-}
-
-void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb,
-                          __unsafe_unretained MTLRenderPassDescriptor *pass, uint32_t passAt)
-{
-    cb->_predicates.otherWork();
-    cb->_plan.recordRenderBegin((__bridge void *)pass, passAt);
-    cb->_recordedPass = passAt;
-    std::vector<gm20b::ResourceUse> &uses = cb->_plan.recordUses();
-    const SwitchMetalPass &facts = cb->_passes.own(passAt);
     for (uint8_t mask = facts.colorMask; mask; mask &= uint8_t(mask - 1)) {
         const SwitchMetalPass::Color &a = facts.color[__builtin_ctz(mask)];
         uses.push_back(
             {(__bridge void *)a.texture,
-             uint8_t(gm20b::ResourceUse::Write | (a.load == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0))});
+             uint8_t(gm20b::ResourceUse::Write | (a.load == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0)),
+             gm20bStampSlot(a.texture)});
         if (a.resolve)
-            uses.push_back({(__bridge void *)a.resolve, gm20b::ResourceUse::Write});
+            uses.push_back({(__bridge void *)a.resolve, gm20b::ResourceUse::Write, gm20bStampSlot(a.resolve)});
     }
     if (facts.depth)
         uses.push_back({(__bridge void *)facts.depth,
                         uint8_t(gm20b::ResourceUse::Write |
                                 (facts.depthLoad == MTLLoadActionLoad || facts.stencilLoad == MTLLoadActionLoad
                                      ? gm20b::ResourceUse::Read
-                                     : 0))});
+                                     : 0)),
+                        gm20bStampSlot(facts.depth)});
     if (id stencil = facts.zeta[1].texture; stencil && stencil != facts.depth)
         uses.push_back({(__bridge void *)stencil,
                         uint8_t(gm20b::ResourceUse::Write |
-                                (facts.stencilLoad == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0))});
+                                (facts.stencilLoad == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0)),
+                        gm20bStampSlot(stencil)});
     if (facts.depthResolve)
-        uses.push_back({(__bridge void *)facts.depthResolve, gm20b::ResourceUse::Write});
+        uses.push_back(
+            {(__bridge void *)facts.depthResolve, gm20b::ResourceUse::Write, gm20bStampSlot(facts.depthResolve)});
     if (facts.stencilResolve)
-        uses.push_back({(__bridge void *)facts.stencilResolve, gm20b::ResourceUse::Write});
+        uses.push_back(
+            {(__bridge void *)facts.stencilResolve, gm20b::ResourceUse::Write, gm20bStampSlot(facts.stencilResolve)});
+}
+
+void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t start,
+                     uint32_t count, uint32_t instances, uint32_t base, const gm20b::Pipeline *native,
+                     bool hasResources)
+{
+    const bool captures = cb->_plan.capturesRender();
+    const bool resolves = captures && native && native->rec;
+    if (!hasResources && resolves) {
+        cb->_plan.recordDraw(primitive, start, count, instances, base, true, true);
+        return;
+    }
+    cb->_plan.recordDraw(primitive, start, count, instances, base, resolves, false);
+    resolveDrawUses(cb, native, captures);
+}
+
+void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint32_t passAt)
+{
+    cb->_predicates.otherWork();
+    cb->_plan.recordRenderBegin(nullptr, passAt);
+    cb->_recordedPass = passAt;
+    std::vector<gm20b::ResourceUse> &uses = cb->_plan.recordUses();
+    appendPassUses(uses, cb->_passes.own(passAt));
     if (!uses.empty())
-        cb->_plan.addUses(cb->_plan.size() - 1, uses);
+        cb->_plan.stampRenderPassUses(cb->_plan.size() - 1, uses);
 }
 
 void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
@@ -291,8 +345,17 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
             s.extra.assign(_extra.ownData() + cmd.x, _extra.ownData() + cmd.x + words);
         _commandLog->push_back(s);
     }
-    if (cmd.op == OpPipeline && bindsPendingVariant(cmd))
+    if (cmd.op == OpPipeline && bindsPendingVariant(cmd)) {
+        _directIneligible = true;
         gm20bPipelineStop(self, VetoVariant);
+    }
+    if (!_directIneligible && cmd.op != OpDraw && cmd.op != OpDrawIndexed && cmd.op != OpRender && cmd.op != OpEnd &&
+        cmd.op != OpPipeline && cmd.op != OpScissor && cmd.op != OpViewport && cmd.op != OpCull &&
+        cmd.op != OpWinding && cmd.op != OpFillMode && cmd.op != OpBlendColor && cmd.op != OpStencilRef &&
+        cmd.op != OpDepthBias && cmd.op != OpDepthClip && cmd.op != OpDepthStencil && cmd.op != OpBuffer &&
+        cmd.op != OpBufferOffset && cmd.op != OpBytes && cmd.op != OpTexture && cmd.op != OpSampler &&
+        cmd.op != OpAmplification)
+        _directIneligible = true;
     if (cmd.op == OpCompute)
         _predicates.computeEncoder(cmd.a);
     else if (cmd.op == OpRender || cmd.op == OpBlit || cmd.op == OpSignalEvent || cmd.op == OpWaitEvent)
@@ -308,36 +371,18 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
                                  static_cast<const gm20b::ComputeKernelSet<gm20b::ComputeState> *>(cmd.obj2), nullptr);
         } else if (cmd.op == OpRender) {
             _recordedPass = uint32_t(cmd.x);
-            const SwitchMetalPass &pass = _passes.own(cmd.x);
-            for (uint8_t mask = pass.colorMask; mask; mask &= uint8_t(mask - 1)) {
-                const SwitchMetalPass::Color &a = pass.color[__builtin_ctz(mask)];
-                uses.push_back({(__bridge void *)a.texture,
-                                uint8_t(gm20b::ResourceUse::Write |
-                                        (a.load == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0))});
-                if (a.resolve)
-                    uses.push_back({(__bridge void *)a.resolve, gm20b::ResourceUse::Write});
-            }
-            if (pass.depth)
-                uses.push_back({(__bridge void *)pass.depth,
-                                uint8_t(gm20b::ResourceUse::Write |
-                                        (pass.depthLoad == MTLLoadActionLoad || pass.stencilLoad == MTLLoadActionLoad
-                                             ? gm20b::ResourceUse::Read
-                                             : 0))});
-            if (id stencil = pass.zeta[1].texture; stencil && stencil != pass.depth)
-                uses.push_back({(__bridge void *)stencil,
-                                uint8_t(gm20b::ResourceUse::Write |
-                                        (pass.stencilLoad == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0))});
-            if (pass.depthResolve)
-                uses.push_back({(__bridge void *)pass.depthResolve, gm20b::ResourceUse::Write});
-            if (pass.stencilResolve)
-                uses.push_back({(__bridge void *)pass.stencilResolve, gm20b::ResourceUse::Write});
+            appendPassUses(uses, _passes.own(cmd.x));
         } else if (cmd.op == OpVisibility && cmd.obj) {
-            uses.push_back({cmd.obj, gm20b::ResourceUse::Write});
+            uses.push_back({cmd.obj, gm20b::ResourceUse::Write, gm20bStampSlot((__bridge id)cmd.obj)});
         } else if (cmd.op == OpPredicate && cmd.obj) {
-            uses.push_back({cmd.obj, gm20b::ResourceUse::Read});
+            uses.push_back({cmd.obj, gm20b::ResourceUse::Read, gm20bStampSlot((__bridge id)cmd.obj)});
         }
-        if (!uses.empty())
-            _plan.addUses(_plan.size() - 1, uses);
+        if (!uses.empty()) {
+            if (cmd.op == OpRender)
+                _plan.stampRenderPassUses(_plan.size() - 1, uses);
+            else
+                _plan.addUses(_plan.size() - 1, uses);
+        }
         if (cmd.op == OpEnd && _encOpen) {
             if (gm20bAheadReads(self))
                 gm20bPrepareEncoder(self, _encAt, _plan.size());
@@ -656,6 +701,8 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
 {
     if (_committed.exchange(true, std::memory_order_acq_rel))
         return;
+    if (std::exchange(_uncommittedCounted, false))
+        gRM->uncommittedCBs.fetch_sub(1, std::memory_order_acq_rel);
     gm20bClaimCommitSlot(self);
     _status.store(MTLCommandBufferStatusCommitted, std::memory_order_release);
     _kernelStart = hostSeconds();
@@ -793,6 +840,7 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
             until = std::min(until, halt);
         return _pipelineDeclined.load(std::memory_order_acquire) || _aheadAt.load(std::memory_order_acquire) >= until;
     };
+    gm20bFlushAhead(self);
     gRM->schedule.wake();
     waitFor(self, done);
     return @(_pipelineDeclined.load(std::memory_order_acquire) ? _pipelineGivenBack : 0u);
@@ -898,6 +946,8 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
     b->_device = _device;
     b->_queue = self;
     b->_status.store(MTLCommandBufferStatusNotEnqueued, std::memory_order_relaxed);
+    b->_uncommittedCounted = true;
+    gRM->uncommittedCBs.fetch_add(1, std::memory_order_relaxed);
     gm20bTakeRecording(b);
 #if SWITCH_FRAME_TIMELINE
     switch_frame::made(b->_frame);

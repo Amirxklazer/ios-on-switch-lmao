@@ -277,6 +277,8 @@ static gm20b::Variant<gm20b::Pipeline> *preparedVariant(__unsafe_unretained Swit
     _hasForms = _formVariant != nullptr || _sampledVariant != nullptr || !forms.cubic.empty() ||
                 forms.fragmentTests != 0 || !forms.written.empty() || forms.xrSlots != 0 ||
                 gm20b::anySlot(_sampledSlots[0]) || gm20b::anySlot(_sampledSlots[1]);
+    if (_hasForms)
+        _cb->_directIneligible = true;
 }
 
 - (const gm20b::Pipeline *)drawnRecord

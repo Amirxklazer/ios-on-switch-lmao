@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalInternal.h"
+#import "TegraGM20BMetalFresh.h"
 #include "compute.h"
 #include "compute_lookup.h"
 #include "scheduled_wait.h"
@@ -20,6 +21,8 @@ void enqueueBuffer(SwitchMetalCommandBuffer *cb)
     uint8_t none = 0;
     if (!cb->_enqueueState.compare_exchange_strong(none, 2, std::memory_order_acq_rel))
         return;
+    cb->_queuedCounted = true;
+    cb->_queue->_queuedOnSubmit.fetch_add(1, std::memory_order_acq_rel);
     cb->_before = (__bridge_transfer SwitchMetalCommandBuffer *)cb->_queue->_last.exchange((__bridge_retained void *)cb,
                                                                                            std::memory_order_acq_rel);
     MTLCommandBufferStatus status = MTLCommandBufferStatusNotEnqueued;
@@ -75,11 +78,14 @@ static void appendSurfaceHandles(void *object, const SwitchMetalResourceFacts *f
 // the submit thread.
 static std::vector<uint64_t> writtenSurfaces(SwitchMetalCommandBuffer *cb)
 {
-    for (const SwitchMetalSegment &range : cb->_segs)
-        cb->_plan.prepareRange(range.from, range.to);
+    if (cb->_segs.empty() && !cb->_plan.empty())
+        cb->_plan.prepareRange(0, cb->_plan.size());
+    else
+        for (const SwitchMetalSegment &range : cb->_segs)
+            cb->_plan.prepareRange(range.from, range.to);
     std::vector<uint64_t> handles;
     cb->_plan.forEachWritten(0, cb->_plan.size(), [&](void *object) {
-        appendSurfaceHandles(object, cb->_plan.factsOf(object), handles);
+        appendSurfaceHandles(object, cb->_plan.factsOf(object, gm20bStampSlot((__bridge id)object)), handles);
     });
     return handles;
 }
@@ -239,6 +245,138 @@ static bool canFastPathEmpty(SwitchMetalCommandBuffer *cb)
     return true;
 }
 
+static thread_local uint32_t tSubmitGuardDepth = 0;
+
+static void acquireSubmitDeviceOwner(GM20BState &r)
+{
+    for (;;) {
+        uint32_t cur = r.deviceOwner.load(std::memory_order_acquire);
+        if (cur == 1u)
+            return;
+        if (cur == 0u &&
+            r.deviceOwner.compare_exchange_strong(cur, 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+            return;
+        r.deviceOwnerChanges.waitOnce([&] {
+            return r.deviceOwner.load(std::memory_order_acquire) != 2u;
+        });
+    }
+}
+
+static void releaseSubmitDeviceOwner(GM20BState &r)
+{
+    if (gm20bPipelineOpen())
+        return;
+    uint32_t expected = 1u;
+    if (r.deviceOwner.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel, std::memory_order_relaxed))
+        r.deviceOwnerChanges.changed();
+}
+
+struct SubmitDeviceGuard {
+    GM20BState &r;
+
+    explicit SubmitDeviceGuard(GM20BState &state) : r(state)
+    {
+        if (tSubmitGuardDepth++ == 0)
+            acquireSubmitDeviceOwner(r);
+    }
+
+    ~SubmitDeviceGuard()
+    {
+        if (--tSubmitGuardDepth == 0)
+            releaseSubmitDeviceOwner(r);
+    }
+};
+
+static bool tryAcquireDirectDeviceOwner(GM20BState &r)
+{
+    uint32_t idle = 0u;
+    return r.deviceOwner.compare_exchange_strong(idle, 2u, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+static void releaseDirectDeviceOwner(GM20BState &r)
+{
+    r.deviceOwner.store(0u, std::memory_order_release);
+    r.deviceOwnerChanges.changed();
+}
+
+static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
+{
+    GM20BState &r = *gRM;
+    if (cb->_directIneligible || cb->_handedOnce || cb->_segError.set() || cb->_predicates.recorded() ||
+        !cb->_counterMarks.empty() || !cb->_eventWaits.empty() || !cb->_computeJobs.empty() ||
+        !cb->_residencySnapshots.empty() || cb->_sampledShadows || cb->_standIns || cb->_borderSamplers ||
+        cb->_enqueueState.load(std::memory_order_acquire) != 1 ||
+        cb->_pipelineVeto.load(std::memory_order_acquire) != 0 ||
+        cb->_hasScheduledPresents.load(std::memory_order_acquire) ||
+        cb->_plan.recordingError() != SwitchMetalPlanError::None || cb->_plan.empty() || !cb->_plan.events().empty() ||
+        r.uncommittedCBs.load(std::memory_order_acquire) != 0 ||
+        cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) != 0 ||
+        (cb->_before &&
+         (!cb->_before->_submittedAll.load(std::memory_order_acquire) || !cb->_before->_scheduledTurn.ran())) ||
+        r.raw->role() == gm20b::Device::Role::RenderServer || gm20bHasFreshPending() || r.raw->purgedArenas() ||
+        r.raw->privateMoveDue())
+        return false;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    if (!cb->_probeOps.empty() || cb->_forceWholePrograms.load(std::memory_order_relaxed) ||
+        cb->_inlineStates.load(std::memory_order_relaxed))
+        return false;
+#endif
+    bool expectedDirect = false;
+    if (!cb->_queue->_directActive.compare_exchange_strong(expectedDirect, true, std::memory_order_acq_rel))
+        return false;
+    if (cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) != 0 ||
+        (cb->_before &&
+         (!cb->_before->_submittedAll.load(std::memory_order_acquire) || !cb->_before->_scheduledTurn.ran()))) {
+        cb->_queue->_directActive.store(false, std::memory_order_release);
+        return false;
+    }
+    if (!tryAcquireDirectDeviceOwner(r)) {
+        cb->_queue->_directActive.store(false, std::memory_order_release);
+        return false;
+    }
+    [cb closeEncoder];
+    r.committed.fetch_add(1, std::memory_order_acq_rel);
+    if (r.raw->purgedArenas()) {
+        r.committed.fetch_sub(1, std::memory_order_release);
+        releaseDirectDeviceOwner(r);
+        cb->_queue->_directActive.store(false, std::memory_order_release);
+        return false;
+    }
+    if (cb->_retired == cb->_retirements.size())
+        cb->_retirements.emplace_back();
+    gm20b::RetirementWrites &writes = cb->_retirements[cb->_retired];
+    gm20b::CpuCompletion cpu;
+    uint32_t encoderCount = 0;
+    const char *why = nullptr;
+    const SwitchMetalDirectResult res = encodeDirectRender(cb, writes, cpu, encoderCount, &why);
+    if (res == SwitchMetalDirectResult::Fallback) {
+        r.committed.fetch_sub(1, std::memory_order_release);
+        releaseDirectDeviceOwner(r);
+        cb->_queue->_directActive.store(false, std::memory_order_release);
+        return false;
+    }
+    if (res == SwitchMetalDirectResult::Failed) {
+        cancelPromises(cb);
+        releaseDirectDeviceOwner(r);
+        cb->_queue->_directActive.store(false, std::memory_order_release);
+        NSError *error = nil;
+        {
+            std::lock_guard<gm20b::UnfairMutex> l(cb->_lock);
+            error = cb->_segError;
+        }
+        finish(cb, error);
+        return true;
+    }
+    ++cb->_retired;
+    cb->_submittedAll.store(true, std::memory_order_release);
+    retireDirectRange(cb, &writes, std::move(cpu));
+    scheduled(cb);
+    releaseDirectDeviceOwner(r);
+    cb->_queue->_directActive.store(false, std::memory_order_release);
+    finish(cb, nil);
+    return true;
+}
+
 static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit);
 
 void commitBuffer(SwitchMetalCommandBuffer *cb)
@@ -250,6 +388,12 @@ void commitBuffer(SwitchMetalCommandBuffer *cb)
         r.committed.fetch_add(1, std::memory_order_relaxed);
         gm20bFinishEmpty(cb);
         return;
+    }
+    if (tryCommitDirect(cb))
+        return;
+    if (!cb->_queuedCounted) {
+        cb->_queuedCounted = true;
+        cb->_queue->_queuedOnSubmit.fetch_add(1, std::memory_order_acq_rel);
     }
     planSegments(cb);
     r.committed.fetch_add(1, std::memory_order_relaxed);
@@ -282,6 +426,7 @@ bool gm20bOnSubmitWorker()
 // encode ahead holding it goes back first
 static void runMove(const std::function<void()> &work, bool yieldAll)
 {
+    SubmitDeviceGuard guard(*gRM);
     if (yieldAll)
         gm20bPipelineYield(nil, SIZE_MAX, false);
     work();
@@ -399,7 +544,7 @@ static void earlyWrittenSurfaces(SwitchMetalCommandBuffer *cb, std::vector<uint6
     const SwitchMetalCommandPlan &plan = cb->_plan;
     plan.forEachOperationUse(0, plan.size(), [&](void *object, uint8_t access) {
         if (access & gm20b::ResourceUse::Write)
-            appendSurfaceHandles(object, plan.factsOf(object), handles);
+            appendSurfaceHandles(object, plan.factsOf(object, gm20bStampSlot((__bridge id)object)), handles);
     });
 }
 
@@ -747,8 +892,11 @@ void submitLoop()
                 }
                 closePromise();
                 // nothing to submit: what the command buffer being recorded has published, encoded ahead of its commit
-                if (gm20bPipelineStep())
-                    continue;
+                {
+                    SubmitDeviceGuard guard(r);
+                    if (gm20bPipelineStep())
+                        continue;
+                }
                 r.progress.idle(r.waiting.parked() != 0);
                 const auto due = r.waiting.deadline();
                 dispatch_time_t until = DISPATCH_TIME_FOREVER;
@@ -848,17 +996,23 @@ void submitLoop()
             }
             bool submitted = true;
             if (error) {
-                gm20bPipelineFailed(cb);
+                {
+                    SubmitDeviceGuard guard(r);
+                    gm20bPipelineFailed(cb);
+                }
                 finish(cb, error);
             } else {
                 if (!cb->_segNext)
                     tryEarlySchedule(r, cb, true, followed, true);
+                SubmitDeviceGuard guard(r);
                 submitted = submitRangeExclusive(cb, followed);
             }
             r.waiting.release(ticket.key, marked);
             if (submitted) {
                 cb->_submitOwner.clearIf(selfPort);
                 r.waiting.retire(ticket);
+                if (std::exchange(cb->_queuedCounted, false))
+                    cb->_queue->_queuedOnSubmit.fetch_sub(1, std::memory_order_release);
                 markQueueScheduled(cb);
                 releaseEarlyPromised(cb);
             } else

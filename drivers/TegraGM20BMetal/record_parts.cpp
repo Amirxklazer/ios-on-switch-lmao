@@ -448,6 +448,7 @@ bool assembleRecord(const RecordParts &parts, const std::string &key, const Pack
     p.flags |= parts.pushMetadata ? PipelinePushMetadata : 0;
     p.halfBlendColorWord = parts.halfBlendColorWord;
     p.flags |= parts.storageMask ? PipelineStorageMetadata : 0;
+    p.flags |= parts.amplificationInstanced ? PipelineAmplificationInstanced : 0;
     p.flags |= parts.rasterOrdered ? PipelineRasterOrdered : 0;
     p.storageMask = parts.storageMask;
     p.storageWriteMask = parts.storageWriteMask;

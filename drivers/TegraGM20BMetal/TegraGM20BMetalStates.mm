@@ -177,6 +177,8 @@ bool gm20bRenderArchiveMissed(MTLRenderPipelineDescriptor *d, MTLPipelineOption 
     return renderArchiveAnswer(d, o, gm20b::Pack::fnv(key.data(), key.size()), error) == gm20b::ArchiveAnswer::Missed;
 }
 
+std::atomic<bool> gGm20bAnyCaTransform{false};
+
 SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipelineDescriptor *d, MTLPipelineOption o,
                                         NSError **error)
 {
@@ -212,6 +214,8 @@ SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipe
     if (p->_packable) {
         p->_caTransform =
             vf->_framework == "QuartzCore" && [vf.name hasPrefix:@"fixed_vert_"] && [vf.name hasSuffix:@"_spc"];
+        if (p->_caTransform)
+            gGm20bAnyCaTransform.store(true, std::memory_order_relaxed);
     } else if (p->_completable && gm20b::renderCacheKey(d, gm20bStateKey(p), true, 0, own, gm20bFunctionSource)) {
         packKey = gm20b::Pack::fnv(own.key.data(), own.key.size());  // another library's: under its functions' AIR too
         lookedUp = true;

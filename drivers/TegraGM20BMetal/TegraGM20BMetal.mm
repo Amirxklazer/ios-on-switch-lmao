@@ -11,7 +11,6 @@
 // frame's work is submitted.
 #include "lock.h"
 #import "TegraGM20BMetalIndirect.h"
-#import "TegraGM20BMetalPassCache.h"
 #include "heap_fit.h"
 #include "limits_fill.h"
 
@@ -77,6 +76,36 @@ Class gSwitchMetalDepthStencilClass;
 Class gSwitchMetalHeapClass;
 Class gSwitchMetalComputeStateClass;
 
+namespace {
+
+gm20b::UnfairMutex gStampSlotLock;
+std::vector<uint32_t> &gFreeStampSlots = *new std::vector<uint32_t>;
+uint32_t gNextStampSlot = 0;
+
+}  // namespace
+
+uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object)
+{
+    std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
+    if (const uint32_t existing = object->_stampSlot.load(std::memory_order_relaxed))
+        return existing;
+    uint32_t slot = 0;
+    if (!gFreeStampSlots.empty()) {
+        slot = gFreeStampSlots.back();
+        gFreeStampSlots.pop_back();
+    } else {
+        slot = ++gNextStampSlot;
+    }
+    object->_stampSlot.store(slot, std::memory_order_release);
+    return slot;
+}
+
+void gm20bReleaseStampSlot(uint32_t slot)
+{
+    std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
+    gFreeStampSlots.push_back(slot);
+}
+
 @implementation SwitchMetalObject
 
 + (void)load
@@ -89,6 +118,13 @@ Class gSwitchMetalComputeStateClass;
     gSwitchMetalDepthStencilClass = [SwitchMetalDepthStencil class];
     gSwitchMetalHeapClass = [SwitchMetalHeap class];
     gSwitchMetalComputeStateClass = objc_getClass("SwitchMetalComputeState");
+}
+
+- (void)dealloc
+{
+    const uint32_t slot = _stampSlot.load(std::memory_order_relaxed);
+    if (slot)
+        gm20bReleaseStampSlot(slot);
 }
 
 - (id<MTLDevice>)device
@@ -398,7 +434,6 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
     gRawRelease.start(
         [](void *) {
             gm20bReleaseAhead(gRM->raw->hasBoundVolatileArena());
-            const SwitchMetalPassTrim passes = gm20bPassTrim();
             // freed Shared spans zeroed and back in their chunks first, so an idle chunk they were in can park: the
             // submit worker submits their job, and this thread waits for it, not the worker
             if (gRM->raw->scrubDue()) {
@@ -426,10 +461,9 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
             // would have made malloc give back the dirty pages its zones keep free (a compile's working memory)
             const size_t relieved = malloc_zone_pressure_relief(nullptr, 0);
 #if SWITCH_METAL_STATS
-            logGivenBack(relieved, passes, kept, purge);
+            logGivenBack(relieved, kept, purge);
 #else
             (void)relieved;
-            (void)passes;
             (void)kept;
 #endif
         },

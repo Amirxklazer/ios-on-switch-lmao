@@ -361,11 +361,9 @@ TEST(GM20BFacadeCommit, ParallelRecordingsSurviveTrimAndReturnTheirBanksAfterSpl
                 }
             });
         }
-        gm20bPassTrim();
         for (std::thread &worker : workers)
             worker.join();
         [parallel endEncoding];
-        gm20bPassTrim();
         [cb commit];
         [cb waitUntilCompleted];
         EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
@@ -1016,6 +1014,42 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
     ASSERT_TRUE(opened().device != nil && opened().state != nil);
     id<MTLCommandQueue> queue = [opened().device newCommandQueue];
     const auto into = scale_frames::targets(opened().device, {1, 1, 1});
+    const float v0a[16] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1};
+    const float m2a[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float frag[4] = {1, 0, 0, 1};
+    const float v0b[16] = {0, 0, 0, 1, 0.5f, 0, 0, 1, 0, 0.5f, 0, 1, 0.5f, 0.5f, 0, 1};
+    uint8_t v1b[288];
+    for (size_t i = 0; i < sizeof v1b; ++i)
+        v1b[i] = uint8_t(i ^ 0x5a);
+    const float m2b[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float v3b[16] = {3, 3, 3, 3};
+    std::vector<uint8_t> big(1028, 0x3c);
+
+    // Ordinary non-caTransform pipeline skips _shadow completely.
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+        d.colorAttachments[0].texture = into[0];
+        d.colorAttachments[0].loadAction = MTLLoadActionClear;
+        d.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+        [e setRenderPipelineState:opened().state];
+        [e setVertexBytes:v0a length:sizeof v0a atIndex:0];
+        [e setVertexBytes:m2a length:sizeof m2a atIndex:2];
+        [e setFragmentBytes:frag length:sizeof frag atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        SwitchMetalCommandBuffer *raw = (SwitchMetalCommandBuffer *)cb;
+        EXPECT_EQ(raw->_shadow.size(), 0u);
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    }
+
+    // caTransform pipeline shadows vertex slots 0..2 <= 1024 B in cached memory and skips slot 3 / > 1024 B / fragment.
+    SwitchMetalPipeline *pipe = (SwitchMetalPipeline *)opened().state;
+    const bool prevCa = pipe->_caTransform;
+    pipe->_caTransform = true;
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
     d.colorAttachments[0].texture = into[0];
@@ -1023,21 +1057,11 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
     d.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
     [e setRenderPipelineState:opened().state];
-
-    const float v0a[16] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1};
-    const float m2a[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    const float frag[4] = {1, 0, 0, 1};
     [e setVertexBytes:v0a length:sizeof v0a atIndex:0];
     [e setVertexBytes:m2a length:sizeof m2a atIndex:2];
     [e setFragmentBytes:frag length:sizeof frag atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
-    const float v0b[16] = {0, 0, 0, 1, 0.5f, 0, 0, 1, 0, 0.5f, 0, 1, 0.5f, 0.5f, 0, 1};
-    uint8_t v1b[288];
-    for (size_t i = 0; i < sizeof v1b; ++i)
-        v1b[i] = uint8_t(i ^ 0x5a);
-    const float m2b[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    const float v3b[16] = {3, 3, 3, 3};
     [e setVertexBytes:v0b length:sizeof v0b atIndex:0];
     [e setVertexBytes:v1b length:sizeof v1b atIndex:1];
     [e setVertexBytes:m2b length:sizeof m2b atIndex:2];
@@ -1045,9 +1069,9 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
     [e setFragmentBytes:frag length:sizeof frag atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
-    std::vector<uint8_t> big(1028, 0x3c);
     [e setVertexBytes:big.data() length:big.size() atIndex:1];
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    pipe->_caTransform = prevCa;
 
     SwitchMetalCommandBuffer *raw = (SwitchMetalCommandBuffer *)cb;
     std::vector<size_t> drawOps;

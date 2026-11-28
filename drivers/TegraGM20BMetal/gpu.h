@@ -74,7 +74,6 @@
 #include "stats.h"
 #include "descriptors.h"
 #include "encode_profile.h"
-#include "use_memo.h"
 #include "transfer.h"
 #include "fetch_free.h"
 #include "fetch_order.h"

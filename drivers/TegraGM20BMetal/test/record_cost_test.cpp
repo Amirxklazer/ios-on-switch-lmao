@@ -346,11 +346,10 @@ TEST(GM20BRecordCost, AMissedPassShapeAgainstAKeptOne)
     ASSERT_TRUE(b.device != nil && b.state != nil);
     using Passes = const std::vector<MTLRenderPassDescriptor *>;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-    const auto made = [] {
-        const auto &passes = gm20b::frameCpuCounts().passes;
-        return passes[size_t(gm20b::PassOpen::Kept)].load() + passes[size_t(gm20b::PassOpen::Unkept)].load();
+    const auto hits = [] {
+        return gm20b::frameCpuCounts().passes[size_t(gm20b::PassOpen::Hit)].load();
     };
-    const uint64_t madeBefore = made();
+    const uint64_t hitsBefore = hits();
 #endif
     const Sample hit = measure([&](id<MTLCommandBuffer> cb, Passes &into, uint32_t) {
         emptyEncoders(cb, b, into);
@@ -365,8 +364,10 @@ TEST(GM20BRecordCost, AMissedPassShapeAgainstAKeptOne)
     });
     print("kept-shape encoder", hit, kEncoders, "encoder");
     print("missed-shape encoder", missed, kEncoders, "encoder");
+    EXPECT_EQ(missed.counts.mallocs, 0u);
+    EXPECT_EQ(missed.counts.locks, 0u);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-    EXPECT_GE(made() - madeBefore, uint64_t(kEncoders) * kRounds);
+    EXPECT_GE(hits() - hitsBefore, uint64_t(2 * kEncoders) * kRounds);
 #endif
 }
 

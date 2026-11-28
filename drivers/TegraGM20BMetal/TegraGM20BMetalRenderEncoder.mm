@@ -23,13 +23,9 @@
 // A store action the pass left Unknown, decided by the encoder: the pass's descriptor takes it before either driver encodes it
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index
 {
-    if (index < 8) {
-        if (_pass) {
-            gm20bOwnPass(self);
-            _pass.colorAttachments[index].storeAction = action;
-        }
+    _cb->_directIneligible = true;
+    if (index < 8)
         _cb->_passes[_passAt].color[index].store = action;
-    }
 }
 
 // A depth or stencil store the pass left Unknown, decided now and kept as the pass's. A resolve there names no resolve
@@ -37,7 +33,7 @@
 // keeps the store the action names besides, as a colour attachment's does (TegraGM20BMetalRangePass.mm). A sample-position
 // agnostic store is taken as the plain one: the depth target keeps each sample's value, which a later pass reads at its
 // own positions.
-static MTLStoreAction decideZetaStore(SwitchMetalRenderEncoder *e, uint32_t aspect, MTLStoreAction action)
+static void decideZetaStore(SwitchMetalRenderEncoder *e, uint32_t aspect, MTLStoreAction action)
 {
     if (e->_zeta &&
         (action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve)) {
@@ -59,25 +55,18 @@ static MTLStoreAction decideZetaStore(SwitchMetalRenderEncoder *e, uint32_t aspe
         action = MTLStoreActionStore;
     }
     e->_cb->_passes[e->_passAt].zeta[aspect].store = action;
-    return action;
 }
 
 - (void)setDepthStoreAction:(MTLStoreAction)action
 {
-    const MTLStoreAction decided = decideZetaStore(self, 0, action);
-    if (_pass) {
-        gm20bOwnPass(self);
-        _pass.depthAttachment.storeAction = decided;
-    }
+    _cb->_directIneligible = true;
+    decideZetaStore(self, 0, action);
 }
 
 - (void)setStencilStoreAction:(MTLStoreAction)action
 {
-    const MTLStoreAction decided = decideZetaStore(self, 1, action);
-    if (_pass) {
-        gm20bOwnPass(self);
-        _pass.stencilAttachment.storeAction = decided;
-    }
+    _cb->_directIneligible = true;
+    decideZetaStore(self, 1, action);
 }
 
 void visibilityError(SwitchMetalCommandBuffer *cb, uint64_t mode, uint64_t offset, const char *why)
@@ -138,9 +127,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
         ask.offset = offset;
         ask.gm20bBuffer = gm20bAsBuffer(results) != nil;
         ask.bufferLength = ask.gm20bBuffer ? ((SwitchMetalBuffer *)results)->_raw.length : 0;
-        accumulate = _pass ? ([_pass respondsToSelector:@selector(visibilityResultType)] &&
-                              [[(id)_pass valueForKey:@"visibilityResultType"] integerValue] != 0)
-                           : _visibilityAccumulate;
+        accumulate = _visibilityAccumulate;
         if (const char *why = gm20b::visibilityRefusal(ask)) {
             visibilityError(_cb, mode, offset, why);
             return failCommandBuffer(_cb,
@@ -239,8 +226,13 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     _drawn = drawn;
     _drawnVariant = nullptr;
     _eligibility++;
+    if (!cb->_directIneligible &&
+        (!drawn || p->_caTransform || drawn->fetchBits || drawn->storageBits || drawn->writtenSlots ||
+         drawn->writesMemory[0] || drawn->writesMemory[1] || drawn->rec->rootSlots[0] || drawn->rec->rootSlots[1] ||
+         drawn->rec->shaderTests.flags || drawn->split != nullptr || _hasForms))
+        cb->_directIneligible = true;
     if (!cb->_commandLog) {
-        gm20bRetain(cb, state);
+        gm20bRetainObject(cb, p);
         cb->_plan.bindPipeline((__bridge void *)state, drawn);
     } else {
         setBinding(cb, OpPipeline, 0, 0, state, uintptr_t(drawn));
@@ -342,10 +334,14 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     _ds = ds ? ds->_raw.desc() : gm20b::DepthStencilDesc();
     _eligibility++;
     SwitchMetalPass &pass = _cb->_passes.own(_passAt);
-    if (gm20b::testsHiddenZeta(_ds))
+    if (gm20b::testsHiddenZeta(_ds)) {
         pass.testsHiddenZeta = true;
-    if (!gm20b::stencilNoop(_ds.front) || !gm20b::stencilNoop(_ds.back))
+        _cb->_directIneligible = true;
+    }
+    if (!gm20b::stencilNoop(_ds.front) || !gm20b::stencilNoop(_ds.back)) {
         pass.testsStencil = true;
+        _cb->_directIneligible = true;
+    }
     setBinding(_cb, OpDepthStencil, 0, 0, s, 0);
     const uint32_t zeta = _zeta ? _zeta : pass.testsHiddenZeta ? gm20b::kZetaFormat : 0;
     if (const gm20b::Pipeline *pl = _pipe ? _pipe->_raw : nullptr;
@@ -441,8 +437,12 @@ static void recordDraw(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimi
                                     gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
     }
     if (!cb->_commandLog) {
+        const SwitchMetalRenderSlots &slots = cb->_renderSlots;
+        const bool hasResources =
+            (e->_bufBound[0] | e->_bufBound[1] | slots.sampTouched[0] | slots.sampTouched[1]) != 0 ||
+            gm20b::anySlot(slots.texTouched[0]) || gm20b::anySlot(slots.texTouched[1]);
         gm20bRecordDraw(cb, uint8_t(type), uint32_t(start), uint32_t(count), uint32_t(instances), uint32_t(base),
-                        e->_drawn);
+                        e->_drawn, hasResources);
         return;
     }
     Cmd m = cmd(OpDraw, uint8_t(type));

@@ -142,11 +142,12 @@ void RenderEncoder::end()
         *p_.at++ = kZcullUnstoredWord;
         const Texture &zeta = *pass_.depthStencil.texture;
         const auto memory = zeta.storageRange();
-        cb_->zcullPlanes_.stored(zcullStoredBy(zcull_, zeta.va, memory.va, memory.bytes, store));
+        cb_->scratch_->zcullPlanes.stored(zcullStoredBy(zcull_, zeta.va, memory.va, memory.bytes, store));
     }
     // a slot taken for a region the pass ended without (invalidated, or a depth whose memory no write could be matched
     // against) goes back: the job's owner could never take it again
-    if (zcull_.slot >= 0 && !cb_->zcullPlanes_.holdsSlot(zcull_.slot) && !d.zcullCarry_.hasPersistentSlot(zcull_.slot))
+    if (zcull_.slot >= 0 && !cb_->scratch_->zcullPlanes.holdsSlot(zcull_.slot) &&
+        !d.zcullCarry_.hasPersistentSlot(zcull_.slot))
         d.zcullSlots_.release(zcull_.slot);
     if (rot_.turned()) {
         emitSwizzle(p_, kSwizzleIdentity);
@@ -260,7 +261,7 @@ void RenderEncoder::end()
                     before, cb_->prevBufferWrites_, alreadyIdle, flushPriorShader);
     if (cb_->takeKindSwitch())
         kit(p, switch_gm20b_kind_switch);
-    advanceChain(cb_->chain_, uses, opened != Opened::Pass);
+    advanceChain(cb_->scratch_->chain, uses, opened != Opened::Pass);
     if (opened != Opened::Pass) {
         cb_->prevBufferWrites_ = false;
         cb_->pendingShaderFlush_ = false;

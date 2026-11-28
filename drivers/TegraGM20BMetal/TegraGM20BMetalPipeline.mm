@@ -6,8 +6,20 @@
 namespace {
 
 // Tape commands recorded since the worker was last handed a command buffer before it is handed again: each hand-off may
-// wake the worker, and what was not handed is left for the commit to encode
+// wake the worker, and what was not handed is left for the commit to encode. Fast CBs finishing below kHandOffDelayNs
+// skip the worker handoff so the calling thread can encode directly at commit without a cross-thread hop.
 constexpr uint32_t kHandOff = 24;
+constexpr uint64_t kHandOffDelayNs = 250000;
+
+uint64_t handOffDelayTicks()
+{
+    static const uint64_t ticks = [] {
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        return tb.numer ? (kHandOffDelayNs * tb.denom + tb.numer - 1) / tb.numer : kHandOffDelayNs;
+    }();
+    return ticks;
+}
 
 // The command buffer encoded ahead (the worker's alone): handed and not begun, or open on the device. The worker gives it
 // back or takes it before it finishes that command buffer (gm20bPipelineYield, gm20bPipelineFailed), and before it runs a move
@@ -119,9 +131,14 @@ void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         cb->_published.store(published, std::memory_order_release);
         return;
     }
-    cb->_handedCommands = 0;
-    SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs++);
     if (!cb->_handedOnce) {
+        if (cb->_recordStartTicks && (mach_absolute_time() - cb->_recordStartTicks) < handOffDelayTicks()) {
+            cb->_handedCommands = kHandOff;
+            cb->_published.store(published, std::memory_order_release);
+            return;
+        }
+        cb->_handedCommands = 0;
+        SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs++);
         prepareEnded(cb, length);
         cb->_handedOnce = true;
         cb->_published.store(published, std::memory_order_release);
@@ -129,6 +146,8 @@ void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         gRM->schedule.push({SwitchMetalScheduleChange::Encoded, cb});
         return;
     }
+    cb->_handedCommands = 0;
+    SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs++);
     if (cb->_pipelineDeclined.load(std::memory_order_relaxed)) {
         cb->_published.store(published, std::memory_order_release);
         return;
@@ -139,6 +158,25 @@ void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffWakes++);
         gRM->schedule.wake();
     }
+}
+
+void gm20bFlushAhead(__unsafe_unretained SwitchMetalCommandBuffer *cb)
+{
+    if (cb->_handedOnce || cb->_committed.load(std::memory_order_acquire) ||
+        cb->_pipelineDeclined.load(std::memory_order_acquire) || cb->_pipelineVeto.load(std::memory_order_acquire) ||
+        cb->_handedCommands < kHandOff)
+        return;
+    const size_t length = cb->_plan.size();
+    const uint64_t published = cb->_published.load(std::memory_order_relaxed);
+    if (!(published >> 32))
+        return;
+    cb->_handedCommands = 0;
+    SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs++);
+    prepareEnded(cb, length);
+    cb->_handedOnce = true;
+    cb->_published.store(published, std::memory_order_release);
+    SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffWakes += gRM->submitAsleep.load(std::memory_order_relaxed));
+    gRM->schedule.push({SwitchMetalScheduleChange::Encoded, cb});
 }
 
 void gm20bPipelineHanded(SwitchMetalCommandBuffer *cb)

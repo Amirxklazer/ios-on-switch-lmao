@@ -479,6 +479,7 @@ bool drawnWords(const NmbDirectState &state, RecordParts &parts, std::string &wh
             other.viewportCountWord != d.viewportCountWord ||
             other.amplificationLayerWord != d.amplificationLayerWord ||
             other.amplificationViewportWord != d.amplificationViewportWord ||
+            other.amplificationInstanced != d.amplificationInstanced ||
             memcmp(other.pulledStrides, d.pulledStrides, sizeof d.pulledStrides)) {
             why = "probe draws that place a drawn push word apart";
             return false;
@@ -490,6 +491,7 @@ bool drawnWords(const NmbDirectState &state, RecordParts &parts, std::string &wh
     parts.amplificationMax = uint8_t(d.amplificationMax > 1 ? d.amplificationMax : 0);
     parts.amplificationIdWord = uint8_t(d.amplificationIdWord);
     parts.amplificationCountWord = uint8_t(d.amplificationCountWord);
+    parts.amplificationInstanced = d.amplificationInstanced != 0;
     parts.arrayLengthWord = uint8_t(d.arrayLengthWord);
     parts.viewportCountWord = uint8_t(d.viewportCountWord);
     static_assert(sizeof d.pulledStrides / sizeof d.pulledStrides[0] == kPulledStrides, "NmbDirectDraw's strides");

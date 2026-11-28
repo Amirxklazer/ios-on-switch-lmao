@@ -137,7 +137,8 @@ enum {
 enum {
     SWITCH_GM20B_AMP_LAYER_FIRST = 0,
     SWITCH_GM20B_AMP_LAYER_RT = 1,
-    SWITCH_GM20B_AMP_MAX = 8,  // Metal's largest amplification count
+    SWITCH_GM20B_AMP_MODE_INSTANCED = 2,  // BARRIER scratch value: double instances for 2x instanced amplification
+    SWITCH_GM20B_AMP_MAX = 8,             // Metal's largest amplification count
     SWITCH_GM20B_AMP_MAP_VIEWPORT_SHIFT = 16,
 };
 

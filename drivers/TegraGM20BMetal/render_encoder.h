@@ -593,6 +593,12 @@ private:
         return form;
     }
 
+    bool instancedAmplification(const Pipeline &pl) const
+    {
+        return (pl.rec->flags & PipelineAmplificationInstanced) && amplifications_ <= 2 &&
+               !fetchesOwnColor(pl.fetchBits, pl.writeBits, pl.storageBits);
+    }
+
     bool runsPerAmplification(uint32_t primitive, uint32_t count, uint32_t instances, bool indexed);
     void amplificationScratch(Push &p, const Pipeline &pl);
     void amplifyCall(const Pipeline &pl, bool indexed, uint32_t first, uint32_t count, uint32_t instances,

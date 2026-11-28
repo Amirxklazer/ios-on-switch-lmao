@@ -13,6 +13,7 @@ void establishFreshBuffer(SwitchMetalBuffer *b);
 // Whether establishFresh takes `t`: a Private texture of the driver's own pool memory, written to its first contents
 // ahead of its first use
 bool freshFills(SwitchMetalTexture *t, MTLTextureDescriptor *d);
+bool gm20bHasFreshPending();
 
 // The fresh textures a raw submission writes ahead of its commands: made after the submission began and before its first
 // command, kept by the command buffer until it completes once submitted() says it went through, else given back.

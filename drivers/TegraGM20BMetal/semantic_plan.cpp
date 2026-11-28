@@ -28,37 +28,80 @@ void appendBindings(std::vector<gm20b::ResourceUse> &uses, const gm20b::BufferBi
 
 }  // namespace
 
+void SwitchMetalCommandPlan::nextUseStampEpoch()
+{
+    if (!++useStampEpoch_) {
+        std::fill(useStamps_.begin(), useStamps_.end(), UseStamp{});
+        useStampEpoch_ = 1;
+    }
+}
+
+void SwitchMetalCommandPlan::nextEncoderUseEpoch()
+{
+    if (!++encoderUseEpoch_) {
+        std::fill(encoderUseStamps_.begin(), encoderUseStamps_.end(), EncoderUseStamp{});
+        encoderUseEpoch_ = 1;
+    }
+}
+
+void SwitchMetalCommandPlan::appendDedupedUse(gm20b::ResourceUse use, uint32_t begin, bool &usedMap,
+                                              uint32_t &unstamped)
+{
+    if (!use.object)
+        return;
+    const uint32_t slot = use.slot ? use.slot : (slotOf_ ? slotOf_(use.object) : 0u);
+    if (slot) {
+        if (slot >= useStamps_.size())
+            useStamps_.resize(size_t(slot) + 64u);
+        UseStamp &stamp = useStamps_[slot];
+        if (stamp.epoch != useStampEpoch_) {
+            stamp = {useStampEpoch_, static_cast<uint32_t>(uses_.size())};
+            uses_.push_back({use.object, use.access, slot});
+        } else {
+            uses_.own(stamp.index).access |= use.access;
+        }
+        return;
+    }
+    if (!usedMap && unstamped >= 16) {
+        usePositions_.clear();
+        for (uint32_t at = begin; at < uses_.size(); ++at) {
+            const auto &existing = uses_.own(at);
+            if (!existing.slot)
+                usePositions_.insert(existing.object, at);
+        }
+        usedMap = true;
+    }
+    if (!usedMap) {
+        uint32_t at = begin;
+        while (at < uses_.size() && uses_.own(at).object != use.object)
+            ++at;
+        if (at == uses_.size()) {
+            uses_.push_back(use);
+            ++unstamped;
+        } else {
+            uses_.own(at).access |= use.access;
+        }
+        return;
+    }
+    const auto [position, inserted] = usePositions_.insert(use.object, static_cast<uint32_t>(uses_.size()));
+    if (inserted)
+        uses_.push_back(use);
+    else
+        uses_.own(*position).access |= use.access;
+}
+
 uint32_t SwitchMetalCommandPlan::saveUses(const std::vector<gm20b::ResourceUse> &uses)
 {
-    // a draw's few uses are merged by a scan of the span so far, an encoder's many by their positions
-    constexpr size_t kScanned = 16;
     if (uses.empty())
         return 0;
+    nextUseStampEpoch();
     const uint32_t begin = static_cast<uint32_t>(uses_.size());
-    if (uses.size() <= kScanned) {
-        for (const auto &use : uses) {
-            if (!use.object)
-                continue;
-            uint32_t at = begin;
-            while (at < uses_.size() && uses_.own(at).object != use.object)
-                ++at;
-            if (at == uses_.size())
-                uses_.push_back(use);
-            else
-                uses_.own(at).access |= use.access;
-        }
-    } else {
-        usePositions_.clear();
-        for (const auto &use : uses) {
-            if (!use.object)
-                continue;
-            const auto [position, inserted] = usePositions_.insert(use.object, static_cast<uint32_t>(uses_.size()));
-            if (inserted)
-                uses_.push_back(use);
-            else
-                uses_.own(*position).access |= use.access;
-        }
-    }
+    bool usedMap = false;
+    uint32_t unstamped = 0;
+    for (const auto &use : uses)
+        appendDedupedUse(use, begin, usedMap, unstamped);
+    if (uses_.size() == begin)
+        return 0;
     if (useSpans_.empty())
         useSpans_.push_back({});
     return append(useSpans_, {begin, static_cast<uint32_t>(uses_.size()) - begin});
@@ -129,6 +172,8 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         ++eligibilityGeneration_;
         ++resourceRevision_[0];
         ++resourceRevision_[1];
+        if (c.op == OpRender)
+            nextEncoderUseEpoch();
         for (auto &state : buffers)
             state.resetCurrent();
         for (auto &state : textures)
@@ -335,16 +380,19 @@ uint32_t SwitchMetalCommandPlan::drawUses(uint32_t base, void *indices, void *ar
 {
     if (!indices && !arguments)
         return base;
-    const auto key =
-        std::make_tuple(base, reinterpret_cast<uintptr_t>(indices), reinterpret_cast<uintptr_t>(arguments));
-    if (const uint32_t *found = drawUseSpans_.find(key))
-        return *found;
+    for (uint32_t i = 0, at = recentDrawUseAt_; i < kRecentDrawUses;
+         ++i, at = (at + kRecentDrawUses - 1) % kRecentDrawUses) {
+        const DrawUseKey &k = recentDrawUses_[at];
+        if (k.base == base && k.indices == indices && k.arguments == arguments)
+            return k.span;
+    }
     const UseSpan span = ownSpan(base);
     mergeUses_.assign(uses_.ownData() + span.begin, uses_.ownData() + span.begin + span.count);
     mergeUses_.push_back({indices, gm20b::ResourceUse::Read});
     mergeUses_.push_back({arguments, gm20b::ResourceUse::Read});
     const uint32_t result = saveUses(mergeUses_);
-    drawUseSpans_.insert(key, result);
+    recentDrawUseAt_ = (recentDrawUseAt_ + 1) % kRecentDrawUses;
+    recentDrawUses_[recentDrawUseAt_] = {base, indices, arguments, result};
     return result;
 }
 
@@ -362,11 +410,15 @@ void SwitchMetalCommandPlan::setRenderUses(uint32_t state, const std::vector<gm2
 }
 
 void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint32_t count, uint32_t instances,
-                                        uint32_t baseInstance, bool resolvesUses)
+                                        uint32_t baseInstance, bool resolvesUses, bool emptyUses)
 {
     const bool captured = savedRender_ != renderGeneration_;
-    const uint32_t stateIndex = captureRender(!resolvesUses);
-    const auto &stateRef = renderStates.own(stateIndex);
+    const uint32_t stateIndex = captureRender(!resolvesUses && !emptyUses);
+    auto &stateRef = renderStates.own(stateIndex);
+    if (emptyUses && !stateRef.usesFinal) {
+        stateRef.uses = 0;
+        stateRef.usesFinal = true;
+    }
     SwitchMetalPlanOperation operation;
     operation.op = OpDraw;
     operation.uses = stateRef.uses;
@@ -534,7 +586,7 @@ size_t SwitchMetalCommandPlan::storageBytes() const
            controls_.capacity() * sizeof(SwitchMetalPlanControl) + begins_.capacity() * sizeof(SwitchMetalPlanBegin) +
            events_.capacity() * sizeof(SwitchMetalPlanEvent) + uses_.capacity() * sizeof(gm20b::ResourceUse) +
            useSpans_.capacity() * sizeof(UseSpan) + rasterGroups_.capacity() * sizeof(SwitchMetalPlanRasterGroup) +
-           rangeStorageBytes() + drawUseSpans_.storageBytes() + kernelUseSpans_.storageBytes() +
+           rangeStorageBytes() + kernelUseSpans_.storageBytes() +
            (mergeUses_.capacity() + buildUses_.capacity() + recordUses_.capacity()) * sizeof(gm20b::ResourceUse);
 }
 
@@ -579,7 +631,14 @@ void SwitchMetalCommandPlan::clear()
     rangeCount_ = 0;
     rangeIndex_.clear();
     resourceFacts_.clear();
-    drawUseSpans_.clear();
+    if (!++factsEpoch_) {
+        std::fill(slotFactsEpoch_.begin(), slotFactsEpoch_.end(), 0u);
+        factsEpoch_ = 1;
+    }
+    nextUseStampEpoch();
+    nextEncoderUseEpoch();
+    recentDrawUses_.fill({});
+    recentDrawUseAt_ = 0;
     kernelUseSpans_.clear();
 }
 
@@ -599,14 +658,23 @@ void SwitchMetalCommandPlan::swapClean(SwitchMetalCommandPlan &other) noexcept
     ranges_.swap(other.ranges_);
     rangeIndex_.swap(other.rangeIndex_);
     resourceFacts_.swap(other.resourceFacts_);
+    slotFacts_.swap(other.slotFacts_);
+    slotFactsEpoch_.swap(other.slotFactsEpoch_);
+    std::swap(factsEpoch_, other.factsEpoch_);
     spanMarks_.swap(other.spanMarks_);
     std::swap(spanStamp_, other.spanStamp_);
-    mergedUses_.swap(other.mergedUses_);
+    useStamps_.swap(other.useStamps_);
+    std::swap(useStampEpoch_, other.useStampEpoch_);
+    encoderUseStamps_.swap(other.encoderUseStamps_);
+    std::swap(encoderUseEpoch_, other.encoderUseEpoch_);
+    if (!slotOf_)
+        slotOf_ = other.slotOf_;
+    else if (!other.slotOf_)
+        other.slotOf_ = slotOf_;
     mergedPipelines_.swap(other.mergedPipelines_);
     mergedVariants_.swap(other.mergedVariants_);
     mergedComputes_.swap(other.mergedComputes_);
     usePositions_.swap(other.usePositions_);
-    drawUseSpans_.swap(other.drawUseSpans_);
     kernelUseSpans_.swap(other.kernelUseSpans_);
     mergeUses_.swap(other.mergeUses_);
     buildUses_.swap(other.buildUses_);

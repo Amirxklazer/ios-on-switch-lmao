@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: MIT
 #include "TegraGM20BMetalPlan.h"
 
-void SwitchMetalCommandPlan::registerResource(void *object, SwitchMetalResourceFacts facts)
+void SwitchMetalCommandPlan::registerResource(void *object, SwitchMetalResourceFacts facts, uint32_t slot)
 {
-    if (object)
-        resourceFacts_.insert(object, facts);
+    if (!object)
+        return;
+    if (!slot && slotOf_)
+        slot = slotOf_(object);
+    if (slot) {
+        if (slot >= slotFacts_.size()) {
+            const size_t n = size_t(slot) + 64u;
+            slotFacts_.resize(n);
+            slotFactsEpoch_.resize(n, 0u);
+        }
+        slotFacts_[slot] = facts;
+        slotFactsEpoch_[slot] = factsEpoch_;
+        return;
+    }
+    resourceFacts_.insert(object, facts);
 }
 
 // An encoder's own range by its begin (what a reader of the tape asks for, which reads no list the writer extends); any
@@ -40,7 +53,7 @@ void SwitchMetalCommandPlan::classifyRange(Range &range)
     range.first = {};
     for (uint32_t i = 0; i < span.count; ++i) {
         const auto &use = uses_.own(span.begin + i);
-        const SwitchMetalResourceFacts *found = resourceFacts_.find(use.object);
+        const SwitchMetalResourceFacts *found = factsOf(use.object, use.slot);
         const SwitchMetalResourceFacts facts = found ? *found : SwitchMetalResourceFacts{};
         range.resources.push_back({use.object, facts, use.access});
         range.first[size_t(facts.kind) + 1]++;
@@ -69,7 +82,9 @@ void SwitchMetalCommandPlan::classifyRange(Range &range)
 size_t SwitchMetalCommandPlan::rangeStorageBytes() const
 {
     size_t bytes = resourceFacts_.storageBytes() + usePositions_.storageBytes() +
-                   spanMarks_.capacity() * sizeof(uint32_t) + mergedUses_.capacity() * sizeof(gm20b::ResourceUse) +
+                   slotFacts_.capacity() * sizeof(SwitchMetalResourceFacts) +
+                   slotFactsEpoch_.capacity() * sizeof(uint32_t) + useStamps_.capacity() * sizeof(UseStamp) +
+                   encoderUseStamps_.capacity() * sizeof(EncoderUseStamp) + spanMarks_.capacity() * sizeof(uint32_t) +
                    (mergedPipelines_.capacity() + mergedVariants_.capacity()) * sizeof(void *) +
                    mergedComputes_.capacity() * sizeof(size_t);
     for (const Range &range : ranges_)
@@ -107,7 +122,10 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
         std::fill(spanMarks_.begin(), spanMarks_.end(), 0);
         spanStamp_ = 1;
     }
-    mergedUses_.clear();
+    nextUseStampEpoch();
+    const uint32_t usesBegin = static_cast<uint32_t>(uses_.size());
+    bool usedMap = false;
+    uint32_t unstamped = 0;
     mergedPipelines_.clear();
     mergedVariants_.clear();
     mergedComputes_.clear();
@@ -131,7 +149,8 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
             return;
         spanMarks_[index] = spanStamp_;
         const UseSpan use = useSpans_.own(index);
-        mergedUses_.insert(mergedUses_.end(), uses_.ownData() + use.begin, uses_.ownData() + use.begin + use.count);
+        for (uint32_t i = 0; i < use.count; ++i)
+            appendDedupedUse(uses_.own(use.begin + i), usesBegin, usedMap, unstamped);
     };
     for (size_t at = from; at < end;) {
         const auto &operation = operations_.own(at);
@@ -160,7 +179,13 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
             mergedComputes_.push_back(at);
         ++at;
     }
-    const uint32_t uses = saveUses(mergedUses_);
+    uint32_t uses = 0;
+    if (uses_.size() > usesBegin) {
+        if (useSpans_.empty())
+            useSpans_.push_back({});
+        uses = static_cast<uint32_t>(useSpans_.size());
+        useSpans_.push_back({usesBegin, static_cast<uint32_t>(uses_.size()) - usesBegin});
+    }
     if (rangeCount_ == ranges_.size())
         ranges_.emplace_back();
     Range &range = ranges_[rangeCount_++];

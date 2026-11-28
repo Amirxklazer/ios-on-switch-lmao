@@ -43,9 +43,9 @@ void CommandBuffer::useStorage(uint64_t va, uint64_t bytes, bool write, bool hos
         if (useMember(first, length, write, hostWritten))
             return;
         SWITCH_METAL_ENCODE_COUNT(UseAdds);
-        surfaces_.addAddress(first, length, write,
-                             (hostWritten ? TegraGM20BSurfaceHostWritten : 0u) |
-                                 (length <= UINT32_MAX ? uint32_t(TegraGM20BSurfaceRange) : 0u));
+        scratch_->surfaces.addAddress(first, length, write,
+                                      (hostWritten ? TegraGM20BSurfaceHostWritten : 0u) |
+                                          (length <= UINT32_MAX ? uint32_t(TegraGM20BSurfaceRange) : 0u));
     };
     if (!arena || arena->rest.empty()) {
         name(va, bytes);
@@ -86,7 +86,7 @@ void CommandBuffer::nameHeaps(std::unique_lock<gm20b::Mutex> &l)
                 return;
             }
             SWITCH_METAL_ENCODE_COUNT(UseAdds);
-            surfaces_.addAccess(bo.handle, access | written);
+            scratch_->surfaces.addAccess(bo.handle, access | written);
         };
         if (heap->arena() < d.arenas_.size()) {
             d.waitArena(l, heap->arena());
@@ -108,9 +108,9 @@ void CommandBuffer::nameHeaps(std::unique_lock<gm20b::Mutex> &l)
                 volatileWrites_ |= m.hostVisible && m.gpuVolatile;
             }
             if (!useMember(m.va, m.bytes, write, memberDirty))
-                surfaces_.addAddress(m.va, m.bytes, write,
-                                     (memberDirty ? uint32_t(TegraGM20BSurfaceHostWritten) : 0u) |
-                                         (m.bytes <= UINT32_MAX ? uint32_t(TegraGM20BSurfaceRange) : 0u));
+                scratch_->surfaces.addAddress(m.va, m.bytes, write,
+                                              (memberDirty ? uint32_t(TegraGM20BSurfaceHostWritten) : 0u) |
+                                                  (m.bytes <= UINT32_MAX ? uint32_t(TegraGM20BSurfaceRange) : 0u));
         });
     }
 }
@@ -123,7 +123,8 @@ void CommandBuffer::useAddress(uint64_t va, uint64_t bytes, bool write)
         passBufferWrites_ = true;
     if (va && dev_->k_.exactJobs() && !useMember(va, bytes ? bytes : 1, write, false)) {
         SWITCH_METAL_ENCODE_COUNT(UseAdds);
-        surfaces_.addAddress(va, bytes ? bytes : 1, write, bytes && bytes <= UINT32_MAX ? TegraGM20BSurfaceRange : 0u);
+        scratch_->surfaces.addAddress(va, bytes ? bytes : 1, write,
+                                      bytes && bytes <= UINT32_MAX ? TegraGM20BSurfaceRange : 0u);
     }
 }
 
@@ -184,7 +185,7 @@ void CommandBuffer::use(const Buffer &buffer, bool write, bool noted)
     publication_.wrote(write && buffer.hostVisible);
     // ahead of the memo too: a buffer named written by a draw that writes nothing is written by a later one
     if (write && noted) {
-        bufferWrites_.note(buffer.va, buffer.length);
+        scratch_->bufferWrites.note(buffer.va, buffer.length);
         if (inRender_)
             passBufferWrites_ = true;
     }
@@ -224,9 +225,9 @@ void CommandBuffer::use(const Buffer &buffer, bool write, bool noted)
     const bool ranged = dev_->k_.exactJobs() && buffer.length && buffer.length <= UINT32_MAX;
     if (!ranged || !importContains(buffer.import, buffer.va, buffer.length)) {
         if (buffer.import)
-            surfaces_.addAccess(buffer.import->bo.handle,
-                                (write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead)) |
-                                    (hostWritten ? uint32_t(TegraGM20BSurfaceHostWritten) : 0u));
+            scratch_->surfaces.addAccess(buffer.import->bo.handle,
+                                         (write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead)) |
+                                             (hostWritten ? uint32_t(TegraGM20BSurfaceHostWritten) : 0u));
     }
     useStorage(buffer.va, buffer.length, write, hostWritten, buffer.span.storage);
 }
@@ -238,9 +239,9 @@ void CommandBuffer::use(const Texture &texture, bool write)
     if (write) {
         publication_.wrote(range.hostVisible || (texture.import && !texture.import->id) || texture.callerPages);
         if (!namingResources_)
-            zcullPlanes_.wrote(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+            scratch_->zcullPlanes.wrote(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
         if (range.va || texture.va)
-            textureWrites_.note(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+            scratch_->textureWrites.note(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
     }
     if (named_.named(&texture, texture.va, range.bytes, texture.import, write)) {
         noteArenaKind(range.arena);
@@ -294,9 +295,9 @@ void CommandBuffer::use(const Texture &texture, bool write)
     const bool ranged = dev_->k_.exactJobs() && storage.bytes && storage.bytes <= UINT32_MAX;
     if (!ranged || !importContains(view->import, storage.va, storage.bytes)) {
         if (view->import)
-            surfaces_.addAccess(view->import->bo.handle,
-                                (write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead)) |
-                                    (hostWritten ? uint32_t(TegraGM20BSurfaceHostWritten) : 0u));
+            scratch_->surfaces.addAccess(view->import->bo.handle,
+                                         (write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead)) |
+                                             (hostWritten ? uint32_t(TegraGM20BSurfaceHostWritten) : 0u));
     }
     // a write into a copied no-copy texture goes on to its caller's pages (TegraGM20BMetalEncodeBlit.mm copyToCallerPages)
     externalWrites_ |= (cachedHost || texture.callerPages || view->nativeGeneration != 0) && write;

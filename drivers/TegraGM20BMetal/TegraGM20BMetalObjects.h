@@ -43,13 +43,6 @@ struct ComputeState;
 
 @class SwitchMetalDevice, SwitchMetalCommandBuffer, SwitchMetalCounterSampleBuffer, SwitchMetalRenderEncoder;
 struct SurfaceWriteCount;
-struct SwitchMetalPassCache;
-
-struct SwitchMetalPassCacheDelete {
-    void operator()(SwitchMetalPassCache *cache) const;
-};
-
-using SwitchMetalPassCachePtr = std::unique_ptr<SwitchMetalPassCache, SwitchMetalPassCacheDelete>;
 
 // ---- the common base: the selectors this facade does not answer itself ----
 inline uint64_t gm20bNewIdentity()
@@ -65,10 +58,55 @@ inline uint64_t gm20bNewIdentity()
     __unsafe_unretained id _device;
     // a texture's or buffer's number, never another object's in this process (gm20bNewIdentity); 0 otherwise
     uint64_t _identity;
+    std::atomic<uint32_t> _stampSlot;
     NSString *_label;
 }
 @property (nonatomic, copy) NSString *label;
 @end
+
+extern Class gSwitchMetalBufferClass;
+extern Class gSwitchMetalTextureClass;
+extern Class gSwitchMetalNoCopyTextureClass;
+extern Class gSwitchMetalSamplerClass;
+extern Class gSwitchMetalPipelineClass;
+extern Class gSwitchMetalDepthStencilClass;
+extern Class gSwitchMetalHeapClass;
+extern Class gSwitchMetalComputeStateClass;
+
+uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object);
+void gm20bReleaseStampSlot(uint32_t slot);
+
+static inline void *gm20bAsStampedObjectPtr(__unsafe_unretained id object)
+{
+    if (!object)
+        return nullptr;
+    Class cls = object_getClass(object);
+    if (cls == gSwitchMetalTextureClass || cls == gSwitchMetalBufferClass || cls == gSwitchMetalSamplerClass ||
+        cls == gSwitchMetalPipelineClass || cls == gSwitchMetalDepthStencilClass || cls == gSwitchMetalHeapClass ||
+        cls == gSwitchMetalNoCopyTextureClass || cls == gSwitchMetalComputeStateClass)
+        return (__bridge void *)object;
+    return nullptr;
+}
+
+#define gm20bAsStampedObject(object) ((__bridge SwitchMetalObject *)gm20bAsStampedObjectPtr((object)))
+
+static inline uint32_t gm20bStampSlot(__unsafe_unretained id object)
+{
+    __unsafe_unretained SwitchMetalObject *stamped = gm20bAsStampedObject(object);
+    return stamped ? stamped->_stampSlot.load(std::memory_order_relaxed) : 0u;
+}
+
+static inline uint32_t gm20bEnsureStampSlot(__unsafe_unretained SwitchMetalObject *object)
+{
+    if (const uint32_t slot = object->_stampSlot.load(std::memory_order_acquire))
+        return slot;
+    return gm20bAssignStampSlot(object);
+}
+
+inline uint32_t gm20bPlanSlotOf(void *object)
+{
+    return gm20bStampSlot((__bridge id)object);
+}
 
 @interface SwitchMetalDevice : NSObject  // the methods the device class gets (metal_device_open); no state of its own
 - (void)gm20bCommit:(SwitchMetalCommandBuffer *)cb;
@@ -323,6 +361,8 @@ struct SwitchMetalClampedSampler {
     // the submit worker's: the kernel's bound on the writer promises of a command buffer held behind its held head
     gm20b::EventDeadline::Time _heldBound;
     uint32_t _unscheduled;
+    std::atomic<uint32_t> _queuedOnSubmit;
+    std::atomic<bool> _directActive;
     uint32_t _gpuPriority, _backgroundGpuPriority;  // what it asked for (TegraGM20BMetalQueuePriority.mm)
     // addResidencySet:'s sets, which every command buffer of it uses, under _residencyLock
     NSMutableArray *_residencySets;
@@ -629,8 +669,6 @@ struct SwitchMetalRenderSlots {
     std::set<SwitchMetalTexture *> _xrStandIns;
     SwitchMetalCommandPlan _plan;
     bool _recordingReturned;
-    SwitchMetalPassCachePtr _passCache;
-    std::vector<uint8_t> _passKey;
     SwitchMetalRenderSlots _renderSlots;
     SwitchMetalRenderEncoder *_recycledRenderEncoder;
     gm20b::GrowList<SwitchMetalPass> _passes;  // OpRender's (Cmd::x)
@@ -647,7 +685,9 @@ struct SwitchMetalRenderSlots {
     gm20b::GrowList<uint8_t> _shadow;
     gm20b::GrowList<uint64_t> _extra;
     std::vector<id> _owners;
-    gm20b::PointerMap<bool> _ownerKeys;  // everything the tape names, retained until completion
+    std::vector<uint32_t> _ownerStamps;
+    uint32_t _ownerEpoch;
+    gm20b::PointerMap<bool> _ownerKeys;  // fallback for non-stamped objects, retained until completion
     NSMutableArray *_scheduledHandlers, *_completedHandlers;
     std::atomic<bool>
         _handlersQueued;  // scheduled handlers went to its queue's _handlerExec: its completed ones go behind them
@@ -698,8 +738,12 @@ struct SwitchMetalRenderSlots {
     // (gm20bPipelineSplit). `_aheadStopped`: the reasons that stopped it, the recording's and the worker's.
     std::atomic<uint32_t> _aheadStop, _aheadStopped;
     size_t _endedAt;
+    uint64_t _recordStartTicks;
     uint32_t _handedCommands;
     bool _handedOnce;  // the worker was handed it (its one SwitchMetalScheduleChange::Encoded)
+    bool _directIneligible;
+    bool _queuedCounted;
+    bool _uncommittedCounted;
     // the worker's (the caller reads it): it gave up encoding this one ahead; and how many of its encoders it encoded so
     // (of how many)
     std::atomic<bool> _pipelineDeclined;
@@ -894,10 +938,8 @@ uint64_t nextTraceId();
     uint8_t _turn;         // its turned attachments' rotation (rotation.h; 0: none)
     uint32_t _passAt;      // its pass's SwitchMetalPass (the command buffer's _passes)
     gm20b::DepthStencilDesc _ds;
-    __unsafe_unretained MTLRenderPassDescriptor *_pass;  // retained by _cb->_owners
-    bool _passShared;  // _pass is the recording bank's immutable copy (TegraGM20BMetalPassCache.h)
-    bool _hasForms;    // non-default variant state was prepared on this encoder
-    size_t _renderAt;  // its OpRender in the command buffer's plan
+    bool _hasForms;                                 // non-default variant state was prepared on this encoder
+    size_t _renderAt;                               // its OpRender in the command buffer's plan
     __unsafe_unretained id<MTLBuffer> _visibility;  // its pass's visibility result buffer (the command buffer holds it)
     bool _visibilityAccumulate;
     bool _drew;  // a draw recorded
@@ -947,17 +989,35 @@ static inline bool gm20bIsClass(__unsafe_unretained id object, Class expected)
     return object_getClass(object) == expected || [object isKindOfClass:expected];
 }
 
-static inline void gm20bRetain(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsafe_unretained id object)
+static inline void gm20bRetainObject(__unsafe_unretained SwitchMetalCommandBuffer *cb,
+                                     __unsafe_unretained SwitchMetalObject *object)
 {
-    if (!object || cb->_ownerKeys.find((__bridge void *)object))
+    if (!object)
+        return;
+    const uint32_t slot = object->_stampSlot.load(std::memory_order_relaxed);
+    if (slot && slot < cb->_ownerStamps.size() && cb->_ownerStamps[slot] == cb->_ownerEpoch)
         return;
     [cb retain:object];
 }
 
+static inline void gm20bRetain(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsafe_unretained id object)
+{
+    if (!object)
+        return;
+    if (__unsafe_unretained SwitchMetalObject *stamped = gm20bAsStampedObject(object)) {
+        const uint32_t slot = stamped->_stampSlot.load(std::memory_order_relaxed);
+        if (slot && slot < cb->_ownerStamps.size() && cb->_ownerStamps[slot] == cb->_ownerEpoch)
+            return;
+    } else if (cb->_ownerKeys.find((__bridge void *)object)) {
+        return;
+    }
+    [cb retain:object];
+}
+
 void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t start,
-                     uint32_t count, uint32_t instances, uint32_t base, const gm20b::Pipeline *native);
-void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb,
-                          __unsafe_unretained MTLRenderPassDescriptor *pass, uint32_t passAt);
+                     uint32_t count, uint32_t instances, uint32_t base, const gm20b::Pipeline *native,
+                     bool hasResources = true);
+void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint32_t passAt);
 void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb);
 
 static inline void setBinding(__unsafe_unretained SwitchMetalCommandBuffer *cb, Op op, int stage, NSUInteger index,
@@ -993,9 +1053,6 @@ id<MTLSamplerState> clampedSampler(id<MTLSamplerState> s, float lodMin, float lo
 // (TegraGM20BMetalRenderEncoder.mm) NO: a draw Apple's driver draws nothing defined for, which is skipped (client_errors.h)
 - (BOOL)checkDraw __attribute__((objc_direct));
 @end
-
-// TegraGM20BMetalEncoder.mm: the encoder's own copy of its pass, where it shares the thread's, before it changes it
-void gm20bOwnPass(SwitchMetalRenderEncoder *e);
 
 // A texture or sampler bound at slot `index` of stage `stage` (1 vertex, 2 fragment), as its setter binds it
 // (TegraGM20BMetalBindings.mm)

@@ -194,7 +194,8 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
             return whole(SplitWhole::Unbound);
         // the prologue's constant buffer of it (launchSplit): its first kMaxCbufBytes at most
         const uint64_t checkBytes = std::min<uint64_t>(b.size ? b.size : kMaxCbufBytes, kMaxCbufBytes);
-        if (b.buffer && (cb_->bufferWrites_.meets(b.va, checkBytes) || cb_->textureWrites_.meets(b.va, checkBytes)))
+        if (b.buffer && (cb_->scratch_->bufferWrites.meets(b.va, checkBytes) ||
+                         cb_->scratch_->textureWrites.meets(b.va, checkBytes)))
             return whole(SplitWhole::Written);
         if (pl->storageBits) {
             for (uint32_t c = 0; c < pass_.count && c < 8; c++) {
@@ -240,7 +241,7 @@ void RenderEncoder::launchSplit(Push &p, const Pipeline &twin, const uint32_t *s
     std::copy(std::begin(l.cbuf), std::end(l.cbuf), inputs.buffers.begin());
     std::copy(std::begin(l.cbufBytes), std::end(l.cbufBytes), inputs.bytes.begin());
     // splitTwin already excludes GPU-written inputs; push words and bindings are CPU-cached snapshots.
-    uint64_t frontier = cb_->splitReuse_.find(inputs);
+    uint64_t frontier = cb_->scratch_->splitReuse.find(inputs);
     if (!frontier) {
         d.alloc(d.upload_, cbufBindBytes(s.rec.frontierBytes), kCbufUnit, frontier);
         if (s.rec.batchVersion == 1) {
@@ -260,7 +261,7 @@ void RenderEncoder::launchSplit(Push &p, const Pipeline &twin, const uint32_t *s
         }
         cb_->useAddress(d.upload_.bo.va, d.upload_.bo.bytes, true);
         cb_->splits_.push_back(l);
-        cb_->splitReuse_.remember(inputs, frontier);
+        cb_->scratch_->splitReuse.remember(inputs, frontier);
         SWITCH_METAL_DIAGNOSTIC(d.stats.uploadBytes += s.rec.frontierBytes);
     }
     p.inc(CB_SELECTOR_A, {cbufBindBytes(s.rec.frontierBytes), uint32_t(frontier >> 32), uint32_t(frontier)});
@@ -315,17 +316,18 @@ void CommandBuffer::launchPrologues()
         return;
     SWITCH_METAL_ENCODE_SPAN(Prologues);
     Device &d = *dev_;
-    splitBatches_.clear(splits_.size());
+    SplitBatchPlanner &splitBatches = scratch_->splitBatches;
+    splitBatches.clear(splits_.size());
     uint32_t scalars = 0;
     for (uint32_t i = 0; i < splits_.size(); ++i) {
         const SplitState &split = *splits_[i].split;
         if (split.rec.batchVersion == 1)
-            splitBatches_.append({split.prologue, split.prologueData, split.prologueDataBytes, split.rec.batchThreads},
-                                 i);
+            splitBatches.append({split.prologue, split.prologueData, split.prologueDataBytes, split.rec.batchThreads},
+                                i);
         else
             ++scalars;
     }
-    const uint32_t launches = scalars + uint32_t(splitBatches_.runs().size());
+    const uint32_t launches = scalars + uint32_t(splitBatches.runs().size());
     const uint32_t words = 16 + 4 * launches;
     uint64_t va = 0;
     uint32_t *start = reinterpret_cast<uint32_t *>(d.alloc(d.push_, words * 4, 4, va));
@@ -354,13 +356,13 @@ void CommandBuffer::launchPrologues()
     for (const SplitLaunch &l : splits_)
         if (!l.split->rec.batchVersion)
             launch(*l.split, l.cbuf, l.cbufBytes, 1);
-    for (const auto &run : splitBatches_.runs()) {
+    for (const auto &run : splitBatches.runs()) {
         const SplitState &split = *splits_[run.first].split;
         uint64_t tableVa = 0;
         const uint32_t tableBytes = run.count * sizeof(SplitBatchRecord);
         uint8_t *table = d.alloc(d.upload_, tableBytes, 256, tableVa);
         uint32_t row = 0;
-        for (uint32_t i = run.first; i != SplitBatchPlanner::kEnd; i = splitBatches_.next(i))
+        for (uint32_t i = run.first; i != SplitBatchPlanner::kEnd; i = splitBatches.next(i))
             memcpy(table + sizeof(SplitBatchRecord) * row++, &splitRecords_[splits_[i].batchRecord],
                    sizeof(SplitBatchRecord));
         uint64_t cbuf[8] = {};

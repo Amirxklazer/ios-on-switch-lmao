@@ -182,7 +182,7 @@ void BlitEncoder::copyBufferTexels(uint64_t va, uint32_t pitch, const Texture &t
     if (t.samples > 1 && !t.zeta)
         return copyBufferSamples(va, pitch, t, x, y, w, h, toTexture);
     if (!toTexture)
-        cb_->bufferWrites_.note(va, uint64_t(pitch) * h + uint64_t(w) * 16);
+        cb_->scratch_->bufferWrites.note(va, uint64_t(pitch) * h + uint64_t(w) * 16);
     cb_->use(t, toTexture);
     room(48);
     const CopySide rows{va, pitch}, texels = sideOf(t, x, y, z);
@@ -239,7 +239,7 @@ void BlitEncoder::copyBufferSamples(uint64_t va, uint32_t pitch, const Texture &
     grid.samples = 1;
     const uint32_t bpp = t.bpp, pair = 2 * bpp;
     if (!toTexture)
-        cb_->bufferWrites_.note(va, uint64_t(pitch) * (h - 1) + uint64_t(w) * (bpp << (gx + gy)));
+        cb_->scratch_->bufferWrites.note(va, uint64_t(pitch) * (h - 1) + uint64_t(w) * (bpp << (gx + gy)));
     cb_->use(t, toTexture);
     room(48);
     const CopySide rows{va, pitch}, texels = sideOf(grid, x << gx, y << gy, 0);

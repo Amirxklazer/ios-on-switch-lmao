@@ -62,16 +62,6 @@ host_test(
 )
 
 host_test(
-    name = "use_memo_test",
-    srcs = [
-        "use_memo_test.cpp",
-        "//drivers/TegraGM20BMetal:use_memo.h",
-    ],
-    cxx_std = "c++17",
-    gtest_main = False,
-)
-
-host_test(
     name = "limits_fill_test",
     srcs = [
         "limits_fill_test.cpp",

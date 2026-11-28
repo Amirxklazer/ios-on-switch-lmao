@@ -156,6 +156,7 @@ pub struct NmbDirectDraw {
     pub amplification_count_word: u32,
     pub amplification_layer_word: u32,
     pub amplification_viewport_word: u32,
+    pub amplification_instanced: u32,
     pub array_length_word: u32,
     pub viewport_count_word: u32,
     pub pulled_attributes: u32,

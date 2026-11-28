@@ -18,8 +18,11 @@ void RenderEncoder::setBytes(int stage, uint32_t slot, const void *bytes, uint32
     uint64_t va;
     const uint32_t chunk = (length + kUboChunk - 1) & ~(kUboChunk - 1);
     uint8_t *m = dev_->alloc(dev_->upload_, chunk ? chunk : kUboChunk, kUboChunk, va);
-    memcpy(m, bytes, length);
-    memset(m + length, 0, (chunk ? chunk : kUboChunk) - length);
+    if (length)
+        memcpy(m, bytes, length);
+    const uint32_t aligned = length ? (length + 15u) & ~15u : 16u;
+    if (aligned > length)
+        memset(m + length, 0, aligned - length);
     bufs_[stage - 1][slot] = {va, nullptr, 0, m, dev_->upload_.bo.va, length, true};
     bufferMoved(stage, slot);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.uploadBytes += chunk);

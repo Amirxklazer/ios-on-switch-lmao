@@ -151,8 +151,10 @@ typedef struct NmbDirectDraw {
     // amplification), the push words + 1 of m2v's AmplificationId and AmplificationCount (0: none)
     uint32_t amplificationMax, amplificationIdWord, amplificationCountWord;
     // and of its AmplificationLayerOffset and AmplificationViewportOffset (it is compiled for a layered pass whose
-    // mappings offset the viewport), which each amplification writes
+    // mappings offset the viewport), which each amplification writes; amplificationInstanced is 1 when the shader
+    // derives amplification_id from InstanceIndex and reads uvec2 offset arrays in a single instanced draw
     uint32_t amplificationLayerWord, amplificationViewportWord;
+    uint32_t amplificationInstanced;
     // push words + 1 of m2v's RenderTargetArrayLength (a vertex function that chooses its slice: compiled for a layered
     // pass; 0xFF where the translation has no layered form of the state, compiled for one layer) and ViewportCount (one
     // that chooses its viewport), which each draw writes

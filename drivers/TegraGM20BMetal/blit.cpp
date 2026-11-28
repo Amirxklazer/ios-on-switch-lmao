@@ -22,7 +22,7 @@ LoopStream BlitEncoder::stream()
 
 BlitEncoder *CommandBuffer::blit()
 {
-    BlitEncoder &e = blit_;
+    BlitEncoder &e = scratch_->blit;
     e = BlitEncoder();
     heldSegment_.lose();
     e.cb_ = this;
@@ -146,7 +146,7 @@ void BlitEncoder::room(uint32_t words)
 
 void BlitEncoder::copyBytes(uint64_t src, uint64_t dst, uint64_t bytes)
 {
-    cb_->bufferWrites_.note(dst, bytes);
+    cb_->scratch_->bufferWrites.note(dst, bytes);
     for (uint64_t done = 0; done < bytes;) {
         room();
         const uint32_t n = uint32_t(std::min<uint64_t>(bytes - done, 1u << 17));
@@ -182,7 +182,7 @@ void BlitEncoder::fillRun(uint64_t at, uint32_t width, uint32_t height, [[maybe_
 
 void BlitEncoder::fillWords(uint64_t dst, uint64_t bytes, uint32_t word)
 {
-    cb_->bufferWrites_.note(dst, bytes);
+    cb_->scratch_->bufferWrites.note(dst, bytes);
     if (bytes < 4)
         return;
     room();
@@ -203,7 +203,7 @@ void BlitEncoder::fillWords(uint64_t dst, uint64_t bytes, uint32_t word)
 
 void BlitEncoder::fillBytes(uint64_t dst, uint64_t bytes, uint8_t value)
 {
-    cb_->bufferWrites_.note(dst, bytes);
+    cb_->scratch_->bufferWrites.note(dst, bytes);
     auto bytesOf = [&](uint64_t at, uint64_t n) {
         if (!n)
             return;
@@ -224,7 +224,7 @@ void BlitEncoder::fillBytes(uint64_t dst, uint64_t bytes, uint8_t value)
 void BlitEncoder::copyRect(uint64_t src, uint32_t srcPitch, uint64_t dst, uint32_t dstPitch, uint32_t width,
                            uint32_t lines, uint32_t bpp)
 {
-    cb_->bufferWrites_.note(dst, rowStorageBytes(dstPitch, width, lines, bpp));
+    cb_->scratch_->bufferWrites.note(dst, rowStorageBytes(dstPitch, width, lines, bpp));
     if (!width || !lines || !bpp)
         return;
     copyElements({src, srcPitch}, {dst, dstPitch}, width, lines, texelRemap(bpp), bpp);

@@ -512,6 +512,8 @@ TEST_F(CompilerStages, AnAmplifiedFetchStateTakesTheStorageForm)
             EXPECT_EQ(record.pipeline.storageMask, 1u) << colours << " tests=" << tests;
             EXPECT_EQ(record.pipeline.storageTests, tests) << colours;
             EXPECT_EQ(record.pipeline.amplificationMax, 2u) << colours << " tests=" << tests;
+            EXPECT_EQ(record.pipeline.flags & gm20b::PipelineAmplificationInstanced, 0u)
+                << colours << " tests=" << tests;
             EXPECT_TRUE(gm20b::layeredRecord(uint8_t(record.pipeline.arrayLengthWord)))
                 << colours << " tests=" << tests;
         }
@@ -535,6 +537,21 @@ TEST_F(CompilerStages, AMultisampledAmplifiedFetchStateReadsItsInputAttachment)
         EXPECT_TRUE(record.pipeline.flags & gm20b::PipelineFetches) << head;
         EXPECT_EQ(record.pipeline.storageMask, 0u) << head;
         EXPECT_EQ(record.pipeline.amplificationMax, 2u) << head;
+        EXPECT_EQ(record.pipeline.flags & gm20b::PipelineAmplificationInstanced, 0u) << head;
         EXPECT_TRUE(gm20b::layeredRecord(uint8_t(record.pipeline.arrayLengthWord))) << head;
     }
+}
+
+TEST_F(CompilerStages, ANonFetchingAmplifiedStateCompilesInstanced)
+{
+    nmb_keep_translations(0);
+    Compiler compiler(false);
+    const Made made = compiler.render(state("samples=1 topo=3 ds=0/0 amp=2", "c0=70:15:0:1:0:0:1:0:0"));
+    ASSERT_EQ(made.result, TegraGM20BCompileMade) << made.why;
+    gm20b::RuntimeRecord record;
+    std::string refusal;
+    ASSERT_EQ(gm20b::decodeEntry(made.entry, made.key, record, refusal), gm20b::RecordCache::Found::Record) << refusal;
+    EXPECT_NE(record.pipeline.flags & gm20b::PipelineAmplificationInstanced, 0u);
+    EXPECT_EQ(record.pipeline.amplificationMax, 2u);
+    EXPECT_EQ(record.pipeline.amplificationIdWord, 0u);
 }

@@ -326,6 +326,8 @@ def pipeline_bytes(
         flags |= 32
     if rec.get('turn_refused'):
         flags |= 64  # PipelineTurnRefused
+    if rec.get('amplification_instanced'):
+        flags |= 128  # PipelineAmplificationInstanced
     if rec.get('raster_ordered'):
         flags |= 256  # PipelineRasterOrdered
     entry_count = len(rec['entries'])

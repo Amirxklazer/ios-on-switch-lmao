@@ -194,7 +194,7 @@ bool ComputeEncoder::executeSlots(const IcbExecute &x, const char **why)
         *why = "indirect command buffer bind slots outside its memory";
         return false;
     }
-    cb_.bufferWrites_.anything();
+    cb_.scratch_->bufferWrites.anything();
     cb_.use(*x.slots, false);
     if (serial_ && dispatched_)
         barrier();

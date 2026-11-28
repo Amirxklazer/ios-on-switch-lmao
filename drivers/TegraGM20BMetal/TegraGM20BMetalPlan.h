@@ -183,10 +183,28 @@ class SwitchMetalCommandPlan {
     // prepares more
     gm20b::GrowList<const Range *> rangeIndex_;
     gm20b::PointerMap<SwitchMetalResourceFacts> resourceFacts_;
+    std::vector<SwitchMetalResourceFacts> slotFacts_;
+    std::vector<uint32_t> slotFactsEpoch_;
+    uint32_t factsEpoch_ = 1;
     // prepareRange's and saveUses' working lists, kept from one call to the next
     std::vector<uint32_t> spanMarks_;
     uint32_t spanStamp_ = 0;
-    std::vector<gm20b::ResourceUse> mergedUses_;
+
+    struct UseStamp {
+        uint32_t epoch = 0;
+        uint32_t index = 0;
+    };
+
+    struct EncoderUseStamp {
+        uint32_t epoch = 0;
+        uint8_t access = 0;
+    };
+
+    std::vector<UseStamp> useStamps_;
+    uint32_t useStampEpoch_ = 1;
+    std::vector<EncoderUseStamp> encoderUseStamps_;
+    uint32_t encoderUseEpoch_ = 1;
+    uint32_t (*slotOf_)(void *) = nullptr;
     std::vector<void *> mergedPipelines_, mergedVariants_;
     std::vector<size_t> mergedComputes_;
     gm20b::PointerMap<uint32_t> usePositions_;
@@ -206,7 +224,20 @@ class SwitchMetalCommandPlan {
     const Range &rangeAt(size_t from, size_t to) const;
     void classifyRange(Range &range);
     size_t rangeStorageBytes() const;
-    gm20b::StampMap<std::tuple<uint32_t, uintptr_t, uintptr_t>, uint32_t, gm20b::WordsHash> drawUseSpans_;
+    void appendDedupedUse(gm20b::ResourceUse use, uint32_t begin, bool &usedMap, uint32_t &unstamped);
+    void nextUseStampEpoch();
+    void nextEncoderUseEpoch();
+
+    struct DrawUseKey {
+        uint32_t base = gm20b::kNoSnapshot;
+        void *indices = nullptr;
+        void *arguments = nullptr;
+        uint32_t span = 0;
+    };
+
+    static constexpr uint32_t kRecentDrawUses = 4;
+    std::array<DrawUseKey, kRecentDrawUses> recentDrawUses_{};
+    uint32_t recentDrawUseAt_ = 0;
     using ResourceKey = std::pair<uint64_t, uintptr_t>;
     gm20b::StampMap<ResourceKey, uint32_t, gm20b::WordsHash> kernelUseSpans_;
     // the use lists merged or built before saveUses takes them, and the recording's own (recordUses), kept from one
@@ -248,7 +279,7 @@ public:
     // bound resource are not listed
     bool record(const Cmd &c, const uint64_t *extra, size_t extraWords = 0, bool resolvesUses = false);
     void recordDraw(uint8_t primitive, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance,
-                    bool resolvesUses);
+                    bool resolvesUses, bool emptyUses = false);
 
     // A binding or raster command (record's setters, one that takes no operation), as record takes it
     void bind(const Cmd &c, const uint64_t *extra)
@@ -294,6 +325,16 @@ public:
         }
     }
 
+    void setSlotLookup(uint32_t (*lookup)(void *))
+    {
+        slotOf_ = lookup;
+    }
+
+    bool inRenderEncoder() const
+    {
+        return encoder_ == OpRender;
+    }
+
     void recordRenderBegin(void *descriptor, uint32_t pass)
     {
         if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None)
@@ -304,6 +345,7 @@ public:
         ++eligibilityGeneration_;
         ++resourceRevision_[0];
         ++resourceRevision_[1];
+        nextEncoderUseEpoch();
         for (auto &state : buffers)
             state.resetCurrent();
         for (auto &state : textures)
@@ -404,6 +446,83 @@ public:
             *found = saveUses(buildUses_);
         }
         operation.uses = *found;
+    }
+
+    // O(1) encoder-scoped draw use stamping: skips resources already recorded in this render encoder with superset
+    // access, emitting only new or upgraded entries directly into `uses_`.
+    template <typename Emit> void resolveRenderDrawUses(uint32_t state, Emit emit)
+    {
+        const uint32_t begin = static_cast<uint32_t>(uses_.size());
+        const auto add = [&](void *object, uint8_t access, uint32_t slot) {
+            if (!object)
+                return;
+            if (!slot && slotOf_)
+                slot = slotOf_(object);
+            if (slot) {
+                if (slot >= encoderUseStamps_.size())
+                    encoderUseStamps_.resize(size_t(slot) + 64u);
+                EncoderUseStamp &stamp = encoderUseStamps_[slot];
+                if (stamp.epoch == encoderUseEpoch_) {
+                    if ((stamp.access & access) == access)
+                        return;
+                    stamp.access |= access;
+                } else {
+                    stamp = {encoderUseEpoch_, access};
+                }
+            }
+            uses_.push_back({object, access, slot});
+        };
+        if (const uint32_t existing = operations_.back().uses) {
+            const UseSpan old = ownSpan(existing);
+            for (uint32_t i = 0; i < old.count; ++i) {
+                const auto u = uses_.own(old.begin + i);
+                add(u.object, u.access, u.slot);
+            }
+        }
+        emit(add);
+        const SwitchMetalPlanDraw &last = draws_.own(operations_.back().payload);
+        if (last.indices)
+            add(last.indices, gm20b::ResourceUse::Read, 0u);
+        if (last.arguments)
+            add(last.arguments, gm20b::ResourceUse::Read, 0u);
+        uint32_t span = 0;
+        if (uses_.size() > begin) {
+            if (useSpans_.empty())
+                useSpans_.push_back({});
+            span = static_cast<uint32_t>(useSpans_.size());
+            useSpans_.push_back({begin, static_cast<uint32_t>(uses_.size()) - begin});
+        }
+        auto &ref = renderStates.own(state);
+        const bool wasUnfinal = !ref.usesFinal;
+        ref.uses = span;
+        ref.usesFinal = true;
+        if (wasUnfinal && encoder_ == OpRender) {
+            auto &enc = begins_.own(operations_.own(encoderBegin_).payload);
+            if (enc.unfinalDraws)
+                --enc.unfinalDraws;
+        }
+        operations_.back().uses = span;
+    }
+
+    void stampRenderPassUses(size_t at, const std::vector<gm20b::ResourceUse> &uses)
+    {
+        if (uses.empty())
+            return;
+        for (const auto &use : uses) {
+            if (!use.object)
+                continue;
+            const uint32_t slot = use.slot ? use.slot : (slotOf_ ? slotOf_(use.object) : 0u);
+            if (!slot)
+                continue;
+            if (slot >= encoderUseStamps_.size())
+                encoderUseStamps_.resize(size_t(slot) + 64u);
+            EncoderUseStamp &stamp = encoderUseStamps_[slot];
+            if (stamp.epoch == encoderUseEpoch_)
+                stamp.access |= use.access;
+            else
+                stamp = {encoderUseEpoch_, use.access};
+        }
+        addUses(at, uses);
     }
 
     // `build` fills the list it is handed with the draw's uses, where the pipeline and resource revision are new
@@ -556,15 +675,17 @@ public:
 
     Cmd legacy(size_t at) const;
 
-    void setDescriptor(size_t at, void *descriptor)
-    {
-        begins_[operations_[at].payload].descriptor = descriptor;
-    }
+    void registerResource(void *object, SwitchMetalResourceFacts facts, uint32_t slot = 0);
 
-    void registerResource(void *object, SwitchMetalResourceFacts facts);
-
-    const SwitchMetalResourceFacts *factsOf(void *object) const
+    const SwitchMetalResourceFacts *factsOf(void *object, uint32_t slot = 0) const
     {
+        if (!slot && slotOf_ && object)
+            slot = slotOf_(object);
+        if (slot) {
+            if (slot < slotFactsEpoch_.size() && slotFactsEpoch_[slot] == factsEpoch_)
+                return &slotFacts_[slot];
+            return nullptr;
+        }
         return resourceFacts_.find(object);
     }
 

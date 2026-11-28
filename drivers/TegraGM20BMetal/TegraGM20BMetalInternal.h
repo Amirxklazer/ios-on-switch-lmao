@@ -41,15 +41,6 @@
 #include "TegraGM20BMetalObjects.h"
 #include "retirement.h"
 
-extern Class gSwitchMetalBufferClass;
-extern Class gSwitchMetalTextureClass;
-extern Class gSwitchMetalNoCopyTextureClass;
-extern Class gSwitchMetalSamplerClass;
-extern Class gSwitchMetalPipelineClass;
-extern Class gSwitchMetalDepthStencilClass;
-extern Class gSwitchMetalHeapClass;
-extern Class gSwitchMetalComputeStateClass;
-
 static inline void *gm20bAsClassPtr(__unsafe_unretained id object, Class cls)
 {
     return object && object_getClass(object) == cls ? (__bridge void *)object : nullptr;
@@ -235,6 +226,10 @@ struct GM20BState {
     // the submit worker is about to wait or waits for a change: a command buffer's hand-offs after its first wake it only
     // then (gm20bPublishEncoder; with its _published, a store then a load on each side, both sequentially consistent)
     std::atomic<bool> submitAsleep{false};
+    // 0: idle, 1: submitLoop (submission, move, or open encode-ahead), 2: calling-thread direct encode.
+    alignas(64) std::atomic<uint32_t> deviceOwner{0};
+    gm20b::ChangeWord deviceOwnerChanges;
+    std::atomic<uint32_t> uncommittedCBs{0};
 
     // completionLoop-owned / shared completion hot fields.
     alignas(64) std::atomic<uint32_t> completionWaiters{0};
@@ -409,7 +404,8 @@ NSError *gm20bCreationError(const std::string &failure);
 // format_standin.h's formats; 0: none), whose state standInTargetState makes. A loaded target's pass at colour `j` renders into `loaded`, a stand-in of the command buffer's that a pass of the load state
 // filled first (0, or as storeYcbcrPlanes')
 void makeYcbcrTarget(gm20b::Texture &t, uint32_t pixelFormat, const gm20b::YcbcrStoreShape &store);
-const char *ycbcrTargetPassRefusal(const gm20b::Texture &t, MTLRenderPassColorAttachmentDescriptor *a);
+const char *ycbcrTargetPassRefusal(const gm20b::Texture &t, MTLLoadAction loadAction, uint32_t pixelFormat);
+extern std::atomic<bool> gGm20bAnyCaTransform;
 int storeYcbcrPlanes(gm20b::CommandBuffer *rc, const gm20b::Texture &t, const gm20b::Texture &standIn, const char **why,
                      const gm20b::PassReach *loaded = nullptr);
 int loadYcbcrStandIn(gm20b::CommandBuffer *rc, const gm20b::Texture &t, uint32_t j, gm20b::Texture *&loaded,
@@ -453,6 +449,14 @@ enum class SwitchMetalEncoded {
     producerPending
 };
 SwitchMetalEncoded encodeRaw(SwitchMetalCommandBuffer *cb, size_t from, size_t to, const char **why);
+
+enum class SwitchMetalDirectResult : uint8_t {
+    Submitted,
+    Fallback,
+    Failed
+};
+SwitchMetalDirectResult encodeDirectRender(SwitchMetalCommandBuffer *cb, gm20b::RetirementWrites &writes,
+                                           gm20b::CpuCompletion &cpu, uint32_t &encoderCount, const char **why);
 
 // TegraGM20BMetalEvents.mm
 extern gm20b::UnfairMutex gHoldersLock;
@@ -605,6 +609,7 @@ void segmentCompleted(SwitchMetalCommandBuffer *cb, NSError *error, const gm20b:
                       const std::vector<gm20b::EventTimeline::Promise> &waits = {},
                       const gm20b::CpuCompletion *cpu = nullptr);
 void retireRawRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
+void retireDirectRange(SwitchMetalCommandBuffer *cb, const gm20b::RetirementWrites *writes, gm20b::CpuCompletion &&cpu);
 const gm20b::RetirementWrites *captureWrittenRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
 void markWrittenRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
 void completionLoop();
@@ -650,9 +655,7 @@ void kernelUses(SwitchMetalCommandBuffer *cb, size_t at, std::vector<gm20b::Kern
 // TegraGM20BMetalFootprint.mm: the idle give-back's line, `relieved` the bytes malloc gave back, `passes` and `kept` what the
 // passes' copies and the kept surface imports held until then
 #if SWITCH_METAL_STATS
-struct SwitchMetalPassTrim;
-void logGivenBack(size_t relieved, const SwitchMetalPassTrim &passes, const gm20b::Device::Trimmed &kept,
-                  const gm20b::Device::PurgeStats &purge);
+void logGivenBack(size_t relieved, const gm20b::Device::Trimmed &kept, const gm20b::Device::PurgeStats &purge);
 // The memory line, on the stall line's tick (its queue owns the line's state): what the device holds by kind beside the
 // process's footprint and its limit, whenever either moved since the last
 void gm20bMemoryTick();

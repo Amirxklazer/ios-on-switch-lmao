@@ -167,6 +167,11 @@ void establishFreshBuffer(SwitchMetalBuffer *b)
     gFresh.add({nil, b});
 }
 
+bool gm20bHasFreshPending()
+{
+    return gFresh.any();
+}
+
 bool freshFills(SwitchMetalTexture *t, MTLTextureDescriptor *d)
 {
     return t->_gm20bOk && t->_kind == SwitchMetalTexturePool && !t->_heap && !t->_raw.memoryless && !t->_raw.arena &&

@@ -11,6 +11,7 @@
 // is final of the tape published, and the worker handed the command buffer once enough was recorded since it last was,
 // every encoder recorded before that first hand-off prepared then
 void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb);
+void gm20bFlushAhead(__unsafe_unretained SwitchMetalCommandBuffer *cb);
 // The caller's: whether the worker may encode the encoder that just ended ahead of the commit, so the caller prepares
 // its range (the worker reads it with the tape still being written). Otherwise its range is the worker's to prepare at
 // the commit's turn, with the rest of the range it is in.

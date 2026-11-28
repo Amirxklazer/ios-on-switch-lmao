@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalRangeEncode.h"
 #import "TegraGM20BMetalPipeline.h"
+#import "TegraGM20BMetalPlanAdapters.h"
+#import "TegraGM20BMetalPlanApply.h"
+#import "TegraGM20BMetalTargetViews.h"
+#include "clear.h"
 #include "lock.h"
+#include "pass_hazard.h"
 #include "xr_pools.h"
 
 namespace {
@@ -596,4 +601,394 @@ SwitchMetalEncoded encodeRaw(SwitchMetalCommandBuffer *cb, size_t from, size_t t
     }
     gm20bPipelineSealed(cb, to);
     return SwitchMetalEncoded::submitted;
+}
+
+namespace {
+
+struct DirectPlanSink {
+    gm20b::CommandBuffer &commands;
+    gm20b::RenderEncoder *render;
+    gm20b::PassUses *passUses;
+    const gm20b::Buffer *bytesChunks;
+    const uint8_t *shadowData;
+    const uint64_t *viewArrays;
+    uint32_t namedBytesChunk;
+
+    void buffer(uint32_t stage, uint32_t slot, const gm20b::BufferBinding &binding)
+    {
+        if (stage == 1)
+            render->setVertexStride(slot, binding.stride);
+        if (binding.source == gm20b::BufferBinding::Source::Offset) {
+            render->setBufferOffset(stage, slot, binding.offset);
+            return;
+        }
+        if (binding.source == gm20b::BufferBinding::Source::Bytes) {
+            const gm20b::Buffer &chunk = bytesChunks[binding.chunk];
+            if (!chunk.wc)
+                commands.clean(chunk.cpu + binding.offset, std::max<uint32_t>((binding.length + 255) & ~255u, 256));
+            const uint8_t *cpu = binding.shadow ? shadowData + binding.shadow - 1
+                                                : (stage == 1 && chunk.wc ? nullptr : chunk.cpu + binding.offset);
+            if (namedBytesChunk != binding.chunk) {
+                commands.use(chunk, false);
+                namedBytesChunk = binding.chunk;
+            }
+            render->setNamedBytesAt(int(stage), slot, chunk.va + binding.offset, binding.length, cpu, chunk.va);
+            return;
+        }
+        __unsafe_unretained SwitchMetalBuffer *object = (__bridge SwitchMetalBuffer *)binding.object;
+        if (object) {
+            if (object->_raw.import)
+                commands.requirePitch(object->_raw.import, false);
+            if (object->_raw.hostVisible && !object->_raw.wc)
+                commands.clean(object->_raw.cpu, object->_raw.length, false);
+            useBuffer(&commands, object, false);
+        }
+        render->setBuffer(stage, slot, object ? &object->_raw : nullptr, binding.offset);
+    }
+
+    void texture(uint32_t stage, uint32_t slot, void *value)
+    {
+        __unsafe_unretained SwitchMetalTexture *object = (__bridge SwitchMetalTexture *)value;
+        if (object) {
+            if (object->_raw.import)
+                commands.requirePitch(object->_raw.import, false);
+            if (object->_buffer && object->_buffer->_raw.hostVisible && !object->_buffer->_raw.wc)
+                commands.clean(object->_buffer->_raw.cpu, object->_buffer->_raw.length, false);
+            useTexture(&commands, object, false);
+            passUses->sample(gm20b::hazardImage(object->_raw), false);
+        }
+        render->setTexture(int(stage), slot, object ? &object->_raw : nullptr);
+    }
+
+    void sampler(uint32_t stage, uint32_t slot, void *value)
+    {
+        __unsafe_unretained SwitchMetalSampler *object = (__bridge SwitchMetalSampler *)value;
+        render->setSampler(int(stage), slot, object ? &object->_raw : nullptr);
+    }
+
+    void inlineScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool set)
+    {
+        if (set)
+            render->setScissor(x, y, w, h);
+        else
+            render->setScissor(0, 0, render->areaWidth(), render->areaHeight());
+    }
+
+    void raster(const gm20b::RasterState &next, const gm20b::RasterState *previous)
+    {
+        using R = gm20b::RasterState;
+        using gm20b::rasterChanged;
+        using gm20b::rasterCleared;
+        if (rasterChanged(next, previous, R::Pipeline, &R::pipeline) ||
+            rasterChanged(next, previous, R::Pipeline, &R::nativePipeline) ||
+            rasterChanged(next, previous, R::Pipeline, &R::nativeVariant) ||
+            rasterCleared(next, previous, R::Pipeline)) {
+            __unsafe_unretained SwitchMetalPipeline *pipeline = (__bridge SwitchMetalPipeline *)next.pipeline;
+            gm20b::Pipeline *native = static_cast<gm20b::Pipeline *>(next.nativePipeline);
+            if (!native && pipeline)
+                native = pipeline->_raw;
+            render->setPipeline((next.set & R::Pipeline) ? native : nullptr);
+            render->setAlphaControl((next.set & R::Pipeline) && pipeline ? pipeline->_alphaControl : 0);
+        }
+        if (rasterChanged(next, previous, R::Scissor, &R::scissor) ||
+            rasterChanged(next, previous, R::Scissor, &R::scissors) ||
+            rasterChanged(next, previous, R::Scissor, &R::scissorsAt)) {
+            if (next.scissors > 1) {
+                uint32_t rects[gm20b::kMaxViewports][4];
+                const uint32_t count = std::min<uint32_t>(next.scissors, gm20b::kMaxViewports);
+                for (uint32_t j = 0; j < count; j++)
+                    for (uint32_t i = 0; i < 4; i++)
+                        rects[j][i] = uint32_t(viewArrays[next.scissorsAt + 4 * j + i]);
+                render->setScissors(rects, count);
+            } else {
+                render->setScissor(next.scissor[0], next.scissor[1], next.scissor[2], next.scissor[3]);
+            }
+        } else if (rasterCleared(next, previous, R::Scissor)) {
+            render->setScissor(0, 0, render->areaWidth(), render->areaHeight());
+        }
+        const uint32_t active = next.set | (previous ? previous->set : 0u);
+        if (!(active & ~(R::Pipeline | R::Scissor)))
+            return;
+        if (rasterChanged(next, previous, R::DepthStencil, &R::depthStencil) ||
+            rasterCleared(next, previous, R::DepthStencil)) {
+            __unsafe_unretained SwitchMetalDepthStencil *depth = (__bridge SwitchMetalDepthStencil *)next.depthStencil;
+            render->setDepthStencil((next.set & R::DepthStencil) && depth ? &depth->_raw : nullptr);
+        }
+        if (rasterChanged(next, previous, R::Viewport, &R::viewport) ||
+            rasterChanged(next, previous, R::Viewport, &R::viewports) ||
+            rasterChanged(next, previous, R::Viewport, &R::viewportsAt)) {
+            if (next.viewports > 1) {
+                double viewports[gm20b::kMaxViewports][6];
+                const uint32_t count = std::min<uint32_t>(next.viewports, gm20b::kMaxViewports);
+                for (uint32_t j = 0; j < count; j++)
+                    for (uint32_t i = 0; i < 6; i++)
+                        viewports[j][i] = gm20b::stateDouble(viewArrays[next.viewportsAt + 6 * j + i]);
+                render->setViewports(viewports, count);
+            } else {
+                render->setViewport(gm20b::stateDouble(next.viewport[0]), gm20b::stateDouble(next.viewport[1]),
+                                    gm20b::stateDouble(next.viewport[2]), gm20b::stateDouble(next.viewport[3]),
+                                    gm20b::stateDouble(next.viewport[4]), gm20b::stateDouble(next.viewport[5]));
+            }
+        } else if (rasterCleared(next, previous, R::Viewport)) {
+            render->setViewport(0, 0, double(render->areaWidth()), double(render->areaHeight()), 0, 1);
+        }
+        if (rasterChanged(next, previous, R::Cull, &R::cull) || rasterCleared(next, previous, R::Cull))
+            render->setCullMode(uint8_t(next.cull));
+        if (rasterChanged(next, previous, R::Winding, &R::winding) || rasterCleared(next, previous, R::Winding))
+            render->setWinding(uint8_t(next.winding));
+        if (rasterChanged(next, previous, R::Fill, &R::fill) || rasterCleared(next, previous, R::Fill))
+            render->setFillMode(uint8_t(next.fill));
+        if (rasterChanged(next, previous, R::DepthClip, &R::depthClip) || rasterCleared(next, previous, R::DepthClip))
+            render->setDepthClamp(next.depthClip == MTLDepthClipModeClamp);
+        if (rasterChanged(next, previous, R::Blend, &R::blend) || rasterCleared(next, previous, R::Blend)) {
+            const float values[4] = {gm20b::stateFloat(next.blend[0]), gm20b::stateFloat(next.blend[1]),
+                                     gm20b::stateFloat(next.blend[2]), gm20b::stateFloat(next.blend[3])};
+            render->setBlendColor(values);
+        }
+        if (rasterChanged(next, previous, R::Stencil, &R::stencil) || rasterCleared(next, previous, R::Stencil))
+            render->setStencilReference(next.stencil[0], next.stencil[1]);
+        if (rasterChanged(next, previous, R::DepthBias, &R::depthBias) || rasterCleared(next, previous, R::DepthBias))
+            render->setDepthBias(gm20b::stateFloat(next.depthBias[0]), gm20b::stateFloat(next.depthBias[1]),
+                                 gm20b::stateFloat(next.depthBias[2]));
+        if (rasterChanged(next, previous, R::Amplification, &R::amplification) ||
+            rasterCleared(next, previous, R::Amplification)) {
+            uint32_t viewports[kAmplificationMappings], layers[kAmplificationMappings];
+            for (uint32_t k = 0; k < kAmplificationMappings; k++) {
+                viewports[k] = next.amplification[1 + 2 * k];
+                layers[k] = next.amplification[2 + 2 * k];
+            }
+            render->setAmplification(next.amplification[0], viewports, layers);
+        }
+    }
+};
+
+}  // namespace
+
+__attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRender(SwitchMetalCommandBuffer *cb,
+                                                                                     gm20b::RetirementWrites &writes,
+                                                                                     gm20b::CpuCompletion &cpu,
+                                                                                     uint32_t &encoderCount,
+                                                                                     const char **why)
+{
+    gm20b::Device &d = *gRM->raw;
+    gm20b::CommandBuffer *rc = d.begin();
+    if (!rc)
+        return SwitchMetalDirectResult::Fallback;
+    const uint64_t generation = d.channelGeneration();
+    rc->internalCompletion();
+    rc->quietEnd = false;
+
+    static thread_local std::vector<__unsafe_unretained SwitchMetalTexture *> writtenTex;
+    writtenTex.clear();
+    const auto noteWrittenTex = [&](__unsafe_unretained SwitchMetalTexture *t) {
+        if (std::find(writtenTex.begin(), writtenTex.end(), t) == writtenTex.end())
+            writtenTex.push_back(t);
+    };
+
+    const SwitchMetalCommandPlan &plan = cb->_plan;
+    const size_t total = plan.size();
+    gm20b::RenderEncoder *re = nullptr;
+    gm20b::StateCursor cursor;
+    gm20b::PassUses passUses;
+    DirectPlanSink sink{
+        *rc,       nullptr, &passUses, cb->_bytes.chunks.ownData(), cb->_shadow.ownData(), plan.viewArrays.ownData(),
+        UINT32_MAX};
+    encoderCount = 0;
+
+    for (size_t at = 0; at < total; ++at) {
+        const SwitchMetalPlanOperation op = plan.ownOperation(at);
+        if (op.op == OpDraw) {
+            const SwitchMetalPlanDraw &draw = plan.drawAt(op.payload, true);
+            if (cursor.render != draw.state)
+                gm20b::applyRenderState(plan, draw.state, cursor, sink, true);
+            if (!re->draw(draw.primitive, draw.first, draw.count, draw.instances, draw.baseInstance, why)) {
+                rc->abandon();
+                return SwitchMetalDirectResult::Fallback;
+            }
+            continue;
+        }
+        if (op.op == OpEnd) {
+            cursor.reset();
+            if (re) {
+                re->plan(passUses);
+                re->end();
+                re = nullptr;
+                sink.render = nullptr;
+            }
+            continue;
+        }
+        if (op.op == OpRender) {
+            cursor.reset();
+            ++encoderCount;
+            const SwitchMetalPass &pass = cb->_passes.own(plan.ownBegin(at).pass);
+            gm20b::PassDesc p;
+            p.mayFetch = false;
+            p.metalDraws = true;
+            for (uint8_t cm = pass.colorMask; cm; cm &= uint8_t(cm - 1)) {
+                const unsigned j = unsigned(__builtin_ctz(cm));
+                const SwitchMetalPass::Color &a = pass.color[j];
+                __unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)a.texture;
+                if (t->_raw.import)
+                    rc->requirePitch(t->_raw.import, true);
+                if (t->_buffer && t->_buffer->_raw.hostVisible && !t->_buffer->_raw.wc)
+                    rc->clean(t->_buffer->_raw.cpu, t->_buffer->_raw.length, true);
+                useTexture(rc, t, true);
+                noteWrittenTex(t);
+                p.color[j].texture = &t->_raw;
+                p.color[j].load = a.load == MTLLoadActionClear  ? gm20b::ColorAttachment::Clear
+                                  : a.load == MTLLoadActionLoad ? gm20b::ColorAttachment::Load
+                                                                : gm20b::ColorAttachment::DontCare;
+                p.color[j].store = a.store == MTLStoreActionStore;
+                p.color[j].discard = !p.color[j].store;
+                const MTLClearColor k = a.clear;
+                const double exact[4] = {k.red, k.green, k.blue, k.alpha};
+                if (!gm20b::integerClearSlots(t->_raw.format, exact, p.color[j].clear))
+                    for (int c = 0; c < 4; c++)
+                        p.color[j].clear[c] = float(exact[c]);
+                p.count = j + 1;
+            }
+            if (__unsafe_unretained SwitchMetalTexture *z = (SwitchMetalTexture *)pass.depth) {
+                if (z->_raw.import)
+                    rc->requirePitch(z->_raw.import, true);
+                if (z->_buffer && z->_buffer->_raw.hostVisible && !z->_buffer->_raw.wc)
+                    rc->clean(z->_buffer->_raw.cpu, z->_buffer->_raw.length, true);
+                useTexture(rc, z, true);
+                noteWrittenTex(z);
+                p.depthStencil.texture = &z->_raw;
+                p.depthStencil.clearDepth = pass.depthLoad == MTLLoadActionClear;
+                p.depthStencil.clearStencil = pass.stencilLoad == MTLLoadActionClear;
+                p.depthStencil.loaded = pass.depthLoad == MTLLoadActionLoad || pass.stencilLoad == MTLLoadActionLoad;
+                p.depthStencil.stored =
+                    pass.zeta[0].store != MTLStoreActionDontCare || pass.zeta[1].store != MTLStoreActionDontCare;
+                p.depthStencil.depthEnabled = (pass.zetaAspects & 1) != 0;
+                p.depthStencil.stencilEnabled = (pass.zetaAspects & 2) != 0;
+                p.depthStencil.depth = gm20b::metalClearDepth(pass.clearDepth, z->_raw.format);
+                p.depthStencil.stencil = pass.clearStencil;
+            }
+            p.width = uint32_t(std::min<NSUInteger>(pass.width, UINT32_MAX));
+            p.height = uint32_t(std::min<NSUInteger>(pass.height, UINT32_MAX));
+            p.layers = 1;
+            re = rc->render(p, why);
+            if (!re) {
+                rc->abandon();
+                return SwitchMetalDirectResult::Fallback;
+            }
+            sink.render = re;
+            passUses.reset();
+            passUses.known = true;
+            continue;
+        }
+        if (op.op == OpDrawIndexed) {
+            const SwitchMetalPlanDraw &draw = plan.drawAt(op.payload, true);
+            if (cursor.render != draw.state)
+                gm20b::applyRenderState(plan, draw.state, cursor, sink, true);
+            __unsafe_unretained SwitchMetalBuffer *indices = (__bridge SwitchMetalBuffer *)draw.indices;
+            if (indices->_raw.import)
+                rc->requirePitch(indices->_raw.import, false);
+            if (indices->_raw.hostVisible && !indices->_raw.wc)
+                rc->clean(indices->_raw.cpu, indices->_raw.length, false);
+            useBuffer(rc, indices, false);
+            if (!re->drawIndexed(draw.primitive, draw.count, draw.indexType == MTLIndexTypeUInt16 ? 2 : 4,
+                                 &indices->_raw, draw.indexOffset, draw.instances, draw.baseVertex, draw.baseInstance,
+                                 why)) {
+                rc->abandon();
+                return SwitchMetalDirectResult::Fallback;
+            }
+            continue;
+        }
+        rc->abandon();
+        return SwitchMetalDirectResult::Fallback;
+    }
+
+    if (re) {
+        re->plan(passUses);
+        re->end();
+        re = nullptr;
+    }
+    uint32_t seq = 0;
+    const bool committed = rc->commit(seq);
+    if (!committed) {
+        if (rc->admissionBlocked) {
+            rc->abandon();
+            return SwitchMetalDirectResult::Fallback;
+        }
+        if (!rc->setRefused.empty() && !rc->partial) {
+            failCommandBuffer(cb, [NSString stringWithUTF8String:rc->setRefused.c_str()]);
+            rc->abandon();
+            return SwitchMetalDirectResult::Failed;
+        }
+        if (rc->nativeError == kIOReturnNotReady)
+            rc->invalidateNativeReads();
+        char reason[192];
+        rc->describeRefusal(reason, sizeof reason);
+        if (rc->nativeError && !rc->partial)
+            failCommandBuffer(
+                cb,
+                rc->nativeError == kIOReturnNotReady
+                    ? @"A surface it reads changed while it was submitted"
+                    : [NSString stringWithFormat:@"Native ownership or event dependency failed: %s", reason],
+                MTLCommandBufferErrorInternal, PredEncKernel);
+        else if (rc->partial)
+            failCommandBuffer(
+                cb,
+                [NSString stringWithFormat:@"The GPU driver ran part of the command buffer and the kernel refused the "
+                                           @"rest: %s",
+                                           reason],
+                MTLCommandBufferErrorInternal);
+        else
+            failCommandBuffer(
+                cb, [NSString stringWithFormat:@"The GPU driver did not submit the command buffer: %s", reason],
+                MTLCommandBufferErrorInternal);
+        hit(cb, PredEncKernel, uint32_t(rc->kernelResult ? rc->kernelResult : rc->nativeError), 0, reason);
+        rc->abandon();
+        return SwitchMetalDirectResult::Failed;
+    }
+    if (rc->skips)
+        skip(cb, refusalPred(rc->skipped.id), rc->skipped.a, uint64_t(rc->skipped.b) | uint64_t(rc->skipped.c) << 32,
+             "a draw Apple's driver draws nothing defined for: skipped", rc->skips);
+
+    writes.buffers.clear();
+    writes.textures.clear();
+    static thread_local std::vector<const gm20b::Buffer *> cached;
+    cached.clear();
+    for (__unsafe_unretained SwitchMetalTexture *t : writtenTex) {
+        SwitchMetalTexture *owner = gm20bStorageOwner(t);
+        owner->_ownerWriteGen++;
+        t->_shadowCurrent = false;
+        owner->_shadowCurrent = false;
+        t->_standInCurrent = false;
+        owner->_standInCurrent = false;
+        SwitchMetalTexture *root = t->_levelsOwner ?: t;
+        noteSurfaceWrite(root->_surfaceWrites);
+        writes.textures.push_back((__bridge void *)t);
+        if (SwitchMetalBuffer *buf = root->_buffer) {
+            void *bp = (__bridge void *)buf;
+            if (std::find(writes.buffers.begin(), writes.buffers.end(), bp) == writes.buffers.end()) {
+                writes.buffers.push_back(bp);
+                if (buf->_raw.hostVisible && !buf->_raw.wc && buf->_raw.cpu)
+                    cached.push_back(&buf->_raw);
+            }
+        }
+    }
+    cpu = d.captureCpuCompletion(seq, generation, cached);
+    cb->_seqno = seq;
+    cb->_channelGeneration = generation;
+    cb->_stamp = rc->stamp;
+    cb->_rangeQuiet = false;
+    cb->_rangeHeld = false;
+    cb->_rangeLoopStamp = 0;
+#if SWITCH_METAL_DIAGNOSTICS
+    if (!cb->_firstStamp)
+        cb->_firstStamp = rc->stamp;
+    cb->_pipelineEncoders = encoderCount;
+    gRM->stats.sealedEncoders += encoderCount;
+    gRM->stats.raw++;
+    gRM->stats.draws += rc->draws;
+    gRM->stats.passes += rc->passes;
+#endif
+#if SWITCH_METAL_STATS
+    if (!cb->_kickedTicks)
+        cb->_kickedTicks = mach_absolute_time();
+#endif
+    return SwitchMetalDirectResult::Submitted;
 }

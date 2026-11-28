@@ -271,6 +271,7 @@ struct ResourceUse {
 
     void *object = nullptr;
     uint8_t access = 0;
+    uint32_t slot = 0;
 };
 
 struct StateCursor {

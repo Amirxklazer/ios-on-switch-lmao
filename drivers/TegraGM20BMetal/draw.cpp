@@ -137,6 +137,12 @@ void RenderEncoder::wholeDraw(const Pipeline &pl, bool indexed, uint32_t first, 
 {
     SWITCH_METAL_DIAGNOSTIC(if (drawUnits(instances) >= kMeasureUnits) dev_->stats.unpricedLarge++);
     if (amplifies()) {
+        if (instancedAmplification(pl)) {
+            if (p_.room() < kInstanceWords)
+                reserve();
+            mme::draw(p_, params_, indexed, first, count, instances * amplifications_, baseVertex, baseInstance);
+            return;
+        }
         amplifyCall(pl, indexed, first, count, instances, baseVertex, baseInstance);
         return;
     }
@@ -183,7 +189,7 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
             const DrawGeometry g = geometry(*pipeline_, primitive, first, count, limit);
             if (g.bounded) {
                 WrittenRegion::Analysis analysis =
-                    geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->geometryPool_);
+                    geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool);
                 hint.ropBox = analysis.cachedBox();
                 if (wantDisjoint)
                     hint.disjointQuads = WrittenRegion::nonOverlappingQuads(analysis, primitive == 3);
@@ -236,7 +242,7 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
         cb_->draws++;
         return true;
     }
-    cb_->draws += amplifies() ? amplifications_ : 1;
+    cb_->draws += (amplifies() && !instancedAmplification(*pl)) ? amplifications_ : 1;
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.amplifiedDraws += amplifies());
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     if (instances == 1 && dev_->probeArmed.load(std::memory_order_relaxed))
@@ -530,7 +536,7 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
             const DrawGeometry g = geometry(*pipeline_, primitive, baseVertex, count, limit);
             if (g.bounded) {
                 WrittenRegion::Analysis analysis =
-                    geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->geometryPool_);
+                    geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool);
                 hint.ropBox = analysis.cachedBox();
                 if (wantDisjoint)
                     hint.disjointQuads = WrittenRegion::nonOverlappingQuads(analysis, primitive == 3);
@@ -593,7 +599,7 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
     }
     if (split)
         laterSamples();
-    cb_->draws += amplifies() ? amplifications_ : 1;
+    cb_->draws += (amplifies() && !instancedAmplification(*pl)) ? amplifications_ : 1;
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.amplifiedDraws += amplifies());
     return true;
 }
@@ -641,8 +647,8 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
     // Work earlier in this command buffer that wrote the arguments must be done and out of the shader caches before the
     // command fetcher reads them; NO_PREFETCH on the argument entry prevents early fetch. Earlier command buffers' work
     // ended in its job's wait-for-idle fence release, which the host passes before this job's entries.
-    const bool drain = cb_->bufferWrites_.meets(arguments->va + offset, bytes) ||
-                       cb_->textureWrites_.meets(arguments->va + offset, bytes);
+    const bool drain = cb_->scratch_->bufferWrites.meets(arguments->va + offset, bytes) ||
+                       cb_->scratch_->textureWrites.meets(arguments->va + offset, bytes);
     if (drain) {
         p_.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateConstant);
         p_.m(0x0050, 0);  // NV906F_SET_REFERENCE: pre-Turing MME command-fetch visibility (NVK indirect-read barrier)
@@ -667,7 +673,8 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
     } else if (amplifies()) {
         amplificationScratch(p_, pl);
         mme::amplifyHeader(p_, indexed);
-        heldAmplifyWords(pl);
+        if (!instancedAmplification(pl))
+            heldAmplifyWords(pl);
     } else {
         mme::indirectHeader(p_, indexed);
     }
@@ -689,7 +696,7 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
                 argumentWords();
             });
     params_.unknown = true;
-    cb_->draws += amplifies() ? amplifications_ : 1;
+    cb_->draws += (amplifies() && !instancedAmplification(pl)) ? amplifications_ : 1;
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.amplifiedDraws += amplifies());
     finishDraw(0, 0, true);
     return true;

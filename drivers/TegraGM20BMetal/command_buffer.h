@@ -44,11 +44,24 @@
 #include "surfaces.h"
 #include "tiled_cache.h"
 #include "turn_copy.h"
-#include "use_memo.h"
 #include "zcull_planes.h"
 #include "zeta.h"
 
 namespace gm20b {
+
+struct CommandBufferScratch {
+    DirtyRanges dirty;
+    SurfaceList surfaces;
+    ZcullPlanes zcullPlanes;
+    PassChain chain;
+    GeometrySnapshotPool geometryPool;
+    RenderEncoder render;
+    BlitEncoder blit;
+    SplitBatchPlanner splitBatches;
+    SplitReuse splitReuse;
+    BufferWrites bufferWrites;
+    BufferWrites textureWrites;
+};
 
 class CommandBuffer {
 public:
@@ -126,7 +139,7 @@ public:
     // `invalidate`: also dropped from the CPU's caches (memory the GPU writes, so no dirty line lands on it later).
     void clean(const void *cpu, uint64_t bytes, bool invalidate = false)
     {
-        dirty_.add(cpu, bytes, invalidate);
+        scratch_->dirty.add(cpu, bytes, invalidate);
     }
 
     // Bounded legal draw/dispatch batches, in channel order, without CPU waits between their Execs.
@@ -246,7 +259,7 @@ public:
     void use(const Import *i, bool write)
     {
         if (i)
-            surfaces_.add(i->bo.handle, write);
+            scratch_->surfaces.add(i->bo.handle, write);
     }
 
     // Actual GPU addresses resolve through this connection's binding table in the addressed job ABI.
@@ -281,7 +294,7 @@ public:
     // The depths' regions its passes stored so far (zcull_planes.h)
     const std::vector<ZcullStored> &zcullRegions() const
     {
-        return zcullPlanes_.regions();
+        return scratch_->zcullPlanes.regions();
     }
 
     // At its commit, the regions bit i of `kept` names (zcullRegions()' order) are stored and parked for the range of the
@@ -317,7 +330,7 @@ private:
     PushBatches segments_;
     BatchWork batchWork_;
     uint64_t batchLimit() const;
-    DirtyRanges dirty_;
+    std::unique_ptr<CommandBufferScratch> scratch_ = std::make_unique<CommandBufferScratch>();
     std::vector<Texture *> backings_;  // memoryless backings it uses
 
     struct HeapUse {
@@ -327,8 +340,6 @@ private:
 
     std::vector<HeapUse> heaps_;                        // useHeap's, each kept alive by the facade's command buffer
     void nameHeaps(std::unique_lock<gm20b::Mutex> &l);  // lock_ held
-    SurfaceList surfaces_;
-    ZcullPlanes zcullPlanes_;  // the depths' regions this command buffer's passes stored (zcull_planes.h)
     uint64_t zcullOwner_ = 0;  // the slots' owner (zcull_slots.h): its begin()'s, or the job whose regions it resumed
     const void *zcullTo_ = nullptr;
     uint64_t zcullFrom_ = 0;
@@ -478,7 +489,6 @@ private:
     std::vector<Scrub> scrubs_;
     EventPublication publication_;
     BarrierEngine lastEngine_ = BarrierEngine::None;  // the engine of the work encoded last (barrier_forms.h)
-    PassChain chain_;                                 // the passes since the last drain (pass_hazard.h)
 
     // the forms a probe forced (probe_forms.h), else the rules'
     BarrierForms barrierForms() const
@@ -527,9 +537,6 @@ private:
     std::vector<NativeSurface *> nativeSurfaces_;
     std::vector<const Import *> pitchImports_;
     GeometryBudget geometryBudget_;
-    GeometrySnapshotPool geometryPool_;
-    RenderEncoder render_;
-    BlitEncoder blit_;
     uint64_t pushStart_ = 0, uploadStart_ = 0;
     uint32_t rootPush_[32] = {};
     uint32_t tiledCacheSize_ = kTiledCacheDefaultSize;
@@ -555,16 +562,12 @@ private:
     // the split draws' prologues (RenderEncoder::launchSplit), launched in one compute segment after the submission prologue
     std::vector<SplitLaunch> splits_;
     std::vector<SplitBatchRecord> splitRecords_;
-    SplitBatchPlanner splitBatches_;
-    SplitReuse splitReuse_;
-    // GPU work encoded before may have written a buffer: a prologue, run ahead of it, reads only what the CPU wrote
-    BufferWrites bufferWrites_;
-    BufferWrites
-        textureWrites_;  // the written textures' memory, which a buffer can share (an indirect draw's arguments)
     void segment(uint32_t *from, uint32_t *to);
     // An encoder's words from `start` as segments of the unit's open loops (loop_copies.h), or plain ones
     LoopStream loopStream(Push &p, uint32_t *&start);
     void launchPrologues();
 };
+
+static_assert(sizeof(CommandBuffer) <= 4096, "CommandBuffer working set must fit within 4 KiB");
 
 }  // namespace gm20b

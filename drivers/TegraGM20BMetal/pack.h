@@ -376,6 +376,9 @@ enum PackPipelineFlags : uint32_t {
     // its fragment program reads a turned plane's axes and no turned variant (AssumeTurned) could be made of it: a turned pass
     // does not draw it
     PipelineTurnRefused = 64,
+    // compiled with m2v's AmplificationDraws::instanced: one hardware draw with instanceCount * amplifications and uvec2
+    // layer/viewport offset push arrays instead of an amplify macro loop
+    PipelineAmplificationInstanced = 128,
     // its fragment program runs whole inside the pixel interlock with no colour in the storage form: m2v orders the
     // function's raster order groups so (rog.rs), each pixel's fragments in primitive order by the ticket
     PipelineRasterOrdered = 256

@@ -271,8 +271,11 @@ void ComputeEncoder::setBytes(uint32_t slot, const void *bytes, uint32_t length)
     uint64_t va;
     const uint32_t chunk = std::max((length + kUploadChunk - 1) & ~(kUploadChunk - 1), kUploadChunk);
     uint8_t *m = dev_.alloc(dev_.upload_, chunk, kUploadChunk, va);
-    memcpy(m, bytes, length);
-    memset(m + length, 0, chunk - length);
+    if (length)
+        memcpy(m, bytes, length);
+    const uint32_t aligned = length ? (length + 15u) & ~15u : 16u;
+    if (aligned > length)
+        memset(m + length, 0, aligned - length);
     bindBuffer(slot, {va, length, nullptr, 0, dev_.upload_.bo.va});
     SWITCH_METAL_DIAGNOSTIC(dev_.stats.uploadBytes += chunk);
 }
@@ -910,7 +913,7 @@ bool ComputeEncoder::dispatchRegion(const ComputeRegion &part, const std::array<
 {
     const auto *groups = part.groups.data();
     const auto *threads = part.local.data();
-    cb_.bufferWrites_.anything();
+    cb_.scratch_->bufferWrites.anything();
     if (!state_) {
         *why = "a dispatch without a kernel";
         return false;
