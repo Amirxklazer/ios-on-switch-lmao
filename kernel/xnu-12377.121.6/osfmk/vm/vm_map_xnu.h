@@ -57,6 +57,10 @@ extern kern_return_t    vm_map_exec(
 #ifdef  MACH_KERNEL_PRIVATE
 
 #define current_map_fast()      (current_thread()->map)
+#include <switch/vm_lazy_cow_bounds.h>
+
+struct switch_vm_lazy_rw;
+
 #define current_map()           (current_map_fast())
 
 /*
@@ -719,6 +723,8 @@ struct _vm_map {
 	 * a map reference and access this value atomically.
 	 */
 	vm_map_async_fault_t async_fault;
+	struct switch_vm_lazy_rw *switch_lazy_rw;
+	struct switch_vm_lazy_rw_bounds switch_lazy_rw_bounds;
 };
 
 #define VME_PREV(entry)                 ((entry)->vme_prev)

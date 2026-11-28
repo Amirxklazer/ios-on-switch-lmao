@@ -2585,7 +2585,7 @@ IOMemoryDescriptor::readBytes
 			srcLen = (UINT_MAX - PAGE_SIZE + 1);
 		}
 		copypv(srcAddr64, dstAddr, (unsigned int) srcLen,
-		    cppvPsrc | cppvNoRefSrc | cppvFsnk | cppvKmap);
+		    cppvPsrc | cppvNoRefSrc | cppvKmap);
 
 		dstAddr   += srcLen;
 		offset    += srcLen;
@@ -2657,7 +2657,7 @@ IOMemoryDescriptor::writeBytes
 			bzero_phys(dstAddr64, (unsigned int) dstLen);
 		} else {
 			copypv(srcAddr, (addr64_t) dstAddr64, (unsigned int) dstLen,
-			    cppvPsnk | cppvFsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap);
+			    cppvPsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap);
 			srcAddr   += dstLen;
 		}
 		offset    += dstLen;
@@ -2670,8 +2670,8 @@ IOMemoryDescriptor::writeBytes
 
 	assert(!remaining);
 
-#if defined(__x86_64__)
-	// copypv does not cppvFsnk on intel
+#if defined(__x86_64__) || defined(ARM64_BOARD_CONFIG_BCM2837)
+	// Pure CPU-to-CPU writeBytes does not flush for incoherent DMA; DMA sync happens in prepare()/complete()/synchronize().
 #else
 	if (!srcAddr) {
 		performOperation(kIOMemoryIncoherentIOFlush, inoffset, length);

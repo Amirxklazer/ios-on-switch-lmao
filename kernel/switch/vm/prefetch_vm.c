@@ -23,6 +23,7 @@ extern struct vnode *vnode_pager_lookup_vnode(memory_object_t pager);
 static struct switch_prefetch_pace g_pace;
 static thread_t g_replay_thread;
 static int g_pace_event;
+static uint32_t g_shutdown_requested;
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 static uint64_t g_replay_abs;
 static uint64_t g_demand_upl_abs;
@@ -153,8 +154,8 @@ void switch_vm_prefetch_wait_inflight_drain(void)
             return;
         }
         assert_wait((event_t)&g_pace_event, THREAD_UNINT);
-        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_SEQ_CST);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
         if (switch_pace_inflight_bytes(&g_pace) == 0u) {
             __atomic_store_n(&g_pace.waiting, 0u, __ATOMIC_RELAXED);
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -185,8 +186,8 @@ bool switch_vm_prefetch_wait_can_issue(void)
             return true;
         }
         assert_wait((event_t)&g_pace_event, THREAD_UNINT);
-        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_SEQ_CST);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
         if (switch_pace_replay_stop_reason(&g_pace) != SWITCH_PREFETCH_STOP_NONE || switch_pace_can_issue(&g_pace)) {
             __atomic_store_n(&g_pace.waiting, 0u, __ATOMIC_RELAXED);
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -218,6 +219,26 @@ bool switch_vm_prefetch_wait_until(uint64_t deadline_abs)
     }
 }
 
+bool switch_vm_prefetch_wait_save_delay(uint32_t delay_s)
+{
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(delay_s, NSEC_PER_SEC, &deadline);
+    for (;;) {
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
+        if (mach_absolute_time() >= deadline) {
+            return true;
+        }
+        assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, deadline);
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return false;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
 uint32_t switch_vm_prefetch_wait_stop(void)
 {
     for (;;) {
@@ -226,8 +247,8 @@ uint32_t switch_vm_prefetch_wait_stop(void)
             return reason;
         }
         assert_wait((event_t)&g_pace_event, THREAD_UNINT);
-        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_SEQ_CST);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
         if (switch_pace_boot_stop_reason(&g_pace) != SWITCH_PREFETCH_STOP_NONE) {
             __atomic_store_n(&g_pace.waiting, 0u, __ATOMIC_RELAXED);
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -241,6 +262,9 @@ uint32_t switch_vm_prefetch_wait_stop(void)
 uint32_t switch_vm_prefetch_stop(uint32_t reason)
 {
     uint32_t first = 0u;
+    if (reason == SWITCH_PREFETCH_STOP_SHUTDOWN) {
+        __atomic_store_n(&g_shutdown_requested, 1u, __ATOMIC_RELEASE);
+    }
     (void)switch_pace_stop_boot(&g_pace, reason, &first);
     thread_wakeup((event_t)&g_pace_event);
     return first;

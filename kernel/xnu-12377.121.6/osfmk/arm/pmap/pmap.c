@@ -2265,6 +2265,15 @@ pmap_bootstrap(
 	lck_attr_setdefault(&pmap_lck_rw_attr);
 	pmap_lck_rw_attr.lck_attr_val |= LCK_ATTR_RW_NO_SLEEP;
 
+#if __ARM_IC_NOALIAS_ICACHE__ && defined(BCM2837)
+	{
+		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
+		if ((ctr & CTR_EL0_L1Ip_MASK) != CTR_EL0_L1Ip_PIPT) {
+			panic("BCM2837 __ARM_IC_NOALIAS_ICACHE__ requires PIPT L1I (CTR_EL0=0x%llx)", ctr);
+		}
+	}
+#endif
+
 #if XNU_MONITOR
 #if (DEVELOPMENT || DEBUG) || CONFIG_CSR_FROM_DT
 	pmap_ppl_disable = ml_unsafe_kernel_text();
@@ -10901,6 +10910,10 @@ pmap_unmap_compressor_page(ppnum_t pn __unused, void *kva __unused)
 #endif
 }
 
+#if !defined(__ARM_COHERENT_IO__) && !XNU_MONITOR
+extern void FlushPoC_DcacheRegion_nobarrier(vm_offset_t va, size_t length);
+#endif
+
 /**
  * Batch updates the cache attributes of a list of pages. This is a wrapper for
  * the ppl call on PPL-enabled platforms or the _internal helper on other platforms.
@@ -10916,31 +10929,157 @@ pmap_batch_set_cache_attributes(
 	PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_START, page_list, cacheattr, 0xCECC0DE0);
 
 	if (page_list->type != UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY) {
-		/**
-		 * For the UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY case, we process the UPL in batch below.
-		 * In an ideal world we would just use these iterator functions within
-		 * pmap_batch_set_cache_attributes_internal() for all cases, but since this is the PPL
-		 * that means we'll need to take special care to handle pending preemption and
-		 * if necessary return the iterator position out to this function and then re-enter
-		 * pmap_batch_set_cache_attributes_internal() at the same iterator position in a
-		 * secure manner.  Not impossible, but also not trivial, so unless someone asks for
-		 * this perf improvement on the PPL I'm going to take the lazy approach here.
-		 */
 		unified_page_list_iterator_t iter;
-
+#if XNU_MONITOR
 		for (unified_page_list_iterator_init(page_list, &iter);
 		    !unified_page_list_iterator_end(&iter);
 		    unified_page_list_iterator_next(&iter)) {
 			bool is_fictitious = false;
 			const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
 			if (__probable(!is_fictitious)) {
-#if XNU_MONITOR
 				pmap_set_cache_attributes_ppl(pn, cacheattr);
-#else /* !XNU_MONITOR */
-				pmap_set_cache_attributes_internal(pn, cacheattr);
-#endif /* XNU_MONITOR */
 			}
 		}
+#else /* !XNU_MONITOR */
+		const unsigned int attr = (cacheattr & VM_WIMG_USE_DEFAULT) ? VM_WIMG_DEFAULT : cacheattr;
+		bool tlb_flush_pass_needed = false;
+		bool dcache_flush_pass_needed = false;
+		bool rt_cache_flush_pass_needed = false;
+
+		for (unified_page_list_iterator_init(page_list, &iter);
+		    !unified_page_list_iterator_end(&iter);
+		    unified_page_list_iterator_next(&iter)) {
+			bool is_fictitious = false;
+			const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
+			if (__improbable(is_fictitious)) {
+				continue;
+			}
+			const pmap_paddr_t paddr = ptoa(pn);
+			if (__improbable(!pa_valid(paddr))) {
+				continue;
+			}
+			const unsigned int pai = pa_index(paddr);
+			pvh_lock(pai);
+			const pp_attr_t pp_attr_current = pp_attr_table[pai];
+			const unsigned int wimg_bits_prev = (pp_attr_current & PP_ATTR_WIMG_MASK) ?
+			    (pp_attr_current & PP_ATTR_WIMG_MASK) : VM_WIMG_DEFAULT;
+			const pp_attr_t pp_attr_template = (pp_attr_current & ~PP_ATTR_WIMG_MASK) |
+			    PP_ATTR_WIMG(attr & VM_WIMG_MASK);
+			const unsigned int wimg_bits_new = (pp_attr_template & PP_ATTR_WIMG_MASK) ?
+			    (pp_attr_template & PP_ATTR_WIMG_MASK) : VM_WIMG_DEFAULT;
+			if (wimg_bits_new != wimg_bits_prev) {
+				pmap_update_pp_attr_wimg_bits_locked(pai, attr & VM_WIMG_MASK);
+				tlb_flush_pass_needed |= pmap_update_cache_attributes_locked(pn, attr, false);
+				if ((wimg_bits_prev == VM_WIMG_COPYBACK) ||
+				    ((wimg_bits_prev == VM_WIMG_INNERWBACK) && (wimg_bits_new != VM_WIMG_COPYBACK)) ||
+				    ((wimg_bits_prev == VM_WIMG_WTHRU) &&
+				    ((wimg_bits_new != VM_WIMG_COPYBACK) || (wimg_bits_new != VM_WIMG_INNERWBACK)))) {
+					dcache_flush_pass_needed = true;
+				}
+				if (wimg_bits_new == VM_WIMG_RT) {
+					rt_cache_flush_pass_needed = true;
+				}
+			}
+			pvh_unlock(pai);
+		}
+
+		if (tlb_flush_pass_needed || dcache_flush_pass_needed || rt_cache_flush_pass_needed) {
+			FLUSH_PTE_STRONG();
+		}
+
+		if (tlb_flush_pass_needed) {
+			for (unified_page_list_iterator_init(page_list, &iter);
+			    !unified_page_list_iterator_end(&iter);
+			    unified_page_list_iterator_next(&iter)) {
+				bool is_fictitious = false;
+				const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
+				if (__improbable(is_fictitious)) {
+					continue;
+				}
+				const pmap_paddr_t paddr = ptoa(pn);
+				if (__improbable(!pa_valid(paddr))) {
+					continue;
+				}
+				const unsigned int pai = pa_index(paddr);
+				pvh_lock(pai);
+				pmap_flush_tlb_for_paddr_locked_async(paddr);
+				pvh_unlock(pai);
+			}
+#if HAS_FEAT_XS
+			arm64_sync_tlb(false);
+#else
+			arm64_sync_tlb((attr & VM_WIMG_MASK) == VM_WIMG_RT);
+#endif
+		}
+
+		if (dcache_flush_pass_needed) {
+#if !defined(__ARM_COHERENT_IO__)
+			__builtin_arm_dmb(DMB_SY);
+			for (unified_page_list_iterator_init(page_list, &iter);
+			    !unified_page_list_iterator_end(&iter);
+			    unified_page_list_iterator_next(&iter)) {
+				bool is_fictitious = false;
+				const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
+				if (__improbable(is_fictitious)) {
+					continue;
+				}
+				const pmap_paddr_t paddr = ptoa(pn);
+				if (__improbable(!pa_valid(paddr))) {
+					continue;
+				}
+				FlushPoC_DcacheRegion_nobarrier(phystokv(paddr), PAGE_SIZE);
+			}
+#endif
+			__builtin_arm_dsb(DSB_SY);
+		}
+
+		if (rt_cache_flush_pass_needed) {
+#if defined(__ARM_COHERENT_IO__) || defined(APPLE_ARM64_ARCH_FAMILY)
+			disable_preemption();
+#if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
+			enable_dc_mva_ops();
+#endif
+			for (unified_page_list_iterator_init(page_list, &iter);
+			    !unified_page_list_iterator_end(&iter);
+			    unified_page_list_iterator_next(&iter)) {
+				bool is_fictitious = false;
+				const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
+				if (__improbable(is_fictitious)) {
+					continue;
+				}
+				const pmap_paddr_t paddr = ptoa(pn);
+				if (__improbable(!pa_valid(paddr))) {
+					continue;
+				}
+				CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
+			}
+#if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
+			disable_dc_mva_ops();
+#endif
+			enable_preemption();
+#else
+			if (!dcache_flush_pass_needed) {
+				disable_preemption();
+				for (unified_page_list_iterator_init(page_list, &iter);
+				    !unified_page_list_iterator_end(&iter);
+				    unified_page_list_iterator_next(&iter)) {
+					bool is_fictitious = false;
+					const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
+					if (__improbable(is_fictitious)) {
+						continue;
+					}
+					const pmap_paddr_t paddr = ptoa(pn);
+					if (__improbable(!pa_valid(paddr))) {
+						continue;
+					}
+					CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
+				}
+				enable_preemption();
+			}
+#endif
+		}
+#endif /* XNU_MONITOR */
+		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_END, page_list, cacheattr, 0xCECC0DEF);
 		return;
 	}
 

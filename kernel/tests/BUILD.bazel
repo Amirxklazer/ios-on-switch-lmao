@@ -1085,6 +1085,12 @@ host_test(
 )
 
 copy_file(
+    name = "switch_vm_lazy_cow_bounds",
+    src = "//kernel/switch:include/switch/vm_lazy_cow_bounds.h",
+    out = "switch/vm_lazy_cow_bounds.h",
+)
+
+copy_file(
     name = "switch_vm_lazy_cow",
     src = "//kernel/switch:include/switch/vm_lazy_cow.h",
     out = "switch/vm_lazy_cow.h",
@@ -1094,6 +1100,7 @@ host_test(
     name = "switch_vm_lazy_cow_test",
     srcs = [
         "switch/vm_lazy_cow.h",
+        "switch/vm_lazy_cow_bounds.h",
         "switch_vm_lazy_cow_test.cpp",
     ],
     data = [
@@ -1102,6 +1109,7 @@ host_test(
         "//kernel/xnu-10063.141.1/osfmk:vm/vm_map_internal.h",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_map.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_map_xnu.h",
     ],
     includes = ["."],
 )
@@ -2370,4 +2378,66 @@ host_test(
         "//kernel/xnu-10063.141.1/osfmk:arm/pmap/pmap.c",
         "//kernel/xnu-12377.121.6/osfmk:arm/pmap/pmap.c",
     ],
+)
+
+copy_file(
+    name = "switch_sort",
+    src = "//kernel/switch:include/switch/sort.h",
+    out = "switch/sort.h",
+)
+
+host_test(
+    name = "switch_sort_test",
+    srcs = [
+        "switch/sort.h",
+        "switch_sort_test.cpp",
+    ],
+    data = [
+        "//kernel/switch:diag/stall.c",
+        "//kernel/switch:vm/prefetch_save.c",
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_a64x_cache",
+    src = "//kernel/switch:include/switch/a64x_cache.h",
+    out = "switch/a64x_cache.h",
+)
+
+host_test(
+    name = "switch_cache_hardening_test",
+    srcs = [
+        "switch/a64x_cache.h",
+        "switch_cache_hardening_test.cpp",
+    ],
+    data = [
+        "//kernel/switch:include/switch/icache_loop.h",
+        "//kernel/switch:include/switch/icache_loop_21H461.h",
+        "//kernel/switch:include/switch/icache_loop_24B119.h",
+        "//kernel/switch:translate/a64x_xnu.c",
+        "//kernel/switch:vfs/pretranslated.c",
+        "//kernel/switch:vm/prefetch_pace.h",
+        "//kernel/switch:vm/prefetch_save.c",
+        "//kernel/switch:vm/prefetch_vm.c",
+        "//kernel/xnu-10063.141.1/bsd:kern/decmpfs.c",
+        "//kernel/xnu-10063.141.1/iokit:Kernel/IODMACommand.cpp",
+        "//kernel/xnu-10063.141.1/iokit:Kernel/IOMemoryDescriptor.cpp",
+        "//kernel/xnu-10063.141.1/osfmk:arm/caches.c",
+        "//kernel/xnu-10063.141.1/osfmk:arm/pmap/pmap.c",
+        "//kernel/xnu-10063.141.1/osfmk:arm64/caches_asm.s",
+        "//kernel/xnu-10063.141.1/osfmk:arm64/sleh.c",
+        "//kernel/xnu-10063.141.1/osfmk:arm64/start.s",
+        "//kernel/xnu-10063.141.1/pexpert:pexpert/arm64/BCM2837.h",
+        "//kernel/xnu-12377.121.6/bsd:kern/decmpfs.c",
+        "//kernel/xnu-12377.121.6/iokit:Kernel/IODMACommand.cpp",
+        "//kernel/xnu-12377.121.6/iokit:Kernel/IOMemoryDescriptor.cpp",
+        "//kernel/xnu-12377.121.6/osfmk:arm/caches.c",
+        "//kernel/xnu-12377.121.6/osfmk:arm/pmap/pmap.c",
+        "//kernel/xnu-12377.121.6/osfmk:arm64/caches_asm.s",
+        "//kernel/xnu-12377.121.6/osfmk:arm64/sleh.c",
+        "//kernel/xnu-12377.121.6/osfmk:arm64/start.s",
+        "//kernel/xnu-12377.121.6/pexpert:pexpert/arm64/BCM2837.h",
+    ],
+    includes = ["."],
 )

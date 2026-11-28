@@ -2781,7 +2781,7 @@ IOMemoryDescriptor::readBytes
 	while (remaining) { // (process another target segment?)
 		addr64_t        srcAddr64;
 		IOByteCount     srcLen;
-		int             options = cppvPsrc | cppvNoRefSrc | cppvFsnk | cppvKmap;
+		int             options = cppvPsrc | cppvNoRefSrc | cppvKmap;
 
 		IOOptionBits getPhysSegmentOptions = kIOMemoryMapperNone;
 		srcAddr64 = getPhysicalSegment(offset, &srcLen, getPhysSegmentOptions);
@@ -2904,7 +2904,7 @@ IOMemoryDescriptor::writeBytes
 	while (remaining) { // (process another target segment?)
 		addr64_t    dstAddr64;
 		IOByteCount dstLen;
-		int         options = cppvPsnk | cppvFsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap;
+		int         options = cppvPsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap;
 
 		IOOptionBits getPhysSegmentOptions = kIOMemoryMapperNone;
 		dstAddr64 = getPhysicalSegment(offset, &dstLen, getPhysSegmentOptions);
@@ -2960,8 +2960,8 @@ IOMemoryDescriptor::writeBytes
 
 	assert(!remaining);
 
-#if defined(__x86_64__)
-	// copypv does not cppvFsnk on intel
+#if defined(__x86_64__) || defined(ARM64_BOARD_CONFIG_BCM2837)
+	// Pure CPU-to-CPU writeBytes does not flush for incoherent DMA; DMA sync happens in prepare()/complete()/synchronize().
 #else
 	if (!srcAddr) {
 		performOperation(kIOMemoryIncoherentIOFlush, inoffset, length);

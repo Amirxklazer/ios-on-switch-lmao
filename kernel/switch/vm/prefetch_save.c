@@ -9,6 +9,7 @@
 #include <mach/vm_param.h>
 #include <os/log.h>
 #include <string.h>
+#include <switch/sort.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/mount.h>
@@ -18,9 +19,10 @@
 #include <sys/vnode.h>
 #include <uuid/uuid.h>
 
+#define SWITCH_PREFETCH_SAVE_DELAY_S 10u
+
 extern uuid_string_t bootsessionuuid_string;
 extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
-extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 
 struct switch_naming {
     struct switch_log_group *groups;
@@ -41,13 +43,13 @@ static int compare_named_files(const void *a, const void *b)
                                                (const struct switch_named_file *)b);
 }
 
-static int compare_ranges_qsort(const void *a, const void *b)
+static int compare_ranges(const void *a, const void *b)
 {
     return switch_prefetch_compare_ranges((const struct switch_prefetch_range *)a,
                                           (const struct switch_prefetch_range *)b);
 }
 
-static int compare_runs_qsort(const void *a, const void *b)
+static int compare_runs(const void *a, const void *b)
 {
     return switch_prefetch_compare_runs((const struct switch_prefetch_run *)a, (const struct switch_prefetch_run *)b);
 }
@@ -153,7 +155,7 @@ static uint32_t switch_prefetch_name_groups(struct switch_log_group *groups, uin
                                             const fsid_t *fsids, uint32_t mount_count)
 {
     if (file_count != 0u) {
-        qsort(files, file_count, sizeof(*files), compare_named_files);
+        switch_heapsort(files, file_count, sizeof(*files), compare_named_files);
     }
     uint32_t from_replay = switch_prefetch_name_from_files(groups, group_count, files, file_count, false);
     bool unnamed[SWITCH_PREFETCH_VOLUME_COUNT] = {false};
@@ -183,16 +185,20 @@ void switch_prefetch_save_next(struct switch_record_entry **log_p, size_t log_by
                                const struct switch_prefetch_header *expected_key, mount_t *mounts, const fsid_t *fsids,
                                uint32_t mount_count)
 {
-#if DEVELOPMENT || DEBUG
-    const uint64_t start_abs = mach_absolute_time();
-#endif
     struct switch_record_entry *log = *log_p;
     const uint32_t entries = appended < SWITCH_PREFETCH_LOG_ENTRIES ? appended : SWITCH_PREFETCH_LOG_ENTRIES;
     if (entries == 0u) {
         return;
     }
+    /* Let SpringBoard finish its post-Boot-Complete settle before running vnode_iterate and writing the list. */
+    if (!switch_vm_prefetch_wait_save_delay(SWITCH_PREFETCH_SAVE_DELAY_S) || get_system_inshutdown()) {
+        return;
+    }
+#if DEVELOPMENT || DEBUG
+    const uint64_t start_abs = mach_absolute_time();
+#endif
 
-    qsort(log, entries, sizeof(*log), compare_log_entries);
+    switch_heapsort(log, entries, sizeof(*log), compare_log_entries);
     const uint32_t group_cap = switch_prefetch_count_groups(log, entries, mount_count);
     struct switch_log_group *groups = NULL;
     size_t groups_bytes = 0;
@@ -233,9 +239,9 @@ void switch_prefetch_save_next(struct switch_record_entry **log_p, size_t log_by
 
     uint64_t total_pages = 0;
     uint64_t unnamed_bytes = 0;
-    const uint32_t n =
-        group_count != 0u ? switch_prefetch_log_ranges(log, groups, group_count, ranges, &total_pages, &unnamed_bytes)
-                          : 0u;
+    const uint32_t n = group_count != 0u
+                           ? switch_prefetch_log_ranges(log, groups, group_count, ranges, &total_pages, &unnamed_bytes)
+                           : 0u;
     if (groups != NULL) {
         kfree_data(groups, groups_bytes);
     }
@@ -247,7 +253,7 @@ void switch_prefetch_save_next(struct switch_record_entry **log_p, size_t log_by
     uint32_t built = 0;
     uint32_t list_files = 0;
     if (n != 0u) {
-        qsort(ranges, n, sizeof(*ranges), compare_ranges_qsort);
+        switch_heapsort(ranges, n, sizeof(*ranges), compare_ranges);
         uint64_t cap =
             switch_prefetch_run_capacity(n, total_pages, SWITCH_PREFETCH_MAX_RUN_PAGES, SWITCH_PREFETCH_MAX_GAP_PAGES);
         if (cap > SWITCH_PREFETCH_MAX_RUNS) {
@@ -258,7 +264,7 @@ void switch_prefetch_save_next(struct switch_record_entry **log_p, size_t log_by
         if (runs != NULL) {
             built = switch_prefetch_merge_runs(ranges, n, runs, cap, SWITCH_PREFETCH_MAX_RUN_PAGES,
                                                SWITCH_PREFETCH_MAX_GAP_PAGES, &list_files);
-            qsort(runs, built, sizeof(*runs), compare_runs_qsort);
+            switch_heapsort(runs, built, sizeof(*runs), compare_runs);
         }
     }
     if (ranges != NULL) {

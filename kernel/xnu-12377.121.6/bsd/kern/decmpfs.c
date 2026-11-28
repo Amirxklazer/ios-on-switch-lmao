@@ -1219,7 +1219,7 @@ decmpfs_fetch_uncompressed_data(vnode_t vp, decmpfs_cnode *cp, decmpfs_header *h
 		if (err == 0) {
 			uint64_t decompression_flags = decmpfs_cnode_get_decompression_flags(cp);
 			if (decompression_flags & DECMPFS_FLAGS_FORCE_FLUSH_ON_DECOMPRESS) {
-#if     !defined(__i386__) && !defined(__x86_64__)
+#if     !defined(__i386__) && !defined(__x86_64__) && !defined(ARM64_BOARD_CONFIG_BCM2837)
 				int i;
 				for (i = 0; i < nvec; i++) {
 					assert(vec[i].size >= 0 && vec[i].size <= UINT_MAX);

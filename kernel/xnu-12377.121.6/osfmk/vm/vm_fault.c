@@ -4610,7 +4610,8 @@ vm_map_lookup_object_and_lock_entry(
 
 	if (__improbable(vml_ctx_for_vaddr == NULL && !try_lock_entry &&
 	    (fault_type & VM_PROT_WRITE) &&
-	    os_atomic_load(&switch_vm_lazy_rw_global_active, relaxed) != 0u)) {
+	    os_atomic_load(&original_map->switch_lazy_rw, relaxed) != NULL &&
+	    switch_vm_lazy_rw_bounds_may_contain(&original_map->switch_lazy_rw_bounds, vaddr))) {
 		switch_vm_lazy_rw_fault(original_map, vaddr);
 	}
 
@@ -6889,7 +6890,8 @@ handle_copy_delay:
 		if (__improbable(kr == KERN_PROTECTION_FAILURE &&
 		    vml_ctx_for_vaddr == NULL &&
 		    (fault_type & VM_PROT_WRITE) &&
-		    os_atomic_load(&switch_vm_lazy_rw_global_active, relaxed) != 0u &&
+		    os_atomic_load(&original_map->switch_lazy_rw, relaxed) != NULL &&
+		    switch_vm_lazy_rw_bounds_may_contain(&original_map->switch_lazy_rw_bounds, vaddr) &&
 		    switch_vm_lazy_rw_page_active(original_map, vaddr))) {
 			goto RetryFault;
 		}

@@ -29,6 +29,7 @@
 #include <sys/sysctl.h>
 #include <sys/fcntl.h>
 #include <switch/a64x.h>
+#include <switch/a64x_cache.h>
 #include <switch/pretranslated.h>
 #include <mach-o/loader.h>
 #include <mach/mach_vm.h>
@@ -54,11 +55,12 @@
 
 #if CONFIG_A64X
 
-#define A64X_PAGE          4096u
-#define A64X_WORDS         (A64X_PAGE / 4)
-#define A64X_READ_CLUSTER  (128u * 1024u)
-#define A64X_STUB_INIT_CAP 1024u
-#define A64X_BRK_STUB      0xD4200020u /* brk #1: never executed (no branch reaches unused stub words) */
+#define A64X_PAGE                  4096u
+#define A64X_WORDS                 (A64X_PAGE / 4)
+#define A64X_READ_CLUSTER          (128u * 1024u)
+#define A64X_SINGLE_PASS_MAX_BYTES (32u * 1024u * 1024u)
+#define A64X_STUB_INIT_CAP         1024u
+#define A64X_BRK_STUB              0xD4200020u /* brk #1: never executed (no branch reaches unused stub words) */
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 /* statistics (sysctl kern.a64x.*) */
@@ -66,6 +68,7 @@ static uint64_t a64x_images, a64x_pages, a64x_stub_words, a64x_mismatch, a64x_tr
 static uint64_t a64x_cache_pages, a64x_images_native, a64x_images_marked, a64x_island_words;
 static uint64_t a64x_images_installed;
 static uint64_t a64x_jit_patches;
+static uint64_t a64x_image_cache_hits, a64x_image_cache_misses;
 #define A64X_INC(counter)        OSIncrementAtomic64((SInt64 *)&(counter))
 #define A64X_ADD(counter, delta) OSAddAtomic64((SInt64)(delta), (SInt64 *)&(counter))
 #else
@@ -75,14 +78,16 @@ static uint64_t a64x_jit_patches;
 
 LCK_GRP_DECLARE(a64x_lck_grp, "a64x");
 static LCK_MTX_DECLARE(a64x_plan_lock, &a64x_lck_grp);
+static LCK_MTX_DECLARE(a64x_cache_lock, &a64x_lck_grp);
+static struct a64x_cache_table a64x_image_cache;
 
 struct a64x_range {
     uint64_t lo, hi;
 };
 
+/* Immutable once published to a64x_image_cache; holds no vnode reference so vnode recycling is never pinned. */
 struct a64x_image {
     volatile SInt32 refs;
-    vnode_t vp;
     uint64_t text_off, text_size; /* executable segment, absolute file offsets */
     uint64_t stub_off;            /* file pages behind the stub mapping (contents replaced) */
     int64_t stub_delta;           /* stub mapping VA - executable segment VA */
@@ -96,9 +101,17 @@ struct a64x_image {
     uint32_t map_flags;        /* A64X_MAP_NO_PAC for plain arm64 */
     uint64_t changed;          /* words the scan rewrote */
     uint8_t *data;             /* [npages * 128]: 1 bit per word of the segment, set = data in __text */
+    size_t mem_bytes;
     bool has_vtemps;
-    bool stub_ended;
-    bool text_ended;
+};
+
+/* Per-mapping pager handle so apple_protect_pager_setup never aliases crypt_ops across processes
+ * and per-process stub-map fallback never mutates a shared cached a64x_image. */
+struct a64x_pager_ref {
+    volatile SInt32 refs;
+    struct a64x_image *im;
+    bool ended;
+    bool no_stubs;
 };
 
 static bool img_is_code(void *ctx, uint64_t off)
@@ -124,9 +137,6 @@ static bool img_is_code(void *ctx, uint64_t off)
 
 static void a64x_image_free(struct a64x_image *im)
 {
-    if (im->vp) {
-        vnode_rele(im->vp);
-    }
     if (im->cursor) {
         kfree_data(im->cursor, (size_t)(im->npages + 1) * sizeof(uint32_t));
     }
@@ -142,38 +152,53 @@ static void a64x_image_free(struct a64x_image *im)
     kfree_type(struct a64x_image, im);
 }
 
-static void a64x_image_release(void *ops)
+static void a64x_image_release(struct a64x_image *im)
 {
-    struct a64x_image *im = ops;
     if (OSDecrementAtomic(&im->refs) == 1) {
         a64x_image_free(im);
     }
 }
 
-static void a64x_stub_end(void *ops)
+static void a64x_pager_ref_release(struct a64x_pager_ref *ref)
 {
-    struct a64x_image *im = ops;
-    os_atomic_store(&im->stub_ended, true, release);
-    a64x_image_release(im);
+    if (OSDecrementAtomic(&ref->refs) == 1) {
+        kfree_type(struct a64x_pager_ref, ref);
+    }
 }
 
-static void a64x_text_end(void *ops)
+static struct a64x_pager_ref *a64x_pager_ref_new(struct a64x_image *im, bool no_stubs)
 {
-    struct a64x_image *im = ops;
-    os_atomic_store(&im->text_ended, true, release);
-    a64x_image_release(im);
+    struct a64x_pager_ref *ref = kalloc_type(struct a64x_pager_ref, Z_WAITOK | Z_ZERO);
+    if (!ref) {
+        return NULL;
+    }
+    OSIncrementAtomic(&im->refs);
+    ref->refs = 2; /* 1 for a64x_map_image local scope, 1 transferred to apple_protect_pager */
+    ref->im = im;
+    ref->no_stubs = no_stubs;
+    return ref;
+}
+
+static void a64x_pager_end(void *ops)
+{
+    struct a64x_pager_ref *ref = ops;
+    os_atomic_store(&ref->ended, true, release);
+    a64x_image_release(ref->im);
+    a64x_pager_ref_release(ref);
 }
 
 /* apple_protect transform for the executable segment */
 static int a64x_text_page(const void *src, void *dst, unsigned long long off, void *ops)
 {
-    struct a64x_image *im = ops;
+    const struct a64x_pager_ref *ref = ops;
+    struct a64x_image *im = ref->im;
     if (off < im->text_off || off >= im->text_off + (uint64_t)im->npages * A64X_PAGE) {
         bcopy(src, dst, A64X_PAGE);
         return 0;
     }
     uint32_t pg = (uint32_t)((off - im->text_off) / A64X_PAGE);
-    uint32_t c0 = im->cursor[pg], c1 = im->cursor[pg + 1];
+    uint32_t c0 = ref->no_stubs ? 0 : im->cursor[pg];
+    uint32_t c1 = ref->no_stubs ? 0 : im->cursor[pg + 1];
     struct a64x_code_map cm = {im, img_is_code, im->map_flags, NULL};
     bool ok = true;
     if (c1 > c0) {
@@ -182,7 +207,7 @@ static int a64x_text_page(const void *src, void *dst, unsigned long long off, vo
         uint32_t *chk = NULL;
         struct a64x_walk walk = {NULL, NULL, 0};
         struct a64x_walk *walkp = NULL;
-#if DEVELOPMENT || DEBUG
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_A64X_VERIFY_STUBS) && SWITCH_A64X_VERIFY_STUBS
         size_t chk_bytes = (size_t)(c1 - c0) * sizeof(uint32_t);
         scratch_bytes = chk_bytes + (im->has_vtemps ? A64X_WALK_BYTES(A64X_WORDS) : 0);
         scratch = kalloc_data(scratch_bytes, Z_WAITOK);
@@ -210,7 +235,7 @@ static int a64x_text_page(const void *src, void *dst, unsigned long long off, vo
         if (ok) {
             struct a64x_stub_region sr = {im->text_off + (uint64_t)im->stub_delta, chk, c1, c0, walkp};
             uint32_t end = a64x_translate_page(src, dst, A64X_WORDS, off, &cm, &sr, c0, NULL);
-#if DEVELOPMENT || DEBUG
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_A64X_VERIFY_STUBS) && SWITCH_A64X_VERIFY_STUBS
             if (end != c1 || bcmp(chk, im->stubs + c0, chk_bytes)) {
 #else
             if (end != c1) {
@@ -238,7 +263,8 @@ static int a64x_text_page(const void *src, void *dst, unsigned long long off, vo
 /* apple_protect transform for the stub mapping: the source page only provides validation */
 static int a64x_stub_page(const void *src, void *dst, unsigned long long off, void *ops)
 {
-    struct a64x_image *im = ops;
+    const struct a64x_pager_ref *ref = ops;
+    const struct a64x_image *im = ref->im;
     uint32_t *d = dst;
     (void)src;
     uint64_t w0 = (off - im->stub_off) / 4;
@@ -305,8 +331,16 @@ static int a64x_parse(const void *lcmds, size_t size, off_t slice_off, struct a6
             if (lc->cmdsize < sizeof(*sg) + (uint64_t)sg->nsects * sizeof(struct section_64)) {
                 return EBADMACHO;
             }
-            if (strncmp(sg->segname, SEG_PAGEZERO, sizeof(sg->segname)) && sg->vmaddr + sg->vmsize > lay->vm_end) {
-                lay->vm_end = sg->vmaddr + sg->vmsize;
+            if (strncmp(sg->segname, SEG_PAGEZERO, sizeof(sg->segname))) {
+                uint64_t sg_vm_end = 0, sg_file_end = 0;
+                if (os_add_overflow(sg->vmaddr, sg->vmsize, &sg_vm_end) ||
+                    os_add_overflow(sg->vmaddr, sg->filesize, &sg_file_end)) {
+                    return EBADMACHO;
+                }
+                uint64_t sg_end = MAX(sg_vm_end, sg_file_end);
+                if (sg_end > lay->vm_end) {
+                    lay->vm_end = sg_end;
+                }
             }
             const struct section_64 *ms = (const void *)(sg + 1);
             for (uint32_t s = 0; s < sg->nsects; s++) {
@@ -366,33 +400,107 @@ static int a64x_parse(const void *lcmds, size_t size, off_t slice_off, struct a6
         }
         p += lc->cmdsize;
     }
-    return nexec ? 0 : ENOEXEC;
+    if (!nexec) {
+        return ENOEXEC;
+    }
+    if (lay->vm_end < lay->exec_vmaddr) {
+        return EBADMACHO;
+    }
+    return 0;
+}
+
+static bool a64x_stubs_grow(struct a64x_image *im, uint32_t keep, uint32_t min_cap)
+{
+    uint32_t ncap = im->stubcap ? im->stubcap : A64X_STUB_INIT_CAP;
+    while (ncap < min_cap) {
+        if (ncap > UINT32_MAX / 2) {
+            return false;
+        }
+        ncap *= 2;
+    }
+    uint32_t *n = kalloc_data((size_t)ncap * sizeof(uint32_t), Z_WAITOK);
+    if (!n) {
+        return false;
+    }
+    if (im->stubs) {
+        if (keep) {
+            bcopy(im->stubs, n, (size_t)keep * sizeof(uint32_t));
+        }
+        kfree_data(im->stubs, (size_t)im->stubcap * sizeof(uint32_t));
+    }
+    im->stubs = n;
+    im->stubcap = ncap;
+    return true;
+}
+
+static int a64x_scan_page_words(struct a64x_image *im, uint32_t p, const uint32_t *page, uint32_t *out,
+                                struct a64x_walk *walk, struct a64x_stats *st, const struct a64x_code_map *cm,
+                                uint32_t *cursor_io)
+{
+    uint32_t cursor = *cursor_io;
+    uint64_t p_off = im->text_off + (uint64_t)p * A64X_PAGE;
+    uint32_t next;
+    for (;;) {
+        if (im->stubcap - cursor < A64X_STUB_MAX && !a64x_stubs_grow(im, cursor, cursor + A64X_STUB_MAX)) {
+            return ENOMEM;
+        }
+        bzero(st, sizeof(*st));
+        struct a64x_stub_region sr = {im->text_off + (uint64_t)im->stub_delta, im->stubs, im->stubcap, 0, walk};
+        next = a64x_translate_page(page, out, A64X_WORDS, p_off, cm, &sr, cursor, st);
+        if (im->stubcap - next >= A64X_STUB_MAX) {
+            break;
+        }
+        if (!a64x_stubs_grow(im, cursor, next + A64X_STUB_MAX)) {
+            return ENOMEM;
+        }
+    }
+    im->cursor[p] = cursor;
+    *cursor_io = next;
+    if (st->stubs[A64X_FP16] || st->stubs[A64X_FCMA] || st->stubs[A64X_RDM]) {
+        im->has_vtemps = true;
+    }
+    for (uint32_t i = 0; i < A64X_WORDS; i++) {
+        im->changed += out[i] != page[i];
+    }
+    return 0;
+}
+
+static int a64x_read_text_chunk(vnode_t vp, uint64_t off, uint32_t *dst, uint32_t bytes)
+{
+    int resid = 0;
+    bzero(dst, bytes);
+    return vn_rdwr(UIO_READ, vp, (caddr_t)dst, (int)bytes, (off_t)off, UIO_SYSSPACE, IO_NODELOCKED,
+                   vfs_context_ucred(vfs_context_kernel()), &resid, current_proc());
 }
 
 /*
- * Data islands (a64x_islands_*): function starts and data-in-code ranges from the image's LINKEDIT, then one pass
- * over the segment. Words found to be data leave the code map (img_is_code), so neither the scan nor the pager
- * touches them. Without LC_FUNCTION_STARTS the runs are cut at padding and terminators only.
+ * Single disk-read pass over __TEXT: loads LC_FUNCTION_STARTS and LC_DATA_IN_CODE, reads __TEXT once into a
+ * temporary pageable buffer (falling back to two clustered passes only on >32 MiB __TEXT or low memory),
+ * finds data islands, and lays out stubs. stub_delta must be fixed before calling.
  */
-static int a64x_find_islands(struct a64x_image *im, const struct a64x_layout *lay, off_t slice_off)
+static int a64x_build_image(struct a64x_image *im, vnode_t vp, const struct a64x_layout *lay, off_t slice_off)
 {
     _Static_assert(A64X_MAX_SECTIONS <= 64, "cand_hit bitmask");
-    size_t nbits = (size_t)im->npages * A64X_WORDS, nbytes = nbits / 8;
+    size_t nbits = (size_t)im->npages * A64X_WORDS;
+    size_t nbytes = nbits / 8;
     uint8_t *fs = NULL;
     uint64_t cand_hit = 0;
     int error = 0;
-    size_t cluster_pages = MIN((size_t)im->npages, (size_t)(A64X_READ_CLUSTER / A64X_PAGE));
-    size_t cluster_bytes = cluster_pages ? cluster_pages * A64X_PAGE : A64X_PAGE;
-    uint32_t *cluster = kalloc_data(cluster_bytes, Z_WAITOK);
-    im->data = kalloc_data(nbytes, Z_WAITOK | Z_ZERO);
     int resid = 0;
+
+    if (nbytes) {
+        im->data = kalloc_data(nbytes, Z_WAITOK | Z_ZERO);
+        if (!im->data) {
+            return ENOMEM;
+        }
+    }
     if (lay->fs_size && lay->fs_size <= (1u << 24)) {
         uint8_t *buf = kalloc_data(lay->fs_size, Z_WAITOK);
         if (nbytes) {
             fs = kalloc_data(nbytes, Z_WAITOK | Z_ZERO);
         }
         if (buf &&
-            !vn_rdwr(UIO_READ, im->vp, (caddr_t)buf, (int)lay->fs_size, slice_off + lay->fs_off, UIO_SYSSPACE,
+            !vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)lay->fs_size, slice_off + lay->fs_off, UIO_SYSSPACE,
                      IO_NODELOCKED, vfs_context_ucred(vfs_context_kernel()), &resid, current_proc()) &&
             !resid) {
             uint64_t addr = lay->text_vmaddr;
@@ -439,6 +547,7 @@ static int a64x_find_islands(struct a64x_image *im, const struct a64x_layout *la
             kfree_data(buf, lay->fs_size);
         }
     }
+
     uint32_t nrange = lay->nsect;
     for (uint32_t c = 0; c < lay->ncand; c++) {
         if (cand_hit & (1ull << c)) {
@@ -447,13 +556,13 @@ static int a64x_find_islands(struct a64x_image *im, const struct a64x_layout *la
     }
     if (nrange > A64X_MAX_SECTIONS) {
         error = ENOTSUP;
-        goto out;
+        goto out_fs;
     }
     if (nrange) {
         im->ranges = kalloc_data(nrange * sizeof(struct a64x_range), Z_WAITOK);
         if (!im->ranges) {
             error = ENOMEM;
-            goto out;
+            goto out_fs;
         }
         im->ranges_cap = nrange;
         if (lay->nsect) {
@@ -465,7 +574,7 @@ static int a64x_find_islands(struct a64x_image *im, const struct a64x_layout *la
                 uint64_t hi = 0;
                 if (os_add_overflow(lay->cand[c].off, lay->cand[c].size, &hi)) {
                     error = EBADMACHO;
-                    goto out;
+                    goto out_fs;
                 }
                 im->ranges[nr].lo = lay->cand[c].off;
                 im->ranges[nr].hi = hi;
@@ -491,13 +600,10 @@ static int a64x_find_islands(struct a64x_image *im, const struct a64x_layout *la
         }
         im->nranges = merged;
     }
-    if (!cluster || !im->data) {
-        goto out;
-    }
-    if (lay->dic_size && lay->dic_size <= (1u << 20)) {
+    if (lay->dic_size && lay->dic_size <= (1u << 20) && im->data) {
         uint8_t *buf = kalloc_data(lay->dic_size, Z_WAITOK);
         if (buf &&
-            !vn_rdwr(UIO_READ, im->vp, (caddr_t)buf, (int)lay->dic_size, slice_off + lay->dic_off, UIO_SYSSPACE,
+            !vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)lay->dic_size, slice_off + lay->dic_off, UIO_SYSSPACE,
                      IO_NODELOCKED, vfs_context_ucred(vfs_context_kernel()), &resid, current_proc()) &&
             !resid) {
             for (uint32_t q = 0; q + sizeof(struct data_in_code_entry) <= lay->dic_size;
@@ -516,144 +622,111 @@ static int a64x_find_islands(struct a64x_image *im, const struct a64x_layout *la
             kfree_data(buf, lay->dic_size);
         }
     }
-    struct a64x_islands is = {im->data, fs, 0, 0, false, false, 0, 0, 0, 0};
-    uint8_t *dic_only = im->data;
-    im->data = NULL; /* the pass sees instruction sections only, not the islands it is finding */
-    struct a64x_code_map cm = {im, img_is_code, im->map_flags, NULL};
-    for (uint32_t pg = 0; pg < im->npages;) {
-        uint32_t np = (uint32_t)MIN((size_t)(im->npages - pg), cluster_pages);
-        uint32_t bytes = np * A64X_PAGE;
-        uint64_t off = im->text_off + (uint64_t)pg * A64X_PAGE;
-        bzero(cluster, bytes);
-        if (vn_rdwr(UIO_READ, im->vp, (caddr_t)cluster, (int)bytes, (off_t)off, UIO_SYSSPACE, IO_NODELOCKED,
-                    vfs_context_ucred(vfs_context_kernel()), &resid, current_proc())) {
-            break;
-        }
-        for (uint32_t j = 0; j < np; j++) {
-            uint32_t p = pg + j;
-            a64x_islands_page(&is, cluster + (size_t)j * A64X_WORDS, A64X_WORDS, (uint64_t)p * A64X_WORDS,
-                              im->text_off + (uint64_t)p * A64X_PAGE, &cm);
-        }
-        pg += np;
-    }
-    a64x_islands_end(&is, nbits);
-    im->data = dic_only;
-    if (is.runs) {
-        A64X_ADD(a64x_island_words, is.words);
-    }
-out:
-    if (fs) {
-        kfree_data(fs, nbytes);
-    }
-    if (cluster) {
-        kfree_data(cluster, cluster_bytes);
-    }
-    return error;
-}
 
-static bool a64x_stubs_grow(struct a64x_image *im, uint32_t keep, uint32_t min_cap)
-{
-    uint32_t ncap = im->stubcap ? im->stubcap : A64X_STUB_INIT_CAP;
-    while (ncap < min_cap) {
-        if (ncap > UINT32_MAX / 2) {
-            return false;
-        }
-        ncap *= 2;
+    if (im->npages == 0) {
+        goto out_fs;
     }
-    uint32_t *n = kalloc_data((size_t)ncap * sizeof(uint32_t), Z_WAITOK);
-    if (!n) {
-        return false;
-    }
-    if (im->stubs) {
-        if (keep) {
-            bcopy(im->stubs, n, (size_t)keep * sizeof(uint32_t));
-        }
-        kfree_data(im->stubs, (size_t)im->stubcap * sizeof(uint32_t));
-    }
-    im->stubs = n;
-    im->stubcap = ncap;
-    return true;
-}
 
-/* read the executable segment once and lay out its stubs; stub_delta must be fixed before */
-static int a64x_scan(struct a64x_image *im)
-{
-    size_t cluster_pages = MIN((size_t)im->npages, (size_t)(A64X_READ_CLUSTER / A64X_PAGE));
-    size_t cluster_bytes = cluster_pages ? cluster_pages * A64X_PAGE : A64X_PAGE;
-    uint32_t *cluster = kalloc_data(cluster_bytes, Z_WAITOK);
     uint32_t *out = kalloc_data(A64X_PAGE, Z_WAITOK);
     void *walk_buf = kalloc_data(A64X_WALK_BYTES(A64X_WORDS), Z_WAITOK);
     struct a64x_stats *st = kalloc_type(struct a64x_stats, Z_WAITOK);
-    if (!cluster || !out || !walk_buf || !st) {
-        if (st) {
-            kfree_type(struct a64x_stats, st);
-        }
-        if (cluster) {
-            kfree_data(cluster, cluster_bytes);
-        }
-        if (out) {
-            kfree_data(out, A64X_PAGE);
-        }
-        if (walk_buf) {
-            kfree_data(walk_buf, A64X_WALK_BYTES(A64X_WORDS));
-        }
-        return ENOMEM;
+    if (!out || !walk_buf || !st) {
+        error = ENOMEM;
+        goto out_scan_scratch;
     }
+    if (!a64x_stubs_grow(im, 0, A64X_STUB_INIT_CAP)) {
+        error = ENOMEM;
+        goto out_scan_scratch;
+    }
+
+    size_t text_bytes = (size_t)im->npages * A64X_PAGE;
+    uint32_t *text_buf = NULL;
+    vm_offset_t text_kmem = 0;
+    vm_size_t text_kmem_size = 0;
+    if (text_bytes <= A64X_READ_CLUSTER) {
+        text_buf = kalloc_data(text_bytes, Z_WAITOK);
+    } else if (text_bytes <= A64X_SINGLE_PASS_MAX_BYTES) {
+        text_kmem_size = round_page(text_bytes);
+        if (kmem_alloc(kernel_map, &text_kmem, text_kmem_size, KMA_DATA | KMA_PAGEABLE, VM_KERN_MEMORY_FILE) ==
+            KERN_SUCCESS) {
+            text_buf = (uint32_t *)text_kmem;
+        }
+    }
+
     struct a64x_walk walk = a64x_walk_in(walk_buf, A64X_WORDS);
     struct a64x_code_map cm = {im, img_is_code, im->map_flags, NULL};
     uint32_t cursor = 0;
-    int error = 0;
-    if (im->npages && !a64x_stubs_grow(im, 0, A64X_STUB_INIT_CAP)) {
-        error = ENOMEM;
-    }
-    for (uint32_t pg = 0; pg < im->npages && !error;) {
-        uint32_t np = (uint32_t)MIN((size_t)(im->npages - pg), cluster_pages);
-        uint32_t bytes = np * A64X_PAGE;
-        int resid = 0;
-        uint64_t off = im->text_off + (uint64_t)pg * A64X_PAGE;
-        bzero(cluster, bytes);
-        error = vn_rdwr(UIO_READ, im->vp, (caddr_t)cluster, (int)bytes, (off_t)off, UIO_SYSSPACE, IO_NODELOCKED,
-                        vfs_context_ucred(vfs_context_kernel()), &resid, current_proc());
-        if (error) {
-            break;
+
+    if (text_buf != NULL) {
+        size_t chunk_pages = MIN((size_t)im->npages, (size_t)(A64X_READ_CLUSTER / A64X_PAGE));
+        for (uint32_t pg = 0; pg < im->npages && !error;) {
+            uint32_t np = (uint32_t)MIN((size_t)(im->npages - pg), chunk_pages);
+            error = a64x_read_text_chunk(vp, im->text_off + (uint64_t)pg * A64X_PAGE,
+                                         text_buf + (size_t)pg * A64X_WORDS, np * A64X_PAGE);
+            pg += np;
         }
-        for (uint32_t j = 0; j < np && !error; j++) {
-            uint32_t p = pg + j;
-            const uint32_t *page = cluster + (size_t)j * A64X_WORDS;
-            uint64_t p_off = im->text_off + (uint64_t)p * A64X_PAGE;
-            uint32_t next;
-            for (;;) {
-                if (im->stubcap - cursor < A64X_STUB_MAX &&
-                    !a64x_stubs_grow(im, cursor, cursor + A64X_STUB_MAX)) {
-                    error = ENOMEM;
-                    break;
-                }
-                bzero(st, sizeof(*st));
-                struct a64x_stub_region sr = {im->text_off + (uint64_t)im->stub_delta, im->stubs, im->stubcap, 0,
-                                              &walk};
-                next = a64x_translate_page(page, out, A64X_WORDS, p_off, &cm, &sr, cursor, st);
-                if (im->stubcap - next >= A64X_STUB_MAX) {
-                    break;
-                }
-                if (!a64x_stubs_grow(im, cursor, next + A64X_STUB_MAX)) {
-                    error = ENOMEM;
-                    break;
-                }
+        if (!error) {
+            struct a64x_islands is = {im->data, fs, 0, 0, false, false, 0, 0, 0, 0};
+            uint8_t *dic_only = im->data;
+            im->data = NULL;
+            for (uint32_t p = 0; p < im->npages; p++) {
+                a64x_islands_page(&is, text_buf + (size_t)p * A64X_WORDS, A64X_WORDS, (uint64_t)p * A64X_WORDS,
+                                  im->text_off + (uint64_t)p * A64X_PAGE, &cm);
             }
-            if (error) {
-                break;
+            a64x_islands_end(&is, nbits);
+            im->data = dic_only;
+            if (is.runs) {
+                A64X_ADD(a64x_island_words, is.words);
             }
-            im->cursor[p] = cursor;
-            cursor = next;
-            if (st->stubs[A64X_FP16] || st->stubs[A64X_FCMA] || st->stubs[A64X_RDM]) {
-                im->has_vtemps = true;
-            }
-            for (uint32_t i = 0; i < A64X_WORDS; i++) {
-                im->changed += out[i] != page[i];
+            for (uint32_t p = 0; p < im->npages && !error; p++) {
+                error = a64x_scan_page_words(im, p, text_buf + (size_t)p * A64X_WORDS, out, &walk, st, &cm, &cursor);
             }
         }
-        pg += np;
+        if (text_kmem != 0) {
+            kmem_free(kernel_map, text_kmem, text_kmem_size);
+        } else {
+            kfree_data(text_buf, text_bytes);
+        }
+    } else {
+        size_t cluster_pages = MIN((size_t)im->npages, (size_t)(A64X_READ_CLUSTER / A64X_PAGE));
+        size_t cluster_bytes = cluster_pages * A64X_PAGE;
+        uint32_t *cluster = kalloc_data(cluster_bytes, Z_WAITOK);
+        if (!cluster) {
+            error = ENOMEM;
+        } else {
+            struct a64x_islands is = {im->data, fs, 0, 0, false, false, 0, 0, 0, 0};
+            uint8_t *dic_only = im->data;
+            im->data = NULL;
+            for (uint32_t pg = 0; pg < im->npages;) {
+                uint32_t np = (uint32_t)MIN((size_t)(im->npages - pg), cluster_pages);
+                if (a64x_read_text_chunk(vp, im->text_off + (uint64_t)pg * A64X_PAGE, cluster, np * A64X_PAGE)) {
+                    break;
+                }
+                for (uint32_t j = 0; j < np; j++) {
+                    uint32_t p = pg + j;
+                    a64x_islands_page(&is, cluster + (size_t)j * A64X_WORDS, A64X_WORDS, (uint64_t)p * A64X_WORDS,
+                                      im->text_off + (uint64_t)p * A64X_PAGE, &cm);
+                }
+                pg += np;
+            }
+            a64x_islands_end(&is, nbits);
+            im->data = dic_only;
+            if (is.runs) {
+                A64X_ADD(a64x_island_words, is.words);
+            }
+            for (uint32_t pg = 0; pg < im->npages && !error;) {
+                uint32_t np = (uint32_t)MIN((size_t)(im->npages - pg), cluster_pages);
+                error = a64x_read_text_chunk(vp, im->text_off + (uint64_t)pg * A64X_PAGE, cluster, np * A64X_PAGE);
+                for (uint32_t j = 0; j < np && !error; j++) {
+                    error = a64x_scan_page_words(im, pg + j, cluster + (size_t)j * A64X_WORDS, out, &walk, st, &cm,
+                                                 &cursor);
+                }
+                pg += np;
+            }
+            kfree_data(cluster, cluster_bytes);
+        }
     }
+
     im->cursor[im->npages] = cursor;
     im->nstub = cursor;
     if (!error) {
@@ -671,11 +744,96 @@ static int a64x_scan(struct a64x_image *im)
             }
         }
     }
-    kfree_type(struct a64x_stats, st);
-    kfree_data(cluster, cluster_bytes);
-    kfree_data(out, A64X_PAGE);
-    kfree_data(walk_buf, A64X_WALK_BYTES(A64X_WORDS));
+
+out_scan_scratch:
+    if (st) {
+        kfree_type(struct a64x_stats, st);
+    }
+    if (out) {
+        kfree_data(out, A64X_PAGE);
+    }
+    if (walk_buf) {
+        kfree_data(walk_buf, A64X_WALK_BYTES(A64X_WORDS));
+    }
+out_fs:
+    if (fs) {
+        kfree_data(fs, nbytes);
+    }
     return error;
+}
+
+static size_t a64x_image_mem_bytes(const struct a64x_image *im)
+{
+    return sizeof(*im) + (im->cursor ? (size_t)(im->npages + 1) * sizeof(uint32_t) : 0) +
+           (im->stubs ? (size_t)im->stubcap * sizeof(uint32_t) : 0) +
+           (im->ranges ? (size_t)im->ranges_cap * sizeof(struct a64x_range) : 0) +
+           (im->data ? (size_t)im->npages * (A64X_WORDS / 8) : 0);
+}
+
+__attribute__((noinline)) static bool a64x_build_cache_key(vnode_t vp, off_t slice_off, const struct a64x_layout *lay,
+                                                           int64_t stub_delta, uint32_t map_flags,
+                                                           struct a64x_cache_key *key)
+{
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    VATTR_WANTED(&va, va_modify_time);
+    VATTR_WANTED(&va, va_change_time);
+    if (vnode_getattr(vp, &va, vfs_context_kernel()) != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size) ||
+        !VATTR_IS_SUPPORTED(&va, va_modify_time) || !VATTR_IS_SUPPORTED(&va, va_change_time)) {
+        return false;
+    }
+    bzero(key, sizeof(*key));
+    key->vnode_tag = (uintptr_t)vp;
+    key->vid = vnode_vid(vp);
+    key->map_flags = map_flags;
+    key->slice_off = (int64_t)slice_off;
+    key->text_off = lay->exec_fileoff;
+    key->text_size = lay->exec_filesize;
+    key->stub_delta = stub_delta;
+    key->file_size = va.va_data_size;
+    key->mtime_sec = va.va_modify_time.tv_sec;
+    key->mtime_nsec = va.va_modify_time.tv_nsec;
+    key->ctime_sec = va.va_change_time.tv_sec;
+    key->ctime_nsec = va.va_change_time.tv_nsec;
+    return true;
+}
+
+static struct a64x_image *a64x_cache_get_image(const struct a64x_cache_key *key)
+{
+    lck_mtx_lock(&a64x_cache_lock);
+    struct a64x_image *im = a64x_cache_lookup(&a64x_image_cache, key);
+    if (im != NULL) {
+        OSIncrementAtomic(&im->refs);
+    }
+    lck_mtx_unlock(&a64x_cache_lock);
+    return im;
+}
+
+__attribute__((noinline)) static struct a64x_image *a64x_cache_put_image(const struct a64x_cache_key *key,
+                                                                         struct a64x_image *im)
+{
+    void *evicted[A64X_CACHE_CAP];
+    uint32_t evicted_count = 0;
+    bool inserted = false;
+
+    lck_mtx_lock(&a64x_cache_lock);
+    struct a64x_image *res = a64x_cache_insert(&a64x_image_cache, key, im, im->mem_bytes, A64X_CACHE_MAX_BYTES, evicted,
+                                               &evicted_count, &inserted);
+    if (res != im) {
+        OSIncrementAtomic(&res->refs);
+    } else if (inserted) {
+        OSIncrementAtomic(&im->refs);
+    }
+    lck_mtx_unlock(&a64x_cache_lock);
+
+    for (uint32_t i = 0; i < evicted_count; i++) {
+        a64x_image_release((struct a64x_image *)evicted[i]);
+    }
+    if (res != im) {
+        a64x_image_release(im);
+    }
+    return res;
 }
 
 /* An installed copy of a staged system app (switch_pretranslated_translation): its executable segment is the tree's
@@ -725,92 +883,150 @@ static int a64x_map_image(vm_map_t map, struct vnode *vp, off_t slice_off, const
             return error;
         }
     }
-    struct a64x_image *im = kalloc_type(struct a64x_image, Z_WAITOK | Z_ZERO);
-    if (!im) {
-        return ENOMEM;
-    }
-    im->map_flags = kind == A64X_IMAGE_ARM64 ? A64X_MAP_NO_PAC : 0;
-    im->refs = 1; /* local owner reference; each pager takes its own ref before vm_map_apple_protected */
-    im->text_off = lay->exec_fileoff;
-    im->text_size = lay->exec_filesize;
-    im->npages = (uint32_t)((lay->exec_filesize + A64X_PAGE - 1) / A64X_PAGE);
-    im->cursor = kalloc_data((size_t)(im->npages + 1) * sizeof(uint32_t), Z_WAITOK | Z_ZERO);
-    if (!im->cursor) {
-        a64x_image_release(im);
-        return ENOMEM;
-    }
-    if (vnode_ref(vp)) {
-        a64x_image_release(im);
-        return EIO;
-    }
-    im->vp = vp;
-
     /* stubs go right after the image (same distance in every process) */
-    vm_map_offset_t image_end = exec_va + (lay->vm_end - lay->exec_vmaddr);
+    uint64_t image_span = lay->vm_end - lay->exec_vmaddr;
+    vm_map_offset_t image_end = 0;
+    if (os_add_overflow(exec_va, image_span, &image_end)) {
+        return EBADMACHO;
+    }
     vm_map_offset_t stub_va = vm_map_round_page(image_end, vm_map_page_mask(map));
-    im->stub_delta = (int64_t)(stub_va - exec_va);
-    int error = a64x_find_islands(im, lay, slice_off);
-    if (!error) {
-        error = a64x_scan(im);
+    if (stub_va < exec_va || (stub_va - exec_va) > (uint64_t)INT64_MAX) {
+        return EBADMACHO;
     }
-    if (error) {
-        a64x_image_release(im);
-        printf("a64x: %s: translation failed (%d)\n", vp->v_name ? vp->v_name : "?", error);
-        return error;
+    int64_t stub_delta = (int64_t)(stub_va - exec_va);
+    uint32_t map_flags = kind == A64X_IMAGE_ARM64 ? A64X_MAP_NO_PAC : 0;
+
+    struct a64x_cache_key cache_key;
+    bool cacheable = a64x_build_cache_key(vp, slice_off, lay, stub_delta, map_flags, &cache_key);
+    struct a64x_image *im = cacheable ? a64x_cache_get_image(&cache_key) : NULL;
+    if (im != NULL) {
+        A64X_INC(a64x_image_cache_hits);
+    } else {
+        A64X_INC(a64x_image_cache_misses);
+        im = kalloc_type(struct a64x_image, Z_WAITOK | Z_ZERO);
+        if (!im) {
+            return ENOMEM;
+        }
+        im->map_flags = map_flags;
+        im->refs = 1;
+        im->text_off = lay->exec_fileoff;
+        im->text_size = lay->exec_filesize;
+        im->stub_off = im->text_off & ~(uint64_t)PAGE_MASK;
+        im->stub_delta = stub_delta;
+        im->npages = (uint32_t)((lay->exec_filesize + A64X_PAGE - 1) / A64X_PAGE);
+        im->cursor = kalloc_data((size_t)(im->npages + 1) * sizeof(uint32_t), Z_WAITOK | Z_ZERO);
+        if (!im->cursor) {
+            a64x_image_release(im);
+            return ENOMEM;
+        }
+        int build_err = a64x_build_image(im, vp, lay, slice_off);
+        if (build_err) {
+            a64x_image_release(im);
+            printf("a64x: %s: translation failed (%d)\n", vp->v_name ? vp->v_name : "?", build_err);
+            return build_err;
+        }
+        if (kind == A64X_IMAGE_ARM64 && im->changed == 0) {
+            /* Retain only the lightweight metadata in cache for clean plain-arm64 binaries. */
+            if (im->cursor) {
+                kfree_data(im->cursor, (size_t)(im->npages + 1) * sizeof(uint32_t));
+                im->cursor = NULL;
+            }
+            if (im->stubs) {
+                kfree_data(im->stubs, (size_t)im->stubcap * sizeof(uint32_t));
+                im->stubs = NULL;
+                im->stubcap = 0;
+            }
+            if (im->ranges) {
+                kfree_data(im->ranges, im->ranges_cap * sizeof(struct a64x_range));
+                im->ranges = NULL;
+                im->ranges_cap = 0;
+                im->nranges = 0;
+            }
+            if (im->data) {
+                kfree_data(im->data, (size_t)im->npages * (A64X_WORDS / 8));
+                im->data = NULL;
+            }
+        }
+        im->mem_bytes = a64x_image_mem_bytes(im);
+        if (cacheable) {
+            im = a64x_cache_put_image(&cache_key, im);
+        }
     }
+
     if (kind == A64X_IMAGE_ARM64 && im->changed == 0) {
         /* plain arm64 with nothing the A57 lacks: keep the file's own mapping (byte-identical, no pager) */
         a64x_image_release(im);
         A64X_INC(a64x_images_native);
         return 0;
     }
+
+    int error = 0;
+    vm_map_size_t text_map_size = vm_map_round_page(im->text_size, vm_map_page_mask(map));
+    vm_map_offset_t text_end = 0;
+    if (os_add_overflow(exec_va, text_map_size, &text_end)) {
+        a64x_image_release(im);
+        return EBADMACHO;
+    }
     vm_map_size_t stub_size = vm_map_round_page((vm_map_size_t)im->nstub * 4, vm_map_page_mask(map));
+    vm_map_offset_t stub_end = 0;
     bool stub_mapped = false;
-    if (im->nstub) {
-        /* back the stub mapping with validated pages of the same file: the executable segment itself */
-        im->stub_off = im->text_off & ~(uint64_t)PAGE_MASK;
-        if (stub_size > vm_map_round_page(im->text_size, vm_map_page_mask(map))) {
+    bool no_stubs = (im->nstub == 0);
+    if (!no_stubs) {
+        if ((im->text_off & PAGE_MASK) != 0 || os_add_overflow(stub_va, stub_size, &stub_end)) {
+            no_stubs = true;
+        } else if (stub_size > text_map_size) {
             error = EFBIG;
         }
     }
-    if (!error && im->nstub) {
+    if (!error && !no_stubs) {
         memory_object_control_t control = ubc_getobject(vp, UBC_FLAGS_NONE);
         vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED();
+        vmk_flags.vmkf_no_copy_on_read = 1;
         kern_return_t kr = vm_map_enter_mem_object_control(map, &stub_va, stub_size, 0, vmk_flags, control,
                                                            im->stub_off, TRUE, VM_PROT_READ | VM_PROT_EXECUTE,
                                                            VM_PROT_READ | VM_PROT_EXECUTE, VM_INHERIT_DEFAULT);
         if (kr != KERN_SUCCESS) {
-            /* the address after the image is taken: no stubs, LSE goes to the trap path */
+            /* the address after the image is taken: keep shared im immutable and fall back to trap path */
             printf("a64x: no room for %u stub words after the image (kr %d)\n", im->nstub, kr);
-            im->nstub = 0;
-            bzero(im->cursor, (size_t)(im->npages + 1) * sizeof(uint32_t));
+            no_stubs = true;
         } else {
             stub_mapped = true;
-            OSIncrementAtomic(&im->refs);
-            struct pager_crypt_info ci = {a64x_stub_page, a64x_stub_end, im, 0};
-            kr = vm_map_apple_protected(map, stub_va, stub_va + stub_size, (vm_object_offset_t)-1, &ci,
-                                        CRYPTID_APP_ENCRYPTION);
-            if (kr != KERN_SUCCESS) {
-                printf("a64x: stub mapping not translated (kr %d)\n", kr);
-                if (!os_atomic_load(&im->stub_ended, acquire)) {
-                    a64x_image_release(im);
+            struct a64x_pager_ref *stub_ref = a64x_pager_ref_new(im, false);
+            if (!stub_ref) {
+                error = ENOMEM;
+            } else {
+                struct pager_crypt_info ci = {a64x_stub_page, a64x_pager_end, stub_ref, 0};
+                kr =
+                    vm_map_apple_protected(map, stub_va, stub_end, (vm_object_offset_t)-1, &ci, CRYPTID_APP_ENCRYPTION);
+                if (kr != KERN_SUCCESS) {
+                    printf("a64x: stub mapping not translated (kr %d)\n", kr);
+                    if (!os_atomic_load(&stub_ref->ended, acquire)) {
+                        a64x_image_release(im);
+                        a64x_pager_ref_release(stub_ref);
+                    }
+                    error = EIO;
                 }
-                error = EIO;
+                a64x_pager_ref_release(stub_ref);
             }
         }
     }
     if (!error) {
-        OSIncrementAtomic(&im->refs);
-        struct pager_crypt_info ci = {a64x_text_page, a64x_text_end, im, 0};
-        vm_map_offset_t end = exec_va + vm_map_round_page(im->text_size, vm_map_page_mask(map));
-        kern_return_t kr =
-            vm_map_apple_protected(map, exec_va, end, (vm_object_offset_t)-1, &ci, CRYPTID_APP_ENCRYPTION);
-        if (kr != KERN_SUCCESS) {
-            printf("a64x: text not translated (kr %d)\n", kr);
-            if (!os_atomic_load(&im->text_ended, acquire)) {
-                a64x_image_release(im);
+        struct a64x_pager_ref *text_ref = a64x_pager_ref_new(im, no_stubs);
+        if (!text_ref) {
+            error = ENOMEM;
+        } else {
+            struct pager_crypt_info ci = {a64x_text_page, a64x_pager_end, text_ref, 0};
+            kern_return_t kr =
+                vm_map_apple_protected(map, exec_va, text_end, (vm_object_offset_t)-1, &ci, CRYPTID_APP_ENCRYPTION);
+            if (kr != KERN_SUCCESS) {
+                printf("a64x: text not translated (kr %d)\n", kr);
+                if (!os_atomic_load(&text_ref->ended, acquire)) {
+                    a64x_image_release(im);
+                    a64x_pager_ref_release(text_ref);
+                }
+                error = EIO;
             }
-            error = EIO;
+            a64x_pager_ref_release(text_ref);
         }
     }
     if (error) {
@@ -822,7 +1038,9 @@ static int a64x_map_image(vm_map_t map, struct vnode *vp, off_t slice_off, const
         return error;
     }
     A64X_INC(a64x_images);
-    A64X_ADD(a64x_stub_words, im->nstub);
+    if (!no_stubs) {
+        A64X_ADD(a64x_stub_words, im->nstub);
+    }
     a64x_image_release(im);
     return 0;
 }
@@ -1423,6 +1641,10 @@ SYSCTL_QUAD(_kern_a64x, OID_AUTO, images_installed, CTLFLAG_RD | CTLFLAG_LOCKED 
             "");
 /* words of __text found to be data (assembler tables) and left untranslated */
 SYSCTL_QUAD(_kern_a64x, OID_AUTO, island_words, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &a64x_island_words, "");
+SYSCTL_QUAD(_kern_a64x, OID_AUTO, image_cache_hits, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &a64x_image_cache_hits,
+            "");
+SYSCTL_QUAD(_kern_a64x, OID_AUTO, image_cache_misses, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &a64x_image_cache_misses, "");
 #endif
 
 bool switch_a64x_mmap_refused(vm_map_t map, struct vnode *vp, off_t file_pos, vm_map_offset_t addr, vm_map_size_t size)

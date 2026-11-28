@@ -118,11 +118,11 @@ static inline bool switch_pace_inflight_done(struct switch_prefetch_pace *p, uin
     uint64_t next = 0;
     for (;;) {
         next = cur > bytes ? cur - bytes : 0u;
-        if (__atomic_compare_exchange_n(&p->inflight_bytes, &cur, next, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        if (__atomic_compare_exchange_n(&p->inflight_bytes, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             break;
         }
     }
-    return __atomic_load_n(&p->waiting, __ATOMIC_SEQ_CST) != 0u &&
+    return __atomic_load_n(&p->waiting, __ATOMIC_ACQUIRE) != 0u &&
            (next == 0u || __atomic_load_n(&p->replay_stop, __ATOMIC_RELAXED) != 0u || switch_pace_can_issue(p));
 }
 
@@ -136,8 +136,8 @@ static inline bool switch_pace_on_used(struct switch_prefetch_pace *p)
     if (__builtin_expect(__atomic_load_n(&p->active, __ATOMIC_RELAXED) == 0u, 1)) {
         return false;
     }
-    (void)__atomic_fetch_add(&p->used_pages, 1u, __ATOMIC_SEQ_CST);
-    return __atomic_load_n(&p->waiting, __ATOMIC_SEQ_CST) != 0u && switch_pace_can_issue(p);
+    (void)__atomic_fetch_add(&p->used_pages, 1u, __ATOMIC_ACQ_REL);
+    return __atomic_load_n(&p->waiting, __ATOMIC_ACQUIRE) != 0u && switch_pace_can_issue(p);
 }
 
 static inline bool switch_pace_on_reclaimed(struct switch_prefetch_pace *p)
@@ -145,7 +145,7 @@ static inline bool switch_pace_on_reclaimed(struct switch_prefetch_pace *p)
     if (__builtin_expect(__atomic_load_n(&p->active, __ATOMIC_RELAXED) == 0u, 1)) {
         return false;
     }
-    (void)__atomic_fetch_add(&p->reclaimed_pages, 1u, __ATOMIC_SEQ_CST);
+    (void)__atomic_fetch_add(&p->reclaimed_pages, 1u, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&p->replayed_pages, __ATOMIC_RELAXED) > 0u &&
         __atomic_load_n(&p->first_reclaim, __ATOMIC_RELAXED) == 0u) {
         uint32_t expected = 0u;
@@ -161,36 +161,36 @@ static inline bool switch_pace_on_reclaimed(struct switch_prefetch_pace *p)
             }
         }
     }
-    return __atomic_load_n(&p->waiting, __ATOMIC_SEQ_CST) != 0u && switch_pace_can_issue(p);
+    return __atomic_load_n(&p->waiting, __ATOMIC_ACQUIRE) != 0u && switch_pace_can_issue(p);
 }
 
 static inline bool switch_pace_stop_replay(struct switch_prefetch_pace *p, uint32_t reason, uint32_t *first_out)
 {
     uint32_t expected = 0u;
-    if (__atomic_compare_exchange_n(&p->replay_stop, &expected, reason, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+    if (__atomic_compare_exchange_n(&p->replay_stop, &expected, reason, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         if (first_out) {
             *first_out = reason;
         }
     } else if (first_out) {
         *first_out = expected;
     }
-    return __atomic_load_n(&p->waiting, __ATOMIC_SEQ_CST) != 0u;
+    return __atomic_load_n(&p->waiting, __ATOMIC_ACQUIRE) != 0u;
 }
 
 static inline bool switch_pace_stop_boot(struct switch_prefetch_pace *p, uint32_t reason, uint32_t *first_out)
 {
     uint32_t replay_expected = 0u;
-    (void)__atomic_compare_exchange_n(&p->replay_stop, &replay_expected, reason, false, __ATOMIC_SEQ_CST,
+    (void)__atomic_compare_exchange_n(&p->replay_stop, &replay_expected, reason, false, __ATOMIC_ACQ_REL,
                                       __ATOMIC_RELAXED);
     uint32_t boot_expected = 0u;
-    if (__atomic_compare_exchange_n(&p->boot_stop, &boot_expected, reason, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+    if (__atomic_compare_exchange_n(&p->boot_stop, &boot_expected, reason, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         if (first_out) {
             *first_out = reason;
         }
     } else if (first_out) {
         *first_out = boot_expected;
     }
-    return __atomic_load_n(&p->waiting, __ATOMIC_SEQ_CST) != 0u;
+    return __atomic_load_n(&p->waiting, __ATOMIC_ACQUIRE) != 0u;
 }
 
 #ifdef __cplusplus

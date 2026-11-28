@@ -1443,11 +1443,13 @@ common_start:
 	isb		sy
 #endif
 
-#ifndef __ARM_IC_NOALIAS_ICACHE__
-	/* Invalidate the TLB and icache on systems that do not guarantee that the
-	 * caches are invalidated on reset.
+#if !defined(__ARM_IC_NOALIAS_ICACHE__) || defined(BCM2837)
+	/* Cortex-A57 has PIPT L1I at runtime but does not guarantee cache
+	 * invalidation on core reset; tlbi vmalle1 already ran above.
 	 */
+#ifndef __ARM_IC_NOALIAS_ICACHE__
 	tlbi	vmalle1
+#endif
 	ic		iallu
 #endif
 

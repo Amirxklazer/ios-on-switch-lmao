@@ -2187,6 +2187,15 @@ pmap_bootstrap(
 
 	lck_grp_init(&pmap_lck_grp, "pmap", LCK_GRP_ATTR_NULL);
 
+#if __ARM_IC_NOALIAS_ICACHE__ && defined(BCM2837)
+	{
+		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
+		if ((ctr & CTR_EL0_L1Ip_MASK) != CTR_EL0_L1Ip_PIPT) {
+			panic("BCM2837 __ARM_IC_NOALIAS_ICACHE__ requires PIPT L1I (CTR_EL0=0x%llx)", ctr);
+		}
+	}
+#endif
+
 #if XNU_MONITOR
 
 #if DEVELOPMENT || DEBUG

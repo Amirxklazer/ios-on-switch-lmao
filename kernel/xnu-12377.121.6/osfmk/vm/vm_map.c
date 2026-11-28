@@ -5668,24 +5668,17 @@ vm_map_enter_mem_object_control(
 
 /*
  * Lock order: op_lock (outermost, before any VM map/range/entry lock) ->
- * map->ilock / range locks -> dir_lock or table_lock (leaf spinlocks, never nested).
+ * map->ilock / range locks -> table_lock (leaf spinlock, never nested).
  */
-#define SWITCH_VM_LAZY_RW_BUCKETS 64u
-
 struct switch_vm_lazy_rw {
-	struct switch_vm_lazy_rw       *next;
-	vm_map_t                        owner_map;
+	struct switch_vm_lazy_rw_bounds *bounds;
 	lck_mtx_t                       op_lock;
 	lck_spin_t                      table_lock;
 	uint32_t                        in_flight;
-	bool                            counted_active;
+	uint64_t                        in_flight_start;
+	uint64_t                        in_flight_end;
 	struct switch_vm_lazy_rw_table  table;
 };
-
-static LCK_SPIN_DECLARE(switch_vm_lazy_rw_dir_lock, &vm_map_lck_grp);
-static struct switch_vm_lazy_rw *switch_vm_lazy_rw_buckets[SWITCH_VM_LAZY_RW_BUCKETS];
-static uint32_t switch_vm_lazy_rw_total_allocated = 0u;
-uint32_t switch_vm_lazy_rw_global_active = 0u;
 
 static kern_return_t
 vm_map_protect_core(
@@ -5696,56 +5689,31 @@ vm_map_protect_core(
 	vm_prot_t                       new_prot,
 	struct switch_vm_lazy_rw       *clear_lrw);
 
-static inline uint32_t
-switch_vm_lazy_rw_bucket(vm_map_t map)
-{
-	uintptr_t h = (uintptr_t)map;
-	return (uint32_t)(((h >> 6) ^ (h >> 13)) & (SWITCH_VM_LAZY_RW_BUCKETS - 1u));
-}
-
 static inline void
 switch_vm_lazy_rw_sync_active_locked(struct switch_vm_lazy_rw *lrw)
 {
-	bool now_active = (lrw->table.count != 0u) || (lrw->in_flight != 0u);
-	if (now_active && !lrw->counted_active) {
-		lrw->counted_active = true;
-		os_atomic_inc(&switch_vm_lazy_rw_global_active, release);
-	} else if (!now_active && lrw->counted_active) {
-		lrw->counted_active = false;
-		os_atomic_dec(&switch_vm_lazy_rw_global_active, release);
-	}
-	os_atomic_store(&lrw->table.count, lrw->table.count, release);
-	os_atomic_store(&lrw->in_flight, lrw->in_flight, release);
+	switch_vm_lazy_rw_bounds_publish_table(lrw->bounds, &lrw->table,
+	    lrw->in_flight != 0u, lrw->in_flight_start, lrw->in_flight_end);
 }
 
-static struct switch_vm_lazy_rw *
+static inline struct switch_vm_lazy_rw *
 switch_vm_lazy_rw_lookup(vm_map_t map)
 {
-	if (os_atomic_load(&switch_vm_lazy_rw_total_allocated, acquire) == 0u) {
-		return NULL;
-	}
-	uint32_t b = switch_vm_lazy_rw_bucket(map);
-	lck_spin_lock(&switch_vm_lazy_rw_dir_lock);
-	struct switch_vm_lazy_rw *cur = switch_vm_lazy_rw_buckets[b];
-	while (cur != NULL && cur->owner_map != map) {
-		cur = cur->next;
-	}
-	lck_spin_unlock(&switch_vm_lazy_rw_dir_lock);
-	return cur;
+	return os_atomic_load(&map->switch_lazy_rw, acquire);
 }
 
-static bool
+static inline bool
 switch_vm_lazy_rw_has_active(vm_map_t map)
 {
-	if (os_atomic_load(&switch_vm_lazy_rw_global_active, acquire) == 0u) {
-		return false;
-	}
-	struct switch_vm_lazy_rw *lrw = switch_vm_lazy_rw_lookup(map);
-	if (lrw == NULL) {
-		return false;
-	}
-	return os_atomic_load(&lrw->table.count, acquire) != 0u ||
-	       os_atomic_load(&lrw->in_flight, acquire) != 0u;
+	return os_atomic_load(&map->switch_lazy_rw, relaxed) != NULL &&
+	       switch_vm_lazy_rw_bounds_is_active(&map->switch_lazy_rw_bounds);
+}
+
+static inline bool
+switch_vm_lazy_rw_may_overlap(vm_map_t map, vm_map_offset_t start, vm_map_offset_t end)
+{
+	return os_atomic_load(&map->switch_lazy_rw, relaxed) != NULL &&
+	       switch_vm_lazy_rw_bounds_may_overlap(&map->switch_lazy_rw_bounds, start, end);
 }
 
 static struct switch_vm_lazy_rw *
@@ -5759,63 +5727,31 @@ switch_vm_lazy_rw_ensure(vm_map_t map)
 	if (alloc == NULL) {
 		return NULL;
 	}
-	alloc->owner_map = map;
+	alloc->bounds = &map->switch_lazy_rw_bounds;
 	lck_mtx_init(&alloc->op_lock, &vm_map_lck_grp, LCK_ATTR_NULL);
 	lck_spin_init(&alloc->table_lock, &vm_map_lck_grp, LCK_ATTR_NULL);
 
-	uint32_t b = switch_vm_lazy_rw_bucket(map);
-	lck_spin_lock(&switch_vm_lazy_rw_dir_lock);
-	struct switch_vm_lazy_rw *existing = switch_vm_lazy_rw_buckets[b];
-	while (existing != NULL && existing->owner_map != map) {
-		existing = existing->next;
-	}
-	if (existing == NULL) {
-		alloc->next = switch_vm_lazy_rw_buckets[b];
-		switch_vm_lazy_rw_buckets[b] = alloc;
-		os_atomic_inc(&switch_vm_lazy_rw_total_allocated, release);
-		existing = alloc;
-		alloc = NULL;
-	}
-	lck_spin_unlock(&switch_vm_lazy_rw_dir_lock);
-
-	if (alloc != NULL) {
+	struct switch_vm_lazy_rw *existing = NULL;
+	if (!os_atomic_cmpxchgv(&map->switch_lazy_rw, NULL, alloc, &existing, acq_rel)) {
 		lck_spin_destroy(&alloc->table_lock, &vm_map_lck_grp);
 		lck_mtx_destroy(&alloc->op_lock, &vm_map_lck_grp);
 		kfree_type(struct switch_vm_lazy_rw, alloc);
+		return existing;
 	}
-	return existing;
+	return alloc;
 }
 
 static void
 switch_vm_lazy_rw_destroy(vm_map_t map)
 {
-	if (os_atomic_load(&switch_vm_lazy_rw_total_allocated, acquire) == 0u) {
+	struct switch_vm_lazy_rw *victim = os_atomic_xchg(&map->switch_lazy_rw, NULL, acq_rel);
+	if (victim == NULL) {
 		return;
 	}
-	uint32_t b = switch_vm_lazy_rw_bucket(map);
-	struct switch_vm_lazy_rw *victim = NULL;
-	lck_spin_lock(&switch_vm_lazy_rw_dir_lock);
-	struct switch_vm_lazy_rw **pp = &switch_vm_lazy_rw_buckets[b];
-	while (*pp != NULL) {
-		if ((*pp)->owner_map == map) {
-			victim = *pp;
-			*pp = victim->next;
-			os_atomic_dec(&switch_vm_lazy_rw_total_allocated, release);
-			break;
-		}
-		pp = &(*pp)->next;
-	}
-	lck_spin_unlock(&switch_vm_lazy_rw_dir_lock);
-
-	if (victim != NULL) {
-		if (victim->counted_active) {
-			victim->counted_active = false;
-			os_atomic_dec(&switch_vm_lazy_rw_global_active, release);
-		}
-		lck_spin_destroy(&victim->table_lock, &vm_map_lck_grp);
-		lck_mtx_destroy(&victim->op_lock, &vm_map_lck_grp);
-		kfree_type(struct switch_vm_lazy_rw, victim);
-	}
+	switch_vm_lazy_rw_bounds_reset(&map->switch_lazy_rw_bounds);
+	lck_spin_destroy(&victim->table_lock, &vm_map_lck_grp);
+	lck_mtx_destroy(&victim->op_lock, &vm_map_lck_grp);
+	kfree_type(struct switch_vm_lazy_rw, victim);
 }
 
 static bool
@@ -6000,11 +5936,11 @@ switch_vm_lazy_rw_clear_deleted(
 	vm_map_offset_t         start,
 	vm_map_offset_t         end)
 {
-	if (os_atomic_load(&switch_vm_lazy_rw_global_active, acquire) == 0u) {
+	if (!switch_vm_lazy_rw_may_overlap(map, start, end)) {
 		return;
 	}
 	struct switch_vm_lazy_rw *lrw = switch_vm_lazy_rw_lookup(map);
-	if (lrw != NULL && os_atomic_load(&lrw->table.count, acquire) != 0u) {
+	if (lrw != NULL) {
 		switch_vm_lazy_rw_clear_locked(lrw, start, end);
 	}
 }
@@ -6017,6 +5953,17 @@ switch_vm_lazy_rw_materialize_slice_locked(
 	vm_map_offset_t                 slice_end)
 {
 	lck_spin_lock(&lrw->table_lock);
+	if (lrw->in_flight == 0u) {
+		lrw->in_flight_start = slice_start;
+		lrw->in_flight_end = slice_end;
+	} else {
+		if (slice_start < lrw->in_flight_start) {
+			lrw->in_flight_start = slice_start;
+		}
+		if (slice_end > lrw->in_flight_end) {
+			lrw->in_flight_end = slice_end;
+		}
+	}
 	lrw->in_flight += 1u;
 	switch_vm_lazy_rw_sync_active_locked(lrw);
 	lck_spin_unlock(&lrw->table_lock);
@@ -6027,6 +5974,10 @@ switch_vm_lazy_rw_materialize_slice_locked(
 	lck_spin_lock(&lrw->table_lock);
 	(void)switch_vm_lazy_rw_table_subtract(&lrw->table, slice_start, slice_end);
 	lrw->in_flight -= 1u;
+	if (lrw->in_flight == 0u) {
+		lrw->in_flight_start = 0u;
+		lrw->in_flight_end = 0u;
+	}
 	switch_vm_lazy_rw_sync_active_locked(lrw);
 	lck_spin_unlock(&lrw->table_lock);
 
@@ -6070,8 +6021,11 @@ switch_vm_lazy_rw_materialize_overlap(
 	vm_map_offset_t         start,
 	vm_map_offset_t         end)
 {
+	if (!switch_vm_lazy_rw_may_overlap(map, start, end)) {
+		return;
+	}
 	struct switch_vm_lazy_rw *lrw = switch_vm_lazy_rw_lookup(map);
-	if (lrw == NULL || start >= end) {
+	if (lrw == NULL) {
 		return;
 	}
 	lck_mtx_lock(&lrw->op_lock);
@@ -6106,8 +6060,11 @@ switch_vm_lazy_rw_prepare_delete(
 	vm_map_offset_t         start,
 	vm_map_offset_t         end)
 {
+	if (!switch_vm_lazy_rw_may_overlap(map, start, end)) {
+		return;
+	}
 	struct switch_vm_lazy_rw *lrw = switch_vm_lazy_rw_lookup(map);
-	if (lrw == NULL || start >= end) {
+	if (lrw == NULL) {
 		return;
 	}
 	lck_spin_lock(&lrw->table_lock);
@@ -6121,20 +6078,16 @@ switch_vm_lazy_rw_prepare_delete(
 void
 switch_vm_lazy_rw_fault(vm_map_t map, vm_map_offset_t vaddr)
 {
-	if (os_atomic_load(&switch_vm_lazy_rw_global_active, acquire) == 0u) {
-		return;
-	}
 	struct switch_vm_lazy_rw *lrw = switch_vm_lazy_rw_lookup(map);
 	if (lrw == NULL) {
-		return;
-	}
-	if (os_atomic_load(&lrw->table.count, acquire) == 0u &&
-	    os_atomic_load(&lrw->in_flight, acquire) == 0u) {
 		return;
 	}
 	vm_map_offset_t page_start = vm_map_trunc_page(vaddr, VM_MAP_PAGE_MASK(map));
 	vm_map_offset_t page_end;
 	if (os_add_overflow(page_start, VM_MAP_PAGE_SIZE(map), &page_end)) {
+		return;
+	}
+	if (!switch_vm_lazy_rw_bounds_may_overlap(&map->switch_lazy_rw_bounds, page_start, page_end)) {
 		return;
 	}
 
@@ -6153,9 +6106,6 @@ switch_vm_lazy_rw_fault(vm_map_t map, vm_map_offset_t vaddr)
 bool
 switch_vm_lazy_rw_page_active(vm_map_t map, vm_map_offset_t vaddr)
 {
-	if (os_atomic_load(&switch_vm_lazy_rw_global_active, acquire) == 0u) {
-		return false;
-	}
 	struct switch_vm_lazy_rw *lrw = switch_vm_lazy_rw_lookup(map);
 	if (lrw == NULL) {
 		return false;
@@ -6165,8 +6115,12 @@ switch_vm_lazy_rw_page_active(vm_map_t map, vm_map_offset_t vaddr)
 	if (os_add_overflow(page_start, VM_MAP_PAGE_SIZE(map), &page_end)) {
 		return false;
 	}
+	if (!switch_vm_lazy_rw_bounds_may_overlap(&map->switch_lazy_rw_bounds, page_start, page_end)) {
+		return false;
+	}
 	lck_spin_lock(&lrw->table_lock);
-	bool active = (lrw->in_flight != 0u) ||
+	bool active = (lrw->in_flight != 0u &&
+	    page_start < lrw->in_flight_end && page_end > lrw->in_flight_start) ||
 	    switch_vm_lazy_rw_table_contains_page(&lrw->table, page_start, page_end);
 	lck_spin_unlock(&lrw->table_lock);
 	return active;
@@ -6362,7 +6316,7 @@ vm_map_protect(
 		return KERN_SUCCESS;
 	}
 
-	if (__improbable(switch_vm_lazy_rw_has_active(original_map))) {
+	if (__improbable(switch_vm_lazy_rw_may_overlap(original_map, start, end))) {
 		struct switch_vm_lazy_rw *lrw = switch_vm_lazy_rw_lookup(original_map);
 		if (lrw != NULL) {
 			lck_mtx_lock(&lrw->op_lock);
