@@ -30,13 +30,18 @@ constexpr uint64_t SWITCH_GPU_SPARE_UNITS_FROM = 512ULL << 10;
 // 96 MiB plus the compositor's reserved 24 MiB spare (owner, 25 Nov: up to 24 MiB more wired for it)
 constexpr uint64_t SWITCH_GPU_SPARE_CAP_BYTES = 120ULL << 20;
 
-// The size classes cached BoAllocs and their spares are made in: 4 KiB to 64 KiB by doubling, then four to an octave, to
-// 256 MiB (kMaxBoBytes)
-constexpr uint32_t SWITCH_GPU_SPARE_CLASSES = 53;
+// Geometric/power-of-2 size classes from 4 KiB to 256 MiB (kMaxBoBytes), keeping the dedicated 24 MiB backdrop class.
+constexpr uint32_t SWITCH_GPU_SPARE_CLASSES = 15;
+
+constexpr uint64_t SWITCH_GPU_SPARE_CLASS_BYTES[SWITCH_GPU_SPARE_CLASSES] = {
+	4ULL << 10,  16ULL << 10, 64ULL << 10,  256ULL << 10, 512ULL << 10,
+	1ULL << 20,  2ULL << 20,  4ULL << 20,   8ULL << 20,   16ULL << 20,
+	24ULL << 20, 32ULL << 20, 64ULL << 20,  128ULL << 20, 256ULL << 20,
+};
 
 constexpr uint64_t switch_gpu_spare_class_bytes(uint32_t c)
 {
-	return c < 5 ? 4096ULL << c : ((64ULL << 10) << ((c - 5) / 4)) * (5 + (c - 5) % 4) / 4;
+	return c < SWITCH_GPU_SPARE_CLASSES ? SWITCH_GPU_SPARE_CLASS_BYTES[c] : 0;
 }
 
 // The smallest class of at least `bytes`; SWITCH_GPU_SPARE_CLASSES past the largest
@@ -48,11 +53,13 @@ constexpr uint32_t switch_gpu_spare_class_up(uint64_t bytes)
 	return c;
 }
 
-// Whether a ready spare of class `spare` serves a BoAlloc of class `asked`: its own class, or a larger one up to about
+// Whether a ready spare of class `spare` serves a BoAlloc of class `asked`: its own class, or a larger one up to
 // twice its size (the BO is the spare's first pages)
 constexpr bool switch_gpu_spare_serves(uint32_t asked, uint32_t spare)
 {
-	return spare >= asked && spare <= asked + (asked < 5 ? 1 : 4);
+	return asked < SWITCH_GPU_SPARE_CLASSES && spare >= asked &&
+	       spare < SWITCH_GPU_SPARE_CLASSES &&
+	       switch_gpu_spare_class_bytes(spare) <= 2 * switch_gpu_spare_class_bytes(asked);
 }
 
 struct switch_gpu_spare_warm {

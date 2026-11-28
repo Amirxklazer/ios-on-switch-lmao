@@ -25,10 +25,9 @@
 #include "../TegraVIC/SwitchVICDecodeOutput.h"
 #include "../TegraGM20B/TegraGM20BLayout.h"
 
-extern "C" void *tegra_gm20b_surface_hold(uint64_t pa, int *tiled) __attribute__((weak));
+extern "C" void *tegra_gm20b_surface_hold_info(uint64_t pa, int *tiled, struct tgm_layout *layout, int *compressed)
+    __attribute__((weak));
 extern "C" void tegra_gm20b_surface_unhold(void *hold) __attribute__((weak));
-extern "C" int tegra_gm20b_surface_layout(uint64_t pa, struct tgm_layout *out) __attribute__((weak));
-extern "C" int tegra_gm20b_surface_compressed(uint64_t pa) __attribute__((weak));
 
 extern "C" {
 vm_offset_t phystokv(uint64_t pa);
@@ -253,13 +252,12 @@ const char *routeJob(Job *job, const SwitchNVJPGBacking &target, void **hold, ui
 {
     *hold = nullptr;
     TegraNVJPGDestinationLayout layout = {};
-    if (tegra_gm20b_surface_hold && tegra_gm20b_surface_unhold && tegra_gm20b_surface_layout) {
-        int tiled = 0;
-        *hold = tegra_gm20b_surface_hold(target.pages[0], &tiled);
+    if (tegra_gm20b_surface_hold_info && tegra_gm20b_surface_unhold) {
+        int tiled = 0, compressed = 0;
+        *hold = tegra_gm20b_surface_hold_info(target.pages[0], &tiled, &layout.layout, &compressed);
         layout.held = tiled != 0;
-        layout.described = layout.held && tegra_gm20b_surface_layout(target.pages[0], &layout.layout) == 1;
-        layout.compressed =
-            layout.described && tegra_gm20b_surface_compressed && tegra_gm20b_surface_compressed(target.pages[0]);
+        layout.described = layout.held && layout.layout.width != 0 && layout.layout.height != 0;
+        layout.compressed = layout.described && compressed != 0;
     }
     const TegraNVJPGSurface d = surfaceDesc(job->dst.desc);
 #if TEGRA_NVJPG_PROBES

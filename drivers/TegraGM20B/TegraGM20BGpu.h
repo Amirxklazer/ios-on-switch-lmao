@@ -713,12 +713,6 @@ void tgm_coherency_tiled_bind(struct tgm_coh *c, int add);
 #define TGM_STATS 0
 #endif
 
-#if TGM_DEBUG_PROBES && defined(SWITCH_PROF_GPU) && SWITCH_PROF_GPU
-#define TGM_PROF 1
-#else
-#define TGM_PROF 0
-#endif
-
 /* Debug kernels: copies a present runs after its frame's copy and before its fence (TegraGM20BReadback.cpp), each into a
  * pitch-linear destination dst_pitch bytes across, width x 4 bytes of height lines, from a pitch source (src_block_log2
  * < 0: src_pitch bytes per row) or a block-linear one (8-line GOBs, blocks one GOB wide and 2^src_block_log2 high,

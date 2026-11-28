@@ -143,7 +143,8 @@ IOReturn arm(const void *owner, bool live)
 		}
 	}
 	for (const Buffer &b : r.buffers)
-		tgm_cpu_clean_inval_pages(b.pas, b.npages);
+		tgm_cpu_clean_inval_pages_lines(b.pas, b.npages);
+	tgm_cpu_cache_sync();
 	r.owner = owner;
 	r.invalidated = false;
 	r.live = live;
@@ -182,7 +183,8 @@ void query(const void *owner, TegraGM20BAbiReadbackReply *out)
 		return;
 	if (!r.invalidated) {
 		for (const Buffer &b : r.buffers)
-			tgm_cpu_inval_pages(b.pas, b.npages);
+			tgm_cpu_inval_pages_lines(b.pas, b.npages);
+		tgm_cpu_cache_sync();
 		r.invalidated = true;
 	}
 	out->framebuffer_token = kTokens[0];

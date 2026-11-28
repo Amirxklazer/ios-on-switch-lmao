@@ -935,6 +935,19 @@ TEST_F(Coherency, CompressedNonScanoutSurfaceKeepsKindAndRefusesCpuFallback)
 	EXPECT_EQ(tegra_gm20b_surface_compressed(p[0]), 1);
 	tgm_layout layout = {};
 	EXPECT_EQ(tegra_gm20b_surface_layout(p[0], &layout), 1);
+	{
+		int tiled = 0, compressed = 0;
+		tgm_layout fused = {};
+		void *hold = tegra_gm20b_surface_hold_info(p[0], &tiled, &fused, &compressed);
+		ASSERT_NE(hold, nullptr);
+		EXPECT_EQ(tiled, 1);
+		EXPECT_EQ(compressed, 1);
+		EXPECT_EQ(fused.width, 128u);
+		EXPECT_EQ(fused.height, 128u);
+		EXPECT_EQ(fused.row_bytes, layout.row_bytes);
+		EXPECT_EQ(fused.y_log2, layout.y_log2);
+		tegra_gm20b_surface_unhold(hold);
+	}
 
 	gMoveFails = true;
 	gCpuMoves = 0;
@@ -1026,4 +1039,66 @@ TEST_F(Coherency, FrequentCpuMovesForbidRetilingAndUntileOnRelease)
 	EXPECT_EQ(tgm_coherency_layout_fitted(re, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 0);
 	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
 	tgm_coherency_put(re);
+}
+
+TEST_F(Coherency, UntileRequestedUntilesOnNextCpuLockOrUnlockTransition)
+{
+	const auto p1 = pages(0x9ff00000, 16);
+	tgm_coh *c1 = add(p1[0], 8102, p1.data(), 16, 1);
+	ASSERT_EQ(tgm_coherency_layout_fitted(c1, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	void *client = reinterpret_cast<void *>(0x1012);
+	void *task = reinterpret_cast<void *>(0x2012);
+	gViews.mappings[{client, 8102}] = {client, task, 0x220000, 16 * 4096, 0, 0, nullptr};
+	for (int i = 0; i < 2; ++i) {
+		tgm_coherency_wrote(c1, 1, uint32_t(i + 1));
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, 8102, 0), 0);
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kUnlock, 8102, 0), 0);
+	}
+	tgm_coherency_wrote(c1, 1, 3);
+	ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, 8102, 0), 0);
+	// Last GPU import drops while the CPU lock holds the surface; unlock untiles immediately.
+	tgm_coherency_put(c1);
+	ASSERT_TRUE(tegra_gm20b_surface_tiled(p1[0]));
+	ASSERT_EQ(tegra_gm20b_iosurface_view(client, kUnlock, 8102, 0), 0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p1[0]));
+
+	// A surface parked after a failed untile untiles on the very next CPU lock without remapping a scratch.
+	const auto p2 = pages(0x9ff80000, 16);
+	tgm_coh *c2 = add(p2[0], 8103, p2.data(), 16, 1);
+	ASSERT_EQ(tgm_coherency_layout_fitted(c2, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	gViews.mappings[{client, 8103}] = {client, task, 0x240000, 16 * 4096, 0, 0, nullptr};
+	gMoveFails = true;
+	tgm_coherency_put(c2);
+	gMoveFails = false;
+	ASSERT_TRUE(tegra_gm20b_surface_tiled(p2[0]));
+	const int remapsBefore = gViews.remaps;
+	ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, 8103, 0), 0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p2[0]));
+	EXPECT_EQ(gViews.remaps, remapsBefore);
+}
+
+TEST_F(Coherency, NoTileLruRetainsHotSurfaceAcrossMoreThan64Ids)
+{
+	constexpr uint32_t kHotId = 9000;
+	tgm_tiled_forbid_surface(kHotId);
+	const auto hotPages = pages(0xa0000000, 16);
+	for (uint32_t i = 0; i < 200; ++i) {
+		tgm_tiled_forbid_surface(9100 + i);
+		if ((i % 32u) == 0u) {
+			tgm_coh *probe = add(hotPages[0], kHotId, hotPages.data(), 16, 1);
+			EXPECT_EQ(tgm_coherency_layout_fitted(probe, 128, 128, 4, 512,
+							      TGM_LAYOUT_ASK_WRITES),
+				  0);
+			tgm_coherency_put(probe);
+		}
+	}
+	for (uint32_t i = 200; i < 300; ++i)
+		tgm_tiled_forbid_surface(9100 + i);
+	tgm_coh *hot = add(hotPages[0], kHotId, hotPages.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(hot, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 0);
+	tgm_coherency_put(hot);
+	const auto coldPages = pages(0xa0080000, 16);
+	tgm_coh *cold = add(coldPages[0], 9100, coldPages.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(cold, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	tgm_coherency_put(cold);
 }

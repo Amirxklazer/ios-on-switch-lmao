@@ -6,84 +6,6 @@
 #include "SwitchGpuJobRing.h"
 
 #if TGM_STATS
-#if TGM_PROF
-/* push profile (stats):
- * What each push of a submission costs the GPU, sampled: one submission in 64 of each connection (the user client's
- * scanSubmission, with each push's class from the method stream it read, struct tgm_prof) stamps the GPU's time after its
- * pushes, a 16-byte semaphore release after wait-for-idle (push_stamp, as the submission's own start and end stamps) into
- * its own slot of the channel's CHAN_PROF page, each kicked as an entry of its own after the push's. So each push's time
- * is the GPU's from the end of the push before (the start stamp for the first) until its own work has drained, and the
- * fence push (WFI, L2 flush) takes the rest up to the end stamp; a push not stamped (switch_gpu_prof_stamped: a method
- * may continue into the next push, the method stream was not read, or a compositor push that ends no batch) has its time
- * counted with the next one stamped. The stamps' wait for idle keeps pushes from overlapping in a profiled submission,
- * so those run slightly longer than others ("gpuprof cost" gives how much): one in 64 per connection, no more than one in
- * flight per channel, and none with more than TGM_PROF_MAX pushes. A job with internal
- * fences is read once its last seqno completes, against its first seqno's start stamp. Each window, the "gpuprof" line
- * gives every process's time by class (stats_exec_owners), and "gpuprof sequence" its slowest profile push by push. */
-static inline void prof_collect(struct tgm_chan *chan, u32 seqno, u64 start, u64 end)
-{
-	volatile struct tgm_stamp *slot =
-		(volatile struct tgm_stamp *)((u8 *)chan->ring + CHAN_PROF);
-	u64 prev = start;
-	u64 t = 0;
-	u32 i = 0;
-	u32 n = min_t(u32, READ_ONCE(chan->prof_count), TGM_PROF_MAX);
-	u32 draws = 0;
-	u32 sdraws = 0;
-	u32 ilk = 0;
-	u32 twin = 0;
-	struct switch_gpu_prof_seq *run = &chan->prof_run;
-	struct switch_gpu_prof_push *at = NULL;
-
-	run->first = seqno;
-	run->last = READ_ONCE(chan->prof_seqno);
-	run->n = run->pushes = 0;
-	run->ns = 0;
-	for (i = 0; i < n; i++) {
-		u8 c = chan->prof_cls[i];
-		draws +=
-			chan->prof_draws
-				[i]; /* a push not stamped: its draws ran in the next stamped one's time */
-		sdraws += chan->prof_sdraws[i];
-		ilk += chan->prof_ilk[i];
-		twin += chan->prof_twin[i];
-		if (c == TGM_PC_SKIP)
-			continue;
-		if (c >= TGM_PC_COUNT || slot[i].payload != seqno)
-			return; /* not this submission's stamp: drop the rest */
-		t = slot[i].ns;
-		if (t < prev)
-			return;
-		__atomic_fetch_add(&chan->prof_ns[c], t - prev, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&chan->prof_n[c], 1, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&chan->prof_dn[c], draws, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&chan->prof_sdn[c], sdraws, __ATOMIC_RELAXED);
-		if (run->n < SWITCH_GPU_PROF_SEQ) {
-			at = &run->push[run->n++];
-			at->cls = c;
-			at->ilk = (u8)min_t(u32, ilk, 0xff);
-			at->draws = (u16)min_t(u32, draws, 0xffff);
-			at->kpx = chan->prof_kpx[i];
-			at->twins = (u16)min_t(u32, twin, 0xffff);
-			at->us = (u32)(tgm_deadline_pt_ns(t - prev) / 1000);
-		}
-		run->pushes++;
-		draws = sdraws = ilk = twin = 0;
-		prev = t;
-	}
-	if (end >= prev) {
-		__atomic_fetch_add(&chan->prof_ns[TGM_PC_FENCE], end - prev, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&chan->prof_n[TGM_PC_FENCE], 1, __ATOMIC_RELAXED);
-		run->ns = tgm_deadline_pt_ns(end - start);
-		run->behind = READ_ONCE(chan->stat_kick[seqno % CHAN_NSTAMPS]) != TGM_KICK_CLEAR;
-		switch_gpu_prof_seq_offer(&chan->prof_slow, run);
-		__atomic_fetch_add(&chan->prof_span, end - start, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&chan->prof_spans, 1, __ATOMIC_RELAXED);
-	}
-	__atomic_fetch_add(&chan->prof_subs, 1, __ATOMIC_RELAXED);
-}
-#endif
-
 /* A user channel's completed seqno for the job timing: a job's first begins it, each of its seqnos ends a batch, its last
  * ends it and counts its whole time (first start to last end) as the window's exec time. */
 static inline void stats_job_seqno(struct tgm_chan *chan, u32 seqno)
@@ -145,16 +67,6 @@ static inline void stats_fences(struct tgm_chan *chan)
 			stats_job_seqno(chan, s + 1);
 		}
 		st = chan_stamps(chan, s + 1);
-#if TGM_PROF
-		if (!chan->kernel && s + 1 == READ_ONCE(chan->prof_seqno)) {
-			u32 first = READ_ONCE(chan->prof_first);
-			volatile struct tgm_stamps *fs = chan_stamps(chan, first);
-
-			if (fs->start.payload == first && st->end.payload == s + 1)
-				prof_collect(chan, first, fs->start.ns, st->end.ns);
-			WRITE_ONCE(chan->prof_seqno, 0);
-		}
-#endif
 #if SWITCH_RECORDER
 		started = st->start.payload == s + 1;
 		ended = st->end.payload == s + 1;

@@ -133,7 +133,6 @@ kernel_driver(
         "SwitchGpuParkedPool.cpp",
         "TegraGM20BUserClientImport.cpp",
         "TegraGM20BUserClientChannel.cpp",
-        "TegraGM20BPushScanRun.cpp",
         "TegraGM20BUserClientSubmit.cpp",
         "TegraGM20BUserClientDispatch.cpp",
         "TegraGM20BUserClientPresent.cpp",

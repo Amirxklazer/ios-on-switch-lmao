@@ -2,13 +2,16 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <cerrno>
+#include <cstring>
 #include <vector>
 using u32 = uint32_t;
 using u64 = uint64_t;
 constexpr u32 GPCPLL_COEFF_R = 0x137004, GPCPLL_CFG_R = 0x137000, SEL_VCO_R = 0x137100,
-	      GPC2CLK_OUT_R = 0x137250, nv_clk_src_gpc = 0;
+	      GPC2CLK_OUT_R = 0x137250, nv_clk_src_gpc = 0, BOOT_KHZ = 76800;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, value) ((x) = (value))
+
+enum tgm_gate_entry { TGM_GATE_IN = 0, TGM_GATE_SHUT = 1, TGM_GATE_SHUT_WAKE = 2 };
 
 namespace
 {
@@ -18,6 +21,8 @@ struct Device {
 
 struct {
 	Device *device;
+	int stage = 3;
+	int railed = 0;
 } tgm_gpu;
 
 struct {
@@ -40,10 +45,26 @@ u32 tegra_gm20b_dvfs_khz(u32 i)
 	return i < sizeof(rates) / sizeof(rates[0]) ? rates[i] : 0;
 }
 
+uint32_t tegra_gm20b_rail_max_uv(void)
+{
+	return 1000000u;
+}
+
 void tgm_gate_enter()
 {
 	EXPECT_EQ(locked, 0u);
 	++inside;
+}
+
+enum tgm_gate_entry gate_try_enter()
+{
+	EXPECT_EQ(locked, 0u);
+	++inside;
+	return TGM_GATE_IN;
+}
+
+void gate_wake_closer()
+{
 }
 
 void gate_leave()
@@ -120,8 +141,11 @@ class GpuClock : public testing::Test
 	void SetUp() override
 	{
 		tgm_gpu.device = &device;
+		tgm_gpu.stage = 3;
+		tgm_gpu.railed = 0;
 		tgm_idle = {&device, 768000, 76800, 768000, 0, 1536000, 0x2801,
 			    1,       10,     1,     0,      1, 0,       0};
+		tgm_power_policy = {0, 100u, 0, 0, 1u, 0};
 		coefficient = 0x12801;
 		inside = locked = reads = reprograms = logs = 0;
 		fail_switch = fail_reprogram = false;

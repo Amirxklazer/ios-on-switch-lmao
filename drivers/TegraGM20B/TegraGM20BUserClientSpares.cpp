@@ -202,15 +202,12 @@ void spareZeroed(void *context, int result)
 		      s->bytes >> 10, result);
 	if (!keep)
 		spareFree(s);
-	if (hasDirty)
-		thread_call_enter(p->recycleCall);
-	if (needFill)
+	if (hasDirty || needFill)
 		thread_call_enter(p->call);
 }
 
-void spareRecycleWork(thread_call_param_t param, thread_call_param_t)
+void spareRecycleWork(SparePool *p)
 {
-	SparePool *p = static_cast<SparePool *>(param);
 	for (;;) {
 		IOLockLock(p->lock);
 		if (PoolZero *z = p->poolDirty) {
@@ -286,15 +283,14 @@ void spareRecycleWork(thread_call_param_t param, thread_call_param_t)
 	}
 }
 
-void spareReclaimWork(thread_call_param_t, thread_call_param_t)
+void spareReclaimWork()
 {
 	while (reclaimParkedStep(memoryPressure(), spareRoom()))
 		;
 }
 
-void spareWork(thread_call_param_t param, thread_call_param_t)
+void spareRefillWork(SparePool *p)
 {
-	SparePool *p = static_cast<SparePool *>(param);
 	switch_gpu_spare_books &b = p->books;
 	for (;;) {
 		IOLockLock(p->lock);
@@ -304,7 +300,7 @@ void spareWork(thread_call_param_t param, thread_call_param_t)
 				hasReady = hasReady || ready != 0;
 			IOLockUnlock(p->lock);
 			if (hasReady)
-				thread_call_enter(p->recycleCall);
+				spareRecycleWork(p);
 			return;
 		}
 		const uint32_t slot = p->fillFailed || !spareRoom()
@@ -337,8 +333,30 @@ void spareWork(thread_call_param_t param, thread_call_param_t)
 		s->next = p->dirty;
 		p->dirty = s;
 		IOLockUnlock(p->lock);
-		thread_call_enter(p->recycleCall);
+		spareRecycleWork(p);
 	}
+}
+
+void spareWork(thread_call_param_t param, thread_call_param_t)
+{
+	SparePool *p = static_cast<SparePool *>(param);
+	IOLockLock(p->lock);
+	p->workerAgain = true;
+	if (!p->workerBusy) {
+		p->workerBusy = true;
+		while (p->workerAgain) {
+			p->workerAgain = false;
+			IOLockUnlock(p->lock);
+			spareRecycleWork(p);
+			spareReclaimWork();
+			spareRefillWork(p);
+			IOLockLock(p->lock);
+		}
+		p->workerBusy = false;
+	}
+	IOLockUnlock(p->lock);
+	// Outside workerBusy: releasing an orphan view may block in vm_object_destroy until another thread drops its twin.
+	releaseOrphans();
 }
 }  // namespace
 
@@ -361,23 +379,11 @@ SparePool *spares()
 	bzero(n, sizeof(*n));
 	switch_gpu_spare_books_init(n->books);
 	n->lock = IOLockAlloc();
-	// The workers allocate, wire, free and (when the copy engine cannot) zero memory on the CPU: at user priority, so
-	// they never take a core from app or render threads.
-	if (n->lock) {
+	// One user-priority worker (non-ONCE so parallel invocations can proceed if one blocks in releaseOrphans).
+	if (n->lock)
 		n->call = thread_call_allocate_with_options(spareWork, n, THREAD_CALL_PRIORITY_USER,
-							    THREAD_CALL_OPTIONS_ONCE);
-		n->recycleCall = thread_call_allocate_with_options(
-			spareRecycleWork, n, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-		n->reclaimCall = thread_call_allocate_with_options(
-			spareReclaimWork, n, THREAD_CALL_PRIORITY_USER, THREAD_CALL_OPTIONS_ONCE);
-	}
-	if (!n->call || !n->recycleCall || !n->reclaimCall) {
-		if (n->reclaimCall)
-			thread_call_free(n->reclaimCall);
-		if (n->recycleCall)
-			thread_call_free(n->recycleCall);
-		if (n->call)
-			thread_call_free(n->call);
+							    0);
+	if (!n->call) {
 		if (n->lock)
 			IOLockFree(n->lock);
 		IODelete(n, SparePool, 1);
@@ -385,8 +391,6 @@ SparePool *spares()
 	}
 	if (!__atomic_compare_exchange_n(&gSpares, &p, n, false, __ATOMIC_ACQ_REL,
 					 __ATOMIC_ACQUIRE)) {
-		thread_call_free(n->reclaimCall);
-		thread_call_free(n->recycleCall);
 		thread_call_free(n->call);
 		IOLockFree(n->lock);
 		IODelete(n, SparePool, 1);
@@ -436,12 +440,8 @@ Spare *spareTake(uint64_t bytes, switch_gpu_spare_kind kind, bool critical)
 		kickReclaim = true;
 	else if (pressure && parkedHasAny())
 		kickReclaim = true;
-	if (kickRecycle)
-		thread_call_enter(p->recycleCall);
-	if (kickFill)
+	if (kickRecycle || kickFill || kickReclaim)
 		thread_call_enter(p->call);
-	if (kickReclaim)
-		thread_call_enter(p->reclaimCall);
 	return s;
 }
 
@@ -453,9 +453,7 @@ void sparesPressureLook()
 	SparePool *p = __atomic_load_n(&gSpares, __ATOMIC_ACQUIRE);
 	if (!p || !memoryPressure())
 		return;
-	thread_call_enter(p->recycleCall);
-	if (parkedHasAny())
-		thread_call_enter(p->reclaimCall);
+	thread_call_enter(p->call);
 }
 
 bool sparesPressure()
@@ -471,7 +469,7 @@ bool sparesHasRoom()
 void kickSpareWork()
 {
 	if (SparePool *p = spares())
-		thread_call_enter(p->reclaimCall);
+		thread_call_enter(p->call);
 }
 
 // Debug kernels: a BoAlloc that no spare can serve by its flags (contiguous).
@@ -506,7 +504,7 @@ bool spareKeep(const SwitchGpuCachedBuffer &buffer, uint64_t *pas, uint64_t byte
 	p->books.held += bytes;
 	++p->books.dirty[spareSlot(s)];
 	IOLockUnlock(p->lock);
-	thread_call_enter(p->recycleCall);
+	thread_call_enter(p->call);
 	return true;
 }
 }  // namespace tgm_uc

@@ -390,6 +390,9 @@ TEST_F(ResourceSet, ACpuAccessEvictsWhileLeasedAndReAdmitsOnceReleased)
 	EXPECT_EQ(refused, member);
 	EXPECT_EQ(switch_gpu_backing_set(other), set.set) << "a refused attach changed the set";
 	ASSERT_EQ(switch_gpu_backing_cpu_release(member, 0, 4096, kWrite), 0);
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, member, 1), 0);
+	EXPECT_EQ(switch_gpu_backing_set(member), set.set);
+	EXPECT_EQ(switch_gpu_set_take_host_written(set.set), 1);
 	refused = nullptr;
 	EXPECT_EQ(switch_gpu_set_attach(set.set, again, 2, &next, &refused), 0);
 	EXPECT_EQ(refused, nullptr);
@@ -397,6 +400,32 @@ TEST_F(ResourceSet, ACpuAccessEvictsWhileLeasedAndReAdmitsOnceReleased)
 	EXPECT_EQ(switch_gpu_backing_set(other), set.set);
 	switch_gpu_backing_release(member);
 	switch_gpu_backing_release(other);
+}
+
+TEST_F(ResourceSet, ReadmitRefusesWhileLeasedOrBusyAndUnlisted)
+{
+	auto *member = backing(), *stranger = backing();
+	Set set;
+	set.attach({{member, kWrite, 0}});
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, stranger, 1), -2);
+	EXPECT_EQ(switch_gpu_set_take_host_written(set.set), 0);
+	switch_gpu_backing_member_cpu(member);
+	ASSERT_EQ(switch_gpu_backing_cpu_acquire(member, 0, 4096, kWrite), 0);
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, member, 0), -22);
+	EXPECT_EQ(switch_gpu_backing_set(member), nullptr);
+	ASSERT_EQ(switch_gpu_backing_cpu_release(member, 0, 4096, kWrite), 0);
+	const auto outside = token(2, 5);
+	switch_gpu_backing_use use = {member, kRead, 0};
+	switch_gpu_backing_transaction tx = {};
+	ASSERT_EQ(switch_gpu_backing_begin(&use, 1, &outside, &tx), 0);
+	switch_gpu_backing_commit(&tx);
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, member, 0), -16);
+	complete(outside);
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, member, 1), 0);
+	EXPECT_EQ(switch_gpu_backing_set(member), set.set);
+	EXPECT_EQ(switch_gpu_set_take_host_written(set.set), 1);
+	switch_gpu_backing_release(member);
+	switch_gpu_backing_release(stranger);
 }
 
 // A member a replace or a release lets go keeps the set's pending jobs as its users

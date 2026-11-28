@@ -32,7 +32,6 @@ const std::string &client()
 		      "Submit", "Dispatch", "Present", "Job", "JobSubmit"})
 			units += SourceText(std::string("../TegraGM20BUserClient") + unit + ".cpp");
 		return units + SourceText("../SwitchGpuParkedPool.cpp") +
-		       SourceText("../TegraGM20BPushScanRun.cpp") +
 		       SourceText("../TegraGM20BUserClientInternal.h") +
 		       SourceText("../SwitchGpuClientRetirement.h") +
 		       SourceText("../SwitchGpuClientBinds.h");
@@ -113,9 +112,6 @@ TEST(GM20BPoolPolicySource, SystemBosGoAsCachedBosDo)
 	// The kernel's mapping of a system BO is write-combined as its task's is: pushView reads it as a cached BO's.
 	EXPECT_TRUE(Block(client(), "const uint32_t *AGXDeviceUserClient::pushView(")
 			    .has("if (hit && hit->bo) { if (hit->bo->pool_va) {"));
-	EXPECT_TRUE(Block(client(), "void AGXDeviceUserClient::scanPushes(")
-			    .has("pushView(pushes[i].va, static_cast<uint64_t>(pushes[i].dwords) * "
-				 "4, hit)"));
 	EXPECT_TRUE(Block(client(), "int AGXDeviceUserClient::hungInterlocks(")
 			    .has("pushView(va[i], static_cast<uint64_t>(dwords[i]) * 4, hit)"));
 }
@@ -154,10 +150,8 @@ TEST(GM20BPoolPolicySource, SystemBosUseOnlyWriteCombinedSpares)
 	EXPECT_TRUE(fresh.has("options |= kIOMemoryPersistent | (kIOWriteCombineCache << "
 			      "kIOMemoryBufferCacheShift);"));
 	EXPECT_FALSE(fresh.has("KMA_ZERO"));
-	const CodeText recycle = Block(
-		client(), "void spareRecycleWork(thread_call_param_t param, thread_call_param_t)");
-	const CodeText work =
-		Block(client(), "void spareWork(thread_call_param_t param, thread_call_param_t)");
+	const CodeText recycle = Block(client(), "void spareRecycleWork(SparePool *p)");
+	const CodeText work = Block(client(), "void spareRefillWork(SparePool *p)");
 	EXPECT_TRUE(recycle.has("switch_gpu_cached_zero(s->pas"));
 	EXPECT_FALSE(recycle.has("cleanZeros(s->buffer"));
 	EXPECT_FALSE(recycle.has("p->ready[slot] = s;"));
@@ -377,27 +371,20 @@ TEST(GM20BPoolScrubSource, FreedPoolBosGoToTheGpuFirst)
 			    .before("tgm_pool_scrub(pa, bytes)", "spares()"));
 }
 
-// The user client reads pushes only through the header gm20b_push_scan_test tests, and profiles only what it read.
-TEST(GM20BPushScanSource, KernelUsesTheHeader)
+// Hang diagnostics read pushes through TegraGM20BPushScan.h; SubmitJob never performs per-submit WC push scanning or
+// per-push WFI profiling stamps.
+TEST(GM20BPushScanSource, KernelUsesTheHeaderForHangInterlocksOnly)
 {
 	EXPECT_TRUE(clientCode().has("#include \"TegraGM20BPushScan.h\""));
 	EXPECT_FALSE(clientCode().has("void pushMethod("));
 	EXPECT_FALSE(clientCode().has("void pushParse("));
-	EXPECT_EQ(clientCode().count("tgm_scan::readSubmission("), 2u)
-		<< "the profiled read and the thread call's";
-	const CodeText scan = Block(SourceText("../TegraGM20BPushScan.h"),
-				    "inline SubmissionRead readSubmission(");
-	EXPECT_TRUE(scan.has("scanPush(r.c, p, whole, nullptr, 0)"));
-	EXPECT_TRUE(scan.has("prof->cls[i] = cls;"));
-	// A stamp only after a push the profile's rule left a class (switch_gpu_prof_stamped), only on a profiled submission.
-	EXPECT_TRUE(Block(gpu(), "void chan_job_entry(")
-			    .has("if (prof && chan->prof_cls[i] != TGM_PC_SKIP) {"));
-	// A job with internal fences is profiled whole: read at its last seqno, against its first's start stamp.
-	EXPECT_TRUE(Block(gpu(), "static void chan_submission_room(")
-			    .has("|| count > TGM_PROF_MAX || profiled))"));
-	EXPECT_TRUE(Block(gpu(), "int chan_exec_body(").has("chan->submitted + 1 + fences); /*"));
-	EXPECT_TRUE(Block(gpu(), "static inline void stats_fences(")
-			    .has("prof_collect(chan, first, fs->start.ns, st->end.ns)"));
+	EXPECT_FALSE(clientCode().has("scanSubmission("));
+	EXPECT_FALSE(clientCode().has("scanPushes("));
+	EXPECT_FALSE(clientCode().has("deferScan("));
+	EXPECT_TRUE(Block(client(), "int AGXDeviceUserClient::hungInterlocks(")
+			    .has("tgm_scan::pushParse("));
+	EXPECT_FALSE(Block(gpu(), "void chan_job_entry(").has("prof_cls"));
+	EXPECT_FALSE(Block(gpu(), "static inline void stats_fences(").has("prof_collect("));
 }
 
 // Direct scanout's fence-only present (NativeMobileDisplay, TEGRA_SCANOUT_COPY_FENCE_ONLY) launches no copy.
@@ -481,50 +468,34 @@ TEST(GM20BBridgeSource, AJoblessSlotReadsItsTokensThenItsChannelThenItsEnd)
 			    .has("tgm_chan_jobless(owner_)"));
 }
 
-// gpu.poster_targets reads each process's largest colour target, which the stats' push scan records (debug kernels).
-// SubmitJob takes the scan before its kick and hands its profile to the kick; the scan's counts are atomic, as SubmitJob
-// runs without the connection lock.
-TEST(GM20BPushScanSource, EverySubmissionPathScansItsPushes)
+TEST(GM20BPushScanSource, SubmitJobSkipsPushProfilingAndPassesNoProfile)
 {
 	const CodeText job =
 		Block(client(),
 		      "IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record,");
-	EXPECT_TRUE(job.before("const tgm_prof *profile = scanSubmission(slot, fences, pushes, "
-			       "count, prof, true);",
-			       "switch_gpu_chan_exec_events_validated("));
-	EXPECT_TRUE(job.has("&seqno, profile, jobVisibility, releases, keptCount, &transaction);"));
-	const CodeText submission =
-		Block(client(), "const tgm_prof *AGXDeviceUserClient::scanSubmission(");
-	EXPECT_EQ(clientCode().count("scanPushes(pushes, count,"), 2u);
-	EXPECT_EQ(submission.count("scanPushes(pushes, count,"), 2u);
-	EXPECT_TRUE(submission.startsWith("if (!TGM_PROF || !count) return nullptr;"));
-	EXPECT_TRUE(submission.has("tgm_scan::scanWeight(n, kScanFirst, kScanEvery);"));
-}
-
-// The render server waits for its submissions' thread (waitUntilScheduled), so only a profiled submission, whose kick
-// stamps what the read classed, is read on it, and an app connection's first kScanFirst; the others are read on a thread
-// call, and only where their words lie in the pool, whose kernel mapping outlives every BO (boot 21:
-// 36-57 KiB of write-combined reads every 4th compositor job).
-TEST(GM20BPushScanSource, OnlyAProfiledOrAFirstSubmissionIsReadOnItsThread)
-{
-	const CodeText submission =
-		Block(client(), "const tgm_prof *AGXDeviceUserClient::scanSubmission(");
-	EXPECT_TRUE(submission.before(
-		"scanPushes(pushes, count, &prof, metalMacros, submits); return &prof;",
-		"if (n < kScanFirst && !critical_ && count <= TGM_PROF_MAX) "
-		"scanPushes(pushes, count, nullptr, metalMacros, submits); "
-		"else deferScan(slot, fences, pushes, count, metalMacros, submits);"));
-	const CodeText defer = Block(client(), "void AGXDeviceUserClient::deferScan(");
-	EXPECT_TRUE(defer.has("hit->bo->pool_va"));
-	EXPECT_TRUE(defer.has("thread_call_enter(d->call);"));
-	EXPECT_FALSE(defer.has("readSubmission("));
-	EXPECT_TRUE(defer.has("r->seqno = tgm_chan_submitted(chans_[slot]) + fences + 1;"));
-	const CodeText work = Block(client(), "void deferredWork(");
-	EXPECT_TRUE(work.has("switch_gpu_scan_record("));
-	EXPECT_TRUE(work.has("submissionPassed"));
-	EXPECT_TRUE(Block(client(), "Deferral *deferral()").has("THREAD_CALL_OPTIONS_ONCE"));
+	EXPECT_TRUE(job.has("&seqno, nullptr, jobVisibility, releases, keptCount, &transaction);"));
+	EXPECT_FALSE(job.has("scanSubmission("));
 	EXPECT_TRUE(Block(client(), "IOReturn AGXDeviceUserClient::boImport(")
 			    .has("if (critical) switch_gpu_compositor_import(cost.total_ns);"));
+}
+
+TEST(GM20BVisibilitySource, VolatileVisibilityPrecedesMissingVisibleWordCheck)
+{
+	const CodeText exec = Block(gpu(), "int chan_exec_body(");
+	EXPECT_TRUE(exec.before("(visibility & SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY) ? "
+				"TGM_FENCE_VOLATILE_WRITES",
+				"!chan->visible_cpu ? 1 : 0;"));
+}
+
+TEST(GM20BPowerPolicySource, StrongClockHooksForwardWithoutI2c)
+{
+	const std::string clock =
+		SourceText("../gpu_clock.c") + SourceText("../SwitchGpuClockControl.h");
+	EXPECT_TRUE(CodeText(clock).has("void switch_gpu_power_policy("));
+	EXPECT_TRUE(CodeText(clock).has("void switch_gpu_cltm_ceiling_pct("));
+	EXPECT_TRUE(CodeText(clock).has("int switch_gpu_dvfs_snapshot("));
+	EXPECT_FALSE(CodeText(clock).has("i2c"));
+	EXPECT_FALSE(CodeText(clock).has("I2C"));
 }
 
 // A copying present flushes the L2 once, before the copy reads the frame; its copy writes around the L2, so its fence
@@ -761,8 +732,11 @@ TEST(GM20BKillSource, KillPublishesTimelineFailureBeforeChannelError)
 	EXPECT_TRUE(killed.before(
 		"switch_gpu_timeline_failed(",
 		"__atomic_store_n(&chan->error, fault_code(report), __ATOMIC_RELEASE);"));
+	EXPECT_TRUE(killed.before("switch_gpu_timeline_failed(", "switch_gpu_live_dir_error("));
 	EXPECT_TRUE(Block(gpu(), "int tgm_writer_done(")
-			    .has("__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE)"));
+			    .has("switch_gpu_live_dir_find(&tgm_live_dir, uid, &info)"));
+	EXPECT_TRUE(Block(gpu(), "int tgm_writer_done(").has("if (info.error) return 1;"));
+	EXPECT_FALSE(Block(gpu(), "int tgm_writer_done(").has("tgm_live_lock"));
 	EXPECT_TRUE(Block(gpu(), "static void chan_abandon(")
 			    .has("__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE)"));
 	EXPECT_TRUE(Block(gpu(), "void tgm_chan_del(")
@@ -1158,27 +1132,14 @@ TEST(GM20BSchedSource, HooksGoWhereTheFifosOneinitReadsThem)
 			    .has("interleave(fifo->engine.subdev.device, runl);"));
 }
 
-// A submission that writes a block-linear IOSurface under a CPU write lock keeps the lock's rows before it runs, with the
-// connection's lock dropped and before the active-submit gate's channel entry (the copy engine's wait sleeps).
-// The push profile's stamps (debug kernels): one rule (switch_gpu_prof_stamped) decides the room a profiled job takes, the
-// pushes that stamp and the classes read back, so the compositor stamps only where its job already waits for idle; and
-// every window says per owner what the stamps cost.
-TEST(GM20BPushScanSource, OneRuleDecidesAProfiledJobsStamps)
+// Submissions never emit per-push profiling WFI stamps.
+TEST(GM20BPushScanSource, SubmissionsEmitNoPerPushProfilingStamps)
 {
-	EXPECT_TRUE(Block(gpu(), "static void chan_submission_room(")
-			    .has("stamps += switch_gpu_prof_stamped(chan->critical, &pushes[i], i, "
-				 "count, (*prof)->cls[i]);"));
-	EXPECT_TRUE(
-		Block(gpu(), "static inline __attribute__((always_inline)) void chan_job_entry(")
-			.has("if (prof && chan->prof_cls[i] != TGM_PC_SKIP) {"));
-	const CodeText &body = gpuCode();
-	EXPECT_TRUE(body.before(
-		"const int stamped = switch_gpu_prof_stamped(chan->critical, &pushes[i], i, count, "
-		"prof->cls[i]);",
-		"last = switch_gpu_job_emit(pushes, count, chan->submitted, &emitter);"));
-	EXPECT_TRUE(
-		body.has("__atomic_fetch_add(&chan->prof_span, end - start, __ATOMIC_RELAXED);"));
-	EXPECT_TRUE(body.has("nvxnu_stats(\"tegra-gm20b: gpuprof cost %s:%s\", o[i].name, line);"));
+	EXPECT_FALSE(Block(gpu(), "static void chan_submission_room(")
+			     .has("switch_gpu_prof_stamped("));
+	EXPECT_FALSE(Block(gpu(), "static inline __attribute__((always_inline)) void chan_job_entry(")
+			     .has("prof_cls"));
+	EXPECT_FALSE(gpuCode().has("gpuprof cost"));
 }
 
 // gpu.path.resource_ready: a GPU write under a CPU write lock keeps the lock's rows for the merge only when its
@@ -1741,10 +1702,18 @@ TEST(GM20BVmSource, MappingSerializesPerAddressSpaceWithSuspendAdmission)
 		EXPECT_FALSE(body.has("mem_prepare_big_views("));
 	}
 	const CodeText memory = Block(gpu(), "static int mem_new(");
-	EXPECT_TRUE(memory.before("gpu_lock();", "mem_prepare_big_views(mem);"));
-	EXPECT_TRUE(memory.before("mem_prepare_big_views(mem);", "mutex_unlock(&tgm_gpu.lock);"));
-	EXPECT_TRUE(Block(gpu(), "void tgm_mem_del(").has("gpu_lock();"));
-	EXPECT_TRUE(Block(gpu(), "void tgm_vm_del(").has("gpu_lock();"));
+	EXPECT_TRUE(memory.before("tgm_gate_enter();", "mutex_lock(&tgm_gpu.mem_lock);"));
+	EXPECT_TRUE(memory.before("mem_prepare_big_views(mem);", "mutex_unlock(&tgm_gpu.mem_lock);"));
+	EXPECT_FALSE(memory.has("gpu_lock();"));
+	EXPECT_TRUE(Block(gpu(), "void tgm_mem_del(").has("mutex_lock(&tgm_gpu.mem_lock);"));
+	EXPECT_FALSE(Block(gpu(), "void tgm_mem_del(").has("gpu_lock();"));
+	EXPECT_TRUE(Block(gpu(), "void tgm_vm_del(").has("mutex_lock(&tgm_gpu.vm_lock);"));
+	EXPECT_FALSE(Block(gpu(), "void tgm_vm_del(").has("gpu_lock();"));
+	const CodeText chanNew = Block(gpu(), "static int chan_new(");
+	EXPECT_TRUE(chanNew.has("nvkm_instobj_batch_begin("));
+	EXPECT_TRUE(chanNew.afterLast("mutex_unlock(&tgm_gpu.chan_lock);")
+			    .has("nvkm_instobj_batch_flush("));
+	EXPECT_FALSE(chanNew.has("gpu_lock();"));
 }
 
 // A command buffer's batches are one SubmitJob (TegraGM20BPushFence): its uses are owned against the seqno of the
@@ -1765,8 +1734,7 @@ TEST(GM20BJobFencesSource, OneJobOwnsItsUsesUntilItsLastFence)
 	EXPECT_FALSE(job.has("findAddress("));
 	const CodeText emit = Block(gpu(), "int chan_exec_body(");
 	const CodeText room = Block(gpu(), "static void chan_submission_room(");
-	EXPECT_TRUE(
-		room.has("*entries = count + 6 + stamps + job_fences + CHAN_WAKE_ENTRIES + 1;"));
+	EXPECT_TRUE(room.has("*entries = count + 6 + job_fences + CHAN_WAKE_ENTRIES + 1;"));
 	EXPECT_TRUE(
 		room.has("SWITCH_GPU_FENCE_POINT_DWORDS * job_fences + CHAN_WAKE_DWORDS + 16 +"));
 	EXPECT_TRUE(
@@ -1976,8 +1944,7 @@ TEST(GM20BParkedBoSource, LockOrderAndOffLockVmCalls)
 	const CodeText freeMethod = Block(client(), "IOReturn AGXDeviceUserClient::boFreeMethod(");
 	EXPECT_TRUE(freeMethod.before("IOLockUnlock(lock_);", "switch_iokit_drop_parked_range("));
 
-	const CodeText reclaim =
-		Block(client(), "void spareReclaimWork(thread_call_param_t, thread_call_param_t)");
+	const CodeText reclaim = Block(client(), "void spareReclaimWork()");
 	EXPECT_TRUE(reclaim.has("reclaimParkedStep("));
 	EXPECT_FALSE(reclaim.has("IOLockLock(p->lock);"));
 
@@ -1995,13 +1962,11 @@ TEST(GM20BParkedBoSource, LockOrderAndOffLockVmCalls)
 // the kernel compares no byte count with the cap itself, and every push onto the dirty list is counted in the books.
 TEST(GM20BSparesSource, ThePoolDecidesThroughTheBooks)
 {
-	const CodeText work =
-		Block(client(), "void spareWork(thread_call_param_t param, thread_call_param_t)");
+	const CodeText work = Block(client(), "void spareRefillWork(SparePool *p)");
 	EXPECT_TRUE(work.has("switch_gpu_spare_books_refill(b, kSpareCapBytes)"));
 	EXPECT_TRUE(work.has("given = evictLocked(p, slot, bytes);"));
 	EXPECT_TRUE(work.before("++b.dirty[slot];", "spareMake(p, slot)"));
-	const CodeText recycle = Block(
-		client(), "void spareRecycleWork(thread_call_param_t param, thread_call_param_t)");
+	const CodeText recycle = Block(client(), "void spareRecycleWork(SparePool *p)");
 	EXPECT_TRUE(recycle.has("switch_gpu_spare_books_keep(b, slot, kSpareCapBytes)"));
 	const CodeText take = Block(
 		client(),
@@ -2043,13 +2008,12 @@ TEST(GM20BSubmitGateSource, NobodySleepsOnTheGateOutsideIt)
 	EXPECT_EQ(CodeText(client()).count("submitGate_.waitMutationEnd(lock_);"), 2u);
 }
 
-// The spare workers allocate, wire, free and sometimes memset memory, and the record's sets NVRAM: never above user
-// priority.
+// The single unified spare worker runs at user priority.
 TEST(GM20BSparesSource, TheWorkersRunAtUserPriority)
 {
 	const CodeText make = Block(client(), "SparePool *spares()");
-	EXPECT_EQ(make.count("THREAD_CALL_PRIORITY_USER"), 2u);
-	EXPECT_EQ(make.count("THREAD_CALL_PRIORITY_KERNEL"), 1u);
+	EXPECT_EQ(make.count("THREAD_CALL_PRIORITY_USER"), 1u);
+	EXPECT_EQ(make.count("THREAD_CALL_PRIORITY_KERNEL"), 0u);
 	EXPECT_FALSE(make.has("thread_call_allocate_with_qos("));
 }
 

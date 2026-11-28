@@ -78,9 +78,12 @@ void switch_gpu_set_host_written(struct switch_gpu_resource_set *set);
 int switch_gpu_set_take_host_written(struct switch_gpu_resource_set *set);
 
 struct switch_gpu_resource_set *switch_gpu_backing_set(struct switch_gpu_backing *backing);
-/* Before a CPU lease or CpuComplete names the backing: it is never a member again, and a member leaves its set with the
- * set's pending jobs as its users (writers over the whole backing where the set may write it). */
+/* Before a CPU lease or CpuComplete names the backing: a member leaves its set with the set's pending jobs as its
+ * users (writers over the whole backing where the set may write it), staying listed so release can re-admit it. */
 void switch_gpu_backing_member_cpu(struct switch_gpu_backing *backing);
+/* Re-admits a listed member once its CPU leases end; host_written marks the set for next-job L2 invalidate. */
+int switch_gpu_set_readmit(struct switch_gpu_resource_set *set, struct switch_gpu_backing *backing,
+			   int host_written);
 /* The member's BO is gone (setup only, with the set's submissions excluded): its pending set jobs stay its users, it
  * leaves the set and its list, and the generation ends. */
 void switch_gpu_backing_member_freed(struct switch_gpu_backing *backing);

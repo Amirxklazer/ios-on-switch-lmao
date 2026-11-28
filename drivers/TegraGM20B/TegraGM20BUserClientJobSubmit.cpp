@@ -297,12 +297,6 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	if (switch_gpu_job_fences(pushes, count, &fences))
 		return switch_gpu_refuse(why, SwitchGpuRefusal::Fences, kIOReturnBadArgument,
 					 count);
-#if TGM_STATS
-	tgm_prof prof;
-	const tgm_prof *profile = scanSubmission(slot, fences, pushes, count, prof, true);
-#else
-	const tgm_prof *profile = nullptr;
-#endif
 	uint32_t useTotal = 0, writeCount = 0, surfaceCount = 0, nativeGuardCount = 0,
 		 writtenCount = 0, nativeWrittenCount = 0, rangedUses = 0, nativeReads = 0;
 	bool hostWritten = job.carryHostWritten || (head.flags & TegraGM20BJobHostWritten) ||
@@ -590,7 +584,7 @@ refresh:
 				switch_gpu_chan_event_releases(chan, uint32_t(completion.value));
 			error = switch_gpu_chan_exec_events_validated(
 				chan, pushes, count, fences, job.dependencies, dependencies,
-				siblings, siblingCount, words, wordCount, &seqno, profile,
+				siblings, siblingCount, words, wordCount, &seqno, nullptr,
 				jobVisibility, releases, keptCount, &transaction);
 			job.phases.end(TGM_SUBMIT_EXEC);
 		}
@@ -604,7 +598,7 @@ refresh:
 		leaveSubmitGateForWait(slot, job, job.setHeld ? set : nullptr);
 		job.setHeld = false;
 		error = switch_gpu_chan_wait_submission_room(
-			chan, pushes, count, dependencies + siblingCount + wordCount, profile);
+			chan, pushes, count, dependencies + siblingCount + wordCount, nullptr);
 		job.phases.end(TGM_SUBMIT_ROOM);
 		if (!reenterSubmitGate(slot, job)) {
 			useTotal = 0;

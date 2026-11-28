@@ -191,6 +191,7 @@ void nvxnu_dcache_sync(void);
 unsigned nvxnu_gpu_ordered_begin(void);
 void nvxnu_gpu_ordered_end(unsigned scope);
 int nvxnu_gpu_ordered(void);
+nvxnu_u64 nvxnu_current_thread(void);
 
 /* the system's page faults so far (every vm_fault) and the zero-filled ones among them (XNU's vm_stat counters); with the
  * kernel's user-fault timing, the user faults handled so far, their total time and the longest since the last call (ns) */

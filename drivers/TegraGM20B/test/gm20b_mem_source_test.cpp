@@ -28,9 +28,8 @@ TEST(GM20BMemSource, OnlyTheRefillThreadMakesSparesOfUnits)
 		pool, "bool spareBuffer(SparePool *p, switch_gpu_spare_kind kind, uint64_t bytes,");
 	EXPECT_TRUE(make.before("switch_gpu_cached_buffer_units(bytes, buffer)",
 				"switch_gpu_cached_buffer_pages(bytes, buffer)"));
-	EXPECT_EQ(CodeText(pool).count("spareMake("), 2u) << "its definition and spareWork's call";
-	EXPECT_TRUE(Block(pool, "void spareWork(thread_call_param_t param, thread_call_param_t)")
-			    .has("spareMake(p, slot)"));
+	EXPECT_EQ(CodeText(pool).count("spareMake("), 2u) << "its definition and spareRefillWork's call";
+	EXPECT_TRUE(Block(pool, "void spareRefillWork(SparePool *p)").has("spareMake(p, slot)"));
 	const CodeText alloc =
 		Block(unit("TegraGM20BUserClientBo.cpp"), "IOReturn AGXDeviceUserClient::boAlloc(");
 	EXPECT_FALSE(alloc.has("switch_gpu_cached_buffer_units"));
@@ -145,8 +144,6 @@ TEST(GM20BMemSource, SubmitJobReadsOnlyPublishedTables)
 	EXPECT_TRUE(uses.has("findBo(use.handle)"));
 	EXPECT_FALSE(uses.has("binds_"));
 	EXPECT_FALSE(uses.has("bos_"));
-	const std::string scan = unit("TegraGM20BPushScanRun.cpp");
-	EXPECT_FALSE(CodeText(scan).has("binds_"));
 }
 
 TEST(GM20BMemSource, RetirementFreesWhatLeftTheTablesAfterEverySubmitLock)

@@ -49,15 +49,15 @@ static inline uint64_t tgm_gate_inside(const struct tgm_gate *g)
 	unsigned int cpu = 0;
 
 	for (cpu = 0; cpu < TGM_GATE_CPUS; cpu++)
-		leaves += __atomic_load_n(&g->cells[cpu].leaves, __ATOMIC_SEQ_CST);
+		leaves += __atomic_load_n(&g->cells[cpu].leaves, __ATOMIC_ACQUIRE);
 	for (cpu = 0; cpu < TGM_GATE_CPUS; cpu++)
-		enters += __atomic_load_n(&g->cells[cpu].enters, __ATOMIC_SEQ_CST);
+		enters += __atomic_load_n(&g->cells[cpu].enters, __ATOMIC_ACQUIRE);
 	return enters - leaves;
 }
 
-static inline void tgm_gate_count(uint64_t *count)
+static inline void tgm_gate_count(uint64_t *slot, int order)
 {
-	__atomic_fetch_add(count, 1u, __ATOMIC_SEQ_CST);
+	__atomic_fetch_add(slot, 1u, order);
 }
 
 static inline enum tgm_gate_entry tgm_gate_try_enter(struct tgm_gate *g, unsigned int cpu)
@@ -66,23 +66,27 @@ static inline enum tgm_gate_entry tgm_gate_try_enter(struct tgm_gate *g, unsigne
 
 	if (__atomic_load_n(&g->shut, __ATOMIC_RELAXED))
 		return TGM_GATE_SHUT;
-	tgm_gate_count(&cell->enters);
-	if (!__atomic_load_n(&g->shut, __ATOMIC_SEQ_CST))
+	tgm_gate_count(&cell->enters, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (!__atomic_load_n(&g->shut, __ATOMIC_RELAXED))
 		return TGM_GATE_IN;
-	tgm_gate_count(&cell->leaves);
+	tgm_gate_count(&cell->leaves, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	return tgm_gate_inside(g) ? TGM_GATE_SHUT : TGM_GATE_SHUT_WAKE;
 }
 
 /* 1: the gate is closing and this was the last caller inside: wake the closer. */
 static inline int tgm_gate_leave(struct tgm_gate *g, unsigned int cpu)
 {
-	tgm_gate_count(&g->cells[cpu & (TGM_GATE_CPUS - 1u)].leaves);
-	return __atomic_load_n(&g->shut, __ATOMIC_SEQ_CST) && !tgm_gate_inside(g);
+	tgm_gate_count(&g->cells[cpu & (TGM_GATE_CPUS - 1u)].leaves, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	return __atomic_load_n(&g->shut, __ATOMIC_RELAXED) && !tgm_gate_inside(g);
 }
 
 static inline void tgm_gate_close(struct tgm_gate *g)
 {
-	__atomic_store_n(&g->shut, 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&g->shut, 1, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
 static inline int tgm_gate_drained(const struct tgm_gate *g)
@@ -92,7 +96,7 @@ static inline int tgm_gate_drained(const struct tgm_gate *g)
 
 static inline void tgm_gate_open(struct tgm_gate *g)
 {
-	__atomic_store_n(&g->shut, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&g->shut, 0, __ATOMIC_RELEASE);
 }
 
 static inline int tgm_gate_is_shut(const struct tgm_gate *g)

@@ -775,6 +775,39 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t pa)
 	return static_cast<int>(kind != 0u && kind != TGM_LAYOUT_KIND);
 }
 
+extern "C" void *tegra_gm20b_surface_hold_info(uint64_t pa, int *tiled, struct tgm_layout *layout,
+					       int *compressed)
+{
+	if (tiled)
+		*tiled = 0;
+	if (compressed)
+		*compressed = 0;
+	if (!gRegistryLock)
+		return nullptr;
+	IOLockLock(gRegistryLock);
+	tgm_coh *c = *pageSlot(pa);
+	const tgm_tiled *t = c ? __atomic_load_n(&c->tiled, __ATOMIC_ACQUIRE) : nullptr;
+	if (t) {
+		c->refs++;
+		const bool isTiled = __atomic_load_n(&t->tiled, __ATOMIC_ACQUIRE) != 0;
+		if (tiled)
+			*tiled = isTiled ? 1 : 0;
+		if (isTiled) {
+			if (layout)
+				*layout = t->layout;
+			if (compressed) {
+				const uint32_t kind = t->kind ? t->kind : TGM_LAYOUT_KIND;
+				*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
+			}
+		} else if (compressed) {
+			const uint32_t kind = __atomic_load_n(&c->pendingKind, __ATOMIC_SEQ_CST);
+			*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
+		}
+	}
+	IOLockUnlock(gRegistryLock);
+	return t ? c : nullptr;
+}
+
 extern "C" void tegra_gm20b_set_external_scanout(int active)
 {
 	__atomic_store_n(&gExternalScanout, active ? 1 : 0, __ATOMIC_RELEASE);
@@ -1025,6 +1058,41 @@ extern "C" int tgm_coh_is_deferred(struct tgm_coh *c)
 	const int deferred = c->deferred ? 1 : 0;
 	IOLockUnlock(gRegistryLock);
 	return deferred;
+}
+
+extern "C" int tgm_coh_is_parked(struct tgm_coh *c)
+{
+	if (!c || !gRegistryLock)
+		return 0;
+	IOLockLock(gRegistryLock);
+	const int parked = c->parked ? 1 : 0;
+	IOLockUnlock(gRegistryLock);
+	return parked;
+}
+
+extern "C" int tgm_coh_untile_ready(struct tgm_coh *c, uint32_t caller_refs)
+{
+	if (!c || !gRegistryLock)
+		return 0;
+	IOLockLock(gRegistryLock);
+	const uint32_t expected = caller_refs + (c->deferred ? 1u : 0u) + (c->parked ? 1u : 0u);
+	const int ready = static_cast<int>(
+		c->refs == expected && __atomic_load_n(&c->cpuLocks, __ATOMIC_ACQUIRE) == 0u);
+	IOLockUnlock(gRegistryLock);
+	return ready;
+}
+
+extern "C" void tgm_coh_unpark(struct tgm_coh *c)
+{
+	if (!c || !gRegistryLock)
+		return;
+	IOLockLock(gRegistryLock);
+	const bool parked = c->parked;
+	if (parked)
+		c->parked = false;
+	IOLockUnlock(gRegistryLock);
+	if (parked)
+		drop(&c, 1);
 }
 
 extern "C" void tgm_coh_clear_gpu_dirty(struct tgm_coh *c)

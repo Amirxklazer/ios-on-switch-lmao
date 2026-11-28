@@ -519,13 +519,9 @@ IOReturn AGXDeviceUserClient::run(uint32_t method, const void *in, uint32_t inSi
 		else if (op == TegraGM20BPathsOpRefusals)
 			snprintf(reply->line, sizeof(reply->line), "lines=%u",
 				 __atomic_load_n(&refusalLines_, __ATOMIC_RELAXED));
-		else if (op == TegraGM20BPathsOpTargetPeaks) {
-#if TGM_PROF
-			tgm_target_peaks_line(reply->line, sizeof(reply->line));
-#else
+		else if (op == TegraGM20BPathsOpTargetPeaks)
 			return kIOReturnUnsupported;
-#endif
-		} else if (op == TegraGM20BPathsOpProbeSyncpts) {
+		else if (op == TegraGM20BPathsOpProbeSyncpts) {
 			if (!switch_gpu_task_entitled(task_, SWITCH_GPU_PROBES_ENTITLEMENT))
 				return kIOReturnNotPrivileged;
 			probeSyncptsLine(reply->line, sizeof(reply->line));

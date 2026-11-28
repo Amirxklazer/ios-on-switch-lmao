@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "drivers/TegraGM20B/TegraGM20BGpu.h"
+#include "drivers/TegraGM20B/SwitchGpuLiveDir.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -81,6 +82,7 @@ enum tgm_hang {
 extern struct fences_state tgm_fence_pages;
 extern struct gpu_state tgm_gpu;
 extern struct list_head tgm_live_chans;
+extern struct switch_gpu_live_dir tgm_live_dir;
 extern struct mutex tgm_live_lock;
 
 u32 nvxnu_wake_seq(void);
@@ -131,19 +133,15 @@ u32 tgm_chan_completed(struct tgm_chan *chan);
 
 static inline int sync_done(u64 id, u32 seqno)
 {
-	struct tgm_chan *chan = NULL;
-	int done = 1;
+	struct switch_gpu_live_info info;
+	const volatile u32 *fc;
 
-	mutex_lock(&tgm_live_lock);
-	list_for_each_entry(chan, &tgm_live_chans, live)
-	{
-		if (chan->id == id) {
-			done = chan->error || (s32)(tgm_chan_completed(chan) - seqno) >= 0;
-			break;
-		}
-	}
-	mutex_unlock(&tgm_live_lock);
-	return done;
+	if (!switch_gpu_live_dir_find_id(&tgm_live_dir, id, &info))
+		return 1;
+	if (info.error)
+		return 1;
+	fc = switch_gpu_live_dir_fence_cpu(&info, tgm_fence_pages.va, TGM_FENCE_BYTES);
+	return !fc || (s32)(READ_ONCE(*fc) - seqno) >= 0;
 }
 
 #ifdef __cplusplus

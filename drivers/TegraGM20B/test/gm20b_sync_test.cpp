@@ -16,6 +16,7 @@
 struct fences_state tgm_fence_pages;
 struct gpu_state tgm_gpu;
 struct list_head tgm_live_chans = {&tgm_live_chans, &tgm_live_chans};
+struct switch_gpu_live_dir tgm_live_dir;
 struct mutex tgm_live_lock;
 
 namespace
@@ -26,7 +27,9 @@ std::mutex wakeLock;
 std::condition_variable woken;
 std::atomic<u32> wakeSeq;
 thread_local int held;
-std::atomic<int> sleptHolding, allocations, failAllocations, logs;
+std::atomic<int> sleptHolding, allocations, failAllocations, logs, liveLockTakes;
+std::atomic<int> dcacheInvalCalls, dcacheCleanInvalCalls;
+std::atomic<u32> nextChid;
 
 std::mutex &impl(struct mutex *m)
 {
@@ -44,12 +47,17 @@ struct Channel {
 	explicit Channel(u64 id)
 	{
 		chan.id = id;
+		chan.chid = nextChid.fetch_add(1u, std::memory_order_relaxed) %
+			    SWITCH_GPU_LIVE_SLOTS;
 		chan.fence_cpu = &fence;
 		mutex_lock(&tgm_live_lock);
 		chan.live.prev = tgm_live_chans.prev;
 		chan.live.next = &tgm_live_chans;
 		tgm_live_chans.prev->next = &chan.live;
 		tgm_live_chans.prev = &chan.live;
+		switch_gpu_live_dir_open(&tgm_live_dir, chan.chid, chan.id,
+					 SWITCH_GPU_LIVE_NO_FENCE, chan.fence_cpu, nullptr,
+					 chan.submitted, chan.error);
 		mutex_unlock(&tgm_live_lock);
 	}
 
@@ -58,13 +66,16 @@ struct Channel {
 		mutex_lock(&tgm_live_lock);
 		chan.live.prev->next = chan.live.next;
 		chan.live.next->prev = chan.live.prev;
+		switch_gpu_live_dir_clear(&tgm_live_dir, chan.chid);
 		mutex_unlock(&tgm_live_lock);
 	}
 
 	void submit()
 	{
 		mutex_lock(&tgm_live_lock);
-		WRITE_ONCE(chan.submitted, chan.submitted + 1);
+		const u32 next = chan.submitted + 1;
+		WRITE_ONCE(chan.submitted, next);
+		switch_gpu_live_dir_submitted(&tgm_live_dir, chan.chid, next);
 		mutex_unlock(&tgm_live_lock);
 	}
 
@@ -95,6 +106,10 @@ protected:
 		allocations = 0;
 		failAllocations = 0;
 		logs = 0;
+		liveLockTakes = 0;
+		dcacheInvalCalls = 0;
+		dcacheCleanInvalCalls = 0;
+		nextChid = 0;
 	}
 };
 }  // namespace
@@ -103,6 +118,8 @@ extern "C" {
 // The kernel mutex's stand-in locks and unlocks in separate calls, which thread-safety analysis cannot pair.
 __attribute__((no_thread_safety_analysis)) void mutex_lock(struct mutex *m)
 {
+	if (m == &tgm_live_lock)
+		++liveLockTakes;
 	impl(m).lock();
 	++held;
 }
@@ -171,10 +188,12 @@ void nvxnu_dcache_clean(const void *, u64)
 
 void nvxnu_dcache_inval(const void *, u64)
 {
+	++dcacheInvalCalls;
 }
 
 void nvxnu_dcache_clean_inval(const void *, u64)
 {
+	++dcacheCleanInvalCalls;
 }
 
 void nvxnu_dcache_clean_pages(const u64 *, u32)
@@ -318,4 +337,21 @@ TEST_F(Sync, ASnapshotThatCannotBeAllocatedFailsThatSyncWithOneLine)
 	EXPECT_EQ(logs.load(), 1);
 	for (auto &c : chans)
 		c->complete(1);
+}
+
+TEST_F(Sync, HotReadersTakeZeroLiveLocksAndSyncUsesDirectionalInval)
+{
+	Channel a(77);
+	a.submit();
+	liveLockTakes = 0;
+	EXPECT_EQ(tgm_writer_done(77, 1), 0);
+	EXPECT_EQ(tgm_writers_all_done(), 0);
+	a.complete(1);
+	EXPECT_EQ(tgm_writer_done(77, 1), 1);
+	EXPECT_EQ(tgm_writers_all_done(), 1);
+	uint8_t buf[128] = {};
+	EXPECT_EQ(tegra_gm20b_sync_for_cpu(buf, sizeof(buf), 1000000), 0);
+	EXPECT_EQ(liveLockTakes.load(), 0);
+	EXPECT_EQ(dcacheInvalCalls.load(), 1);
+	EXPECT_EQ(dcacheCleanInvalCalls.load(), 0);
 }

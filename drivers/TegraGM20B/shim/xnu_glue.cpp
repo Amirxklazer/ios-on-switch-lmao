@@ -147,6 +147,11 @@ extern "C" int nvxnu_gpu_ordered(void)
 	return static_cast<int>(gGpuOrdered.active(reinterpret_cast<uintptr_t>(current_thread())));
 }
 
+extern "C" nvxnu_u64 nvxnu_current_thread(void)
+{
+	return static_cast<nvxnu_u64>(reinterpret_cast<uintptr_t>(current_thread()));
+}
+
 extern "C" void nvxnu_error(const char *dev, const char *fmt, ...)
 {
 	char line[256];

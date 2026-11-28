@@ -84,21 +84,34 @@ int tegra_gm20b_sync_for_cpu(const void *va, uint64_t bytes, uint64_t timeout_ns
 	int ret = 0;
 	u64 end = 0;
 
-	mutex_lock(&tgm_live_lock);
-	list_for_each_entry(chan, &tgm_live_chans, live)
 	{
-		if (n < (unsigned int)(sizeof(stack_want) / sizeof(stack_want[0]))) {
-			stack_want[n].id = chan->id;
-			stack_want[n].seqno = READ_ONCE(chan->submitted);
-			n++;
+		u32 word = 0;
+
+		for (word = 0; word < SWITCH_GPU_LIVE_SLOTS / 64u; ++word) {
+			u64 bits = __atomic_load_n(&tgm_live_dir.live_mask[word], __ATOMIC_ACQUIRE);
+
+			while (bits) {
+				const u32 chid = word * 64u + (u32)__builtin_ctzll(bits);
+				struct switch_gpu_live_info info;
+
+				bits &= bits - 1u;
+				if (!switch_gpu_live_dir_read_entry(&tgm_live_dir, chid, &info))
+					continue;
+				if (n < (unsigned int)(sizeof(stack_want) / sizeof(stack_want[0]))) {
+					stack_want[n].id = info.id;
+					stack_want[n].seqno = info.submitted;
+					n++;
+				}
+				if (total < TGM_SYNC_MAX)
+					total++;
+			}
 		}
-		if (total < TGM_SYNC_MAX)
-			total++;
 	}
-	mutex_unlock(&tgm_live_lock);
 	if (!total)
 		return 0;
 	if (total > (unsigned int)(sizeof(stack_want) / sizeof(stack_want[0]))) {
+		u32 word = 0;
+
 		want = kmalloc_array(total, sizeof(*want), GFP_KERNEL);
 		if (!want) {
 			nvxnu_log("tegra-gm20b: CPU sync refused: no memory for %u channels' "
@@ -107,16 +120,21 @@ int tegra_gm20b_sync_for_cpu(const void *va, uint64_t bytes, uint64_t timeout_ns
 			return -ENOMEM;
 		}
 		n = 0;
-		mutex_lock(&tgm_live_lock);
-		list_for_each_entry(chan, &tgm_live_chans, live)
-		{
-			if (n < total) {
-				want[n].id = chan->id;
-				want[n].seqno = READ_ONCE(chan->submitted);
+		for (word = 0; word < SWITCH_GPU_LIVE_SLOTS / 64u && n < total; ++word) {
+			u64 bits = __atomic_load_n(&tgm_live_dir.live_mask[word], __ATOMIC_ACQUIRE);
+
+			while (bits && n < total) {
+				const u32 chid = word * 64u + (u32)__builtin_ctzll(bits);
+				struct switch_gpu_live_info info;
+
+				bits &= bits - 1u;
+				if (!switch_gpu_live_dir_read_entry(&tgm_live_dir, chid, &info))
+					continue;
+				want[n].id = info.id;
+				want[n].seqno = info.submitted;
 				n++;
 			}
 		}
-		mutex_unlock(&tgm_live_lock);
 	}
 	end = nvxnu_nanotime() + timeout_ns;
 	for (i = 0; i < n && !ret; i++) {
@@ -140,7 +158,7 @@ int tegra_gm20b_sync_for_cpu(const void *va, uint64_t bytes, uint64_t timeout_ns
 	}
 	if (want != stack_want)
 		kfree(want);
-	nvxnu_dcache_clean_inval(va, bytes);
+	nvxnu_dcache_inval(va, bytes);
 	return ret;
 }
 
@@ -154,15 +172,15 @@ uint32_t tgm_chan_uid(struct tgm_chan *chan)
 
 int tgm_writer_done(uint32_t uid, uint32_t seqno)
 {
-	struct tgm_chan *chan = NULL;
-	int done = 0;
+	struct switch_gpu_live_info info;
+	const volatile u32 *fc;
 
-	mutex_lock(&tgm_live_lock);
-	chan = live_by_uid(uid);
-	done = !chan || __atomic_load_n(&chan->error, __ATOMIC_ACQUIRE) ||
-	       (s32)(tgm_chan_completed(chan) - seqno) >= 0;
-	mutex_unlock(&tgm_live_lock);
-	return done;
+	if (!switch_gpu_live_dir_find(&tgm_live_dir, uid, &info))
+		return 1;
+	if (info.error)
+		return 1;
+	fc = switch_gpu_live_dir_fence_cpu(&info, tgm_fence_pages.va, TGM_FENCE_BYTES);
+	return !fc || (s32)(READ_ONCE(*fc) - seqno) >= 0;
 }
 
 /* tgm_live_lock held: what a wait for `uid` reaching `seqno` is late on. A kernel copy that sits on an acquire completes
@@ -240,37 +258,42 @@ void tgm_copy_wait(uint32_t uid, uint32_t seqno, const struct tgm_relayout_write
 
 int tgm_writer_fence_va(struct tgm_vm *vm, uint32_t uid, uint64_t *va)
 {
-	struct tgm_chan *chan = NULL;
-	uintptr_t off = 0;
-	int ret = -ENOENT;
+	struct switch_gpu_live_info info;
+	uintptr_t off = TGM_FENCE_BYTES;
 
-	mutex_lock(&tgm_live_lock);
-	chan = live_by_uid(uid);
-	off = chan ? (uintptr_t)chan->fence_cpu - (uintptr_t)tgm_fence_pages.va : TGM_FENCE_BYTES;
-	if (chan && !chan->error && vm->fences_va && tgm_fence_pages.va && off < TGM_FENCE_BYTES) {
+	if (!switch_gpu_live_dir_find(&tgm_live_dir, uid, &info))
+		return -ENOENT;
+	off = info.fence_offset;
+	if (!info.error && vm->fences_va && tgm_fence_pages.va && off < TGM_FENCE_BYTES) {
 		*va = vm->fences_va + off;
-		ret = 0;
+		return 0;
 	}
-	mutex_unlock(&tgm_live_lock);
-	return ret;
+	return -ENOENT;
 }
 
 int tgm_writers_all_done(void)
 {
-	struct tgm_chan *chan = NULL;
-	int done = 1;
+	u32 word = 0;
 
-	mutex_lock(&tgm_live_lock);
-	list_for_each_entry(chan, &tgm_live_chans, live)
-	{
-		if (!chan->error &&
-		    (s32)(tgm_chan_completed(chan) - READ_ONCE(chan->submitted)) < 0) {
-			done = 0;
-			break;
+	for (word = 0; word < SWITCH_GPU_LIVE_SLOTS / 64u; ++word) {
+		u64 bits = __atomic_load_n(&tgm_live_dir.live_mask[word], __ATOMIC_ACQUIRE);
+
+		while (bits) {
+			const u32 chid = word * 64u + (u32)__builtin_ctzll(bits);
+			struct switch_gpu_live_info info;
+			const volatile u32 *fc;
+
+			bits &= bits - 1u;
+			if (!switch_gpu_live_dir_read_entry(&tgm_live_dir, chid, &info) ||
+			    info.error)
+				continue;
+			fc = switch_gpu_live_dir_fence_cpu(&info, tgm_fence_pages.va,
+							   TGM_FENCE_BYTES);
+			if (fc && (s32)(READ_ONCE(*fc) - info.submitted) < 0)
+				return 0;
 		}
 	}
-	mutex_unlock(&tgm_live_lock);
-	return done;
+	return 1;
 }
 
 void tgm_writers_wait_all(void)

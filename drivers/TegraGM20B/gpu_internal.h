@@ -43,6 +43,7 @@
 #include <subdev/clk/gk20a.h> /* gk20a_clk.parent_rate: clk_measure()'s reference */
 #include <subdev/devinit.h>
 #include <subdev/fb.h>
+#include <subdev/instmem.h>
 #include <subdev/ltc.h>
 #include <subdev/mmu.h>
 #include <subdev/timer.h>
@@ -79,7 +80,6 @@
 #include "SwitchGpuWriterPromise.h"
 #include "SwitchGpuPromiseGiveUp.h"
 #include "SwitchGpuJobTiming.h"
-#include "SwitchGpuProfileSequence.h"
 #include "SwitchGpuTimeline.h"
 #include "SwitchGpuChannelPolicy.h"
 #include "SwitchGpuPresentTokens.h"
@@ -113,7 +113,10 @@ struct gpu_state {
 	struct nvif_device dev;
 	struct nvif_mmu mmu;
 	int mem_type;
-	struct mutex lock; /* serialises every nvif call (nouveau holds cli->mutex likewise) */
+	struct mutex lock;      /* power/lifecycle/ZBC/timestamp serialization */
+	struct mutex mem_lock;  /* nvif_mem_ctor/dtor (under SC7 gate) */
+	struct mutex vm_lock;   /* nvif_vmm_ctor/dtor (under SC7 gate) */
+	struct mutex chan_lock; /* nvif channel/object ctor/dtor (under SC7 gate) */
 	int railed; /* rail-gated (TegraGM20BRail.h): powered down, under tgm_gpu.lock; the gate shut */
 };
 extern struct gpu_state tgm_gpu;
@@ -225,11 +228,6 @@ int tgm_vm_map_raw(struct tgm_vm *vm, uint64_t va, uint64_t range, struct tgm_me
 #define CHAN_GPFIFO_BYTES \
 	0x8000 /* 4096 entries, including a full 1024-entry job and its kernel packets */
 #define CHAN_STAMPS (CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES + 0x800)
-#define CHAN_PROF                              \
-	(CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES + \
-	 0x1000) /* one 16-byte stamp per push, TGM_PROF_MAX */
-_Static_assert(TGM_PROF_MAX * 16 <= 0x1000,
-	       "the push profile's stamps fit the channel's semaphore page above CHAN_PROF");
 #define CHAN_NSTAMPS \
 	64 /* by seqno; one record = two 16-byte semaphore releases (payload, 0, PTIMER ns) */
 #define TGM_STAT_LATER (1u << 0)
@@ -346,24 +344,6 @@ struct tgm_chan {
 	} stat_job[CHAN_NSTAMPS];
 	struct switch_gpu_job_run stat_run;
 	struct switch_gpu_job_window stat_jobs;
-#if TGM_PROF
-	/* push profile: the profiled submission in flight (0: none), its pushes' classes, and this window's GPU time by
-	 * class (PTIMER units) and the pushes counted, for its owner */
-	u32 prof_seqno, prof_first, prof_count,
-		prof_subs; /* prof_seqno: the job's last, prof_first its first */
-	u32 prof_stamped, prof_stamps,
-		prof_spans; /* this window's jobs kicked with stamps, their stamps, spans read */
-	u64 prof_span;      /* those spans (PTIMER units) */
-	u8 prof_cls[TGM_PROF_MAX], prof_ilk[TGM_PROF_MAX];
-	u16 prof_draws[TGM_PROF_MAX], prof_sdraws[TGM_PROF_MAX], prof_kpx[TGM_PROF_MAX],
-		prof_twin[TGM_PROF_MAX];
-	struct switch_gpu_prof_seq prof_run,
-		prof_slow; /* the profile being read, the window's slowest */
-	u64 prof_ns[TGM_PC_COUNT];
-	u32 prof_n[TGM_PC_COUNT];
-	u64 prof_dn[TGM_PC_COUNT],
-		prof_sdn[TGM_PC_COUNT]; /* draws, and draws shaded per sample, by class */
-#endif
 #endif
 	struct tgm_hang_log hang;
 	/* tgm_hang_recover: its GPFIFO and pushbuffer GET as last read, and when they last moved */
@@ -539,11 +519,6 @@ extern struct frame_gpu_state tgm_frame_gpu;
 void tgm_stats_waits(u64 ms);
 void tgm_stats_mem(u64 ms);
 void tgm_stats_l2_inval_window(void);
-
-/* Submit-to-fence latency (CPU clock), seen from the fence's nonstall interrupt (every channel's handler runs on each
- * one), and from the GPU's stamps (PTIMER): queue = the GPU started the submission - the kernel kicked it, exec = the
- * GPU finished it (L2 flush included) - started it. The present channel's stamps time its copy instead. */
-const char *tgm_prof_name(unsigned int c, char *buf, unsigned int len);
 
 void tgm_present_stats(u32 *presents, u64 *sum, u64 *max);
 void tgm_scrub_stats(char *buf, unsigned int len, u64 window_ms);

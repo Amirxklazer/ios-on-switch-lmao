@@ -137,6 +137,30 @@ TEST_F(ExecWfi, VolatileFenceEmitsWfiAndFbFlushWithoutL2FlushOrVisibleAdvance)
 #endif
 }
 
+TEST_F(ExecWfi, VolatileL2FlushWithoutVisibleWordEmitsOnlyOneL2Flush)
+{
+	switch_exec_chan *copyChan = switch_exec_chan_new(0x101, 1);
+	switch_exec_chan_pointers before = {};
+	switch_exec_chan_pointers after = {};
+	switch_exec_wfi_counts counts = {};
+	uint32_t seqno = 0;
+
+	switch_exec_chan_read(copyChan, &before);
+	EXPECT_EQ(switch_gpu_chan_exec_events(
+			  switch_exec_chan_tgm(copyChan), &kPush, 1, nullptr, 0, nullptr, 0,
+			  nullptr, 0, &seqno, nullptr,
+			  SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
+				  SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY |
+				  SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE,
+			  nullptr, 0, nullptr),
+		  0);
+	switch_exec_chan_read(copyChan, &after);
+	switch_exec_chan_count_wfis(copyChan, before.push_cur, after.push_cur, &counts);
+	EXPECT_EQ(counts.l2_flushes, 1u);
+	EXPECT_EQ(counts.visible_wfi_en, 0u);
+	EXPECT_EQ(counts.visible_wfi_dis, 0u);
+}
+
 TEST_F(ExecWfi, HighChannelStartStampUsesWfiOnlyWhenLowBusyAndSkipsWhenIdle)
 {
 	switch_exec_chan_high(chan, 1);

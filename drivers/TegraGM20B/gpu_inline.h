@@ -180,9 +180,10 @@ static inline void idle_wake(void)
 {
 	if (!READ_ONCE(tgm_idle.on))
 		return;
-	__atomic_store_n(&tgm_idle.last_busy, nvxnu_nanotime(), __ATOMIC_SEQ_CST);
-	if (__atomic_load_n(&tgm_idle.low, __ATOMIC_SEQ_CST) ||
-	    __atomic_load_n(&tgm_idle.dropping, __ATOMIC_SEQ_CST))
+	__atomic_store_n(&tgm_idle.last_busy, nvxnu_nanotime(), __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&tgm_idle.low, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&tgm_idle.dropping, __ATOMIC_ACQUIRE))
 		(void)tgm_idle_raise();
 }
 
@@ -237,18 +238,15 @@ static inline void chan_prioritize(struct tgm_chan *chan)
 
 static inline int sync_done(u64 id, u32 seqno)
 {
-	struct tgm_chan *chan = NULL;
-	int done = 1; /* a channel that is gone was drained or stopped by tgm_chan_del */
-	mutex_lock(&tgm_live_lock);
-	list_for_each_entry(chan, &tgm_live_chans, live)
-	{
-		if (chan->id == id) {
-			done = chan->error || (s32)(tgm_chan_completed(chan) - seqno) >= 0;
-			break;
-		}
-	}
-	mutex_unlock(&tgm_live_lock);
-	return done;
+	struct switch_gpu_live_info info;
+	const volatile u32 *fc;
+
+	if (!switch_gpu_live_dir_find_id(&tgm_live_dir, id, &info))
+		return 1;
+	if (info.error)
+		return 1;
+	fc = switch_gpu_live_dir_fence_cpu(&info, tgm_fence_pages.va, TGM_FENCE_BYTES);
+	return !fc || (s32)(READ_ONCE(*fc) - seqno) >= 0;
 }
 
 /* tgm_live_lock held */

@@ -285,7 +285,7 @@ int fill(tgm_coh *c, tgm_tiled &t, uint32_t options, bool *moved = nullptr)
 			       tgm_coh_surface_id(c));
 		return 1;
 	}
-	tgm_cpu_clean_inval_pages(rows.pas, rows.npages);
+	tgm_cpu_inval_pages(rows.pas, rows.npages);
 	times.cleaned = TGM_STATS ? tgm_timestamp_ns() : 0;
 	if (move(c, t, rows, TGM_RELAYOUT_TO_ROWS)) {
 		tgm_scratch_put(scratch);
@@ -312,7 +312,7 @@ bool mergeBack(tgm_coh *c, const tgm_tiled &t)
 	tgm_scratch *gpu = tgm_scratch_get(bytes, 0, &gpuRows);
 	if (!gpu)
 		return false;
-	tgm_cpu_clean_inval_pages(gpuRows.pas, gpuRows.npages);
+	tgm_cpu_inval_pages(gpuRows.pas, gpuRows.npages);
 	if (move(c, t, gpuRows, TGM_RELAYOUT_TO_ROWS)) {
 		tgm_scratch_put(gpu);
 		return false;
@@ -512,6 +512,17 @@ bool lockedDeferred(tgm_coh *c, uint32_t index, uint32_t id, uint32_t options)
 	tgm_coh_undefer(c);
 	return true;
 }
+bool tryUntileRequested(tgm_coh *c, uint32_t options)
+{
+	tgm_relayout_writer writers[TGM_RELAYOUT_MAX_WAITS];
+	if ((options & kLockAvoidSync) && tgm_coh_writers(c, writers, TGM_RELAYOUT_MAX_WAITS))
+		return false;
+	if (tgm_tiled_untile_requested(c, 1))
+		return false;
+	tgm_coh_undefer(c);
+	tgm_coh_unpark(c);
+	return true;
+}
 }  // namespace
 
 extern "C" void tgm_views_deferred_lock(uint32_t id, uint32_t options)
@@ -519,7 +530,8 @@ extern "C" void tgm_views_deferred_lock(uint32_t id, uint32_t options)
 	if (!tgm_coh_any_deferred())
 		return;
 	if (tgm_coh *c = tgm_coh_find_tiled(id)) {
-		lockedDeferred(c, kLock, id, options);
+		if (!lockedDeferred(c, kLock, id, options))
+			tryUntileRequested(c, options);
 		tgm_coherency_put(c);
 	}
 }
@@ -533,9 +545,14 @@ extern "C" int tgm_views_trap(void *client, uint32_t index, uint32_t id, uint32_
 		tgm_coherency_put(c);
 		return 0;
 	}
+	if (index == kLock && tryUntileRequested(c, options)) {
+		tgm_coherency_put(c);
+		return 0;
+	}
 	int refused = 0;
 	bool held = false;
 	bool released = false;
+	bool wantUntile = false;
 	tgm_coh_lock(c);
 	tgm_tiled *t = __atomic_load_n(tgm_coh_tiled(c), __ATOMIC_ACQUIRE);
 	if (t && t->tiled) {
@@ -551,10 +568,14 @@ extern "C" int tgm_views_trap(void *client, uint32_t index, uint32_t id, uint32_
 			tgm_coh_hold(
 				c);  // (the entry lock, then the registry's: the order the decision takes them in)
 		}
+		wantUntile = index != kLock && !t->locks && !t->unlockedViews &&
+			     __atomic_load_n(&t->untileRequested, __ATOMIC_ACQUIRE) != 0;
 	}
 	tgm_coh_unlock(c);
 	if (released)
 		tgm_coherency_put(c);
+	if (wantUntile)
+		tryUntileRequested(c, 0);
 	tgm_coherency_put(c);
 	return refused;
 }
@@ -582,7 +603,7 @@ extern "C" void tgm_views_gpu_writes(struct tgm_coh *c)
 			tgm_scratch *base = tgm_scratch_get(
 				static_cast<uint64_t>(tgm_coh_pages(c).npages) << 12, 0, &rows);
 			if (base) {
-				tgm_cpu_clean_inval_pages(rows.pas, rows.npages);
+				tgm_cpu_inval_pages(rows.pas, rows.npages);
 				if (move(c, *t, rows, TGM_RELAYOUT_TO_ROWS)) {
 					tgm_scratch_put(base);
 					tgm_coh_unlock(c);
@@ -803,7 +824,7 @@ extern "C" int tegra_gm20b_surface_rows(uint64_t pa, void **rows, void **memory,
 		tgm_scratch *scratch =
 			tgm_scratch_get(uint64_t(tgm_coh_pages(c).npages) << 12, 0, &pages);
 		if (scratch) {
-			tgm_cpu_clean_inval_pages(pages.pas, pages.npages);
+			tgm_cpu_inval_pages(pages.pas, pages.npages);
 			if (move(c, *t, pages, TGM_RELAYOUT_TO_ROWS)) {
 				tgm_scratch_put(scratch);
 				got = -5;

@@ -578,9 +578,14 @@ switch_gpu_backing *switch_vic_surface_backing(const TegraVICSurface *)
 extern "C" void tegra_gm20b_surface_engine_rows(OSObject *)
 {}
 
-extern "C" void *tegra_gm20b_surface_hold(uint64_t, int *tiled)
+extern "C" void *tegra_gm20b_surface_hold_info(uint64_t, int *tiled, struct tgm_layout *layout, int *compressed)
 {
-    *tiled = gSurfaceTiled;
+    if (tiled)
+        *tiled = gSurfaceTiled;
+    if (layout)
+        *layout = gSurfaceTiled && !gSurfaceUndescribed ? gSurfaceLayout : tgm_layout{};
+    if (compressed)
+        *compressed = gSurfaceTiled && !gSurfaceUndescribed ? gSurfaceCompressed : 0;
     gHolds += gSurfaceTiled;
     return gSurfaceTiled ? reinterpret_cast<void *>(0x1) : nullptr;
 }
@@ -588,19 +593,6 @@ extern "C" void *tegra_gm20b_surface_hold(uint64_t, int *tiled)
 extern "C" void tegra_gm20b_surface_unhold(void *)
 {
     --gHolds;
-}
-
-extern "C" int tegra_gm20b_surface_layout(uint64_t, struct tgm_layout *out)
-{
-    if (!gSurfaceTiled || gSurfaceUndescribed)
-        return 0;
-    *out = gSurfaceLayout;
-    return 1;
-}
-
-extern "C" int tegra_gm20b_surface_compressed(uint64_t)
-{
-    return gSurfaceCompressed;
 }
 
 extern "C" void switch_refusal(const char *, const char *reason_key, const char *, ...)

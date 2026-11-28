@@ -333,7 +333,7 @@ static void idle_drop(void *arg)
 		    pl_switch(tgm_idle.idle_pl)) {
 			idle_fail("drop", tgm_idle.idle_pl);
 		} else {
-			WRITE_ONCE(tgm_idle.low, 1);
+			__atomic_store_n(&tgm_idle.low, 1, __ATOMIC_RELEASE);
 			if (stats_on()) {
 				tgm_idle.drops++;
 				tgm_idle.low_since = nvxnu_nanotime();
@@ -486,6 +486,11 @@ void tgm_idle_start(void)
 		up = nvxnu_nanotime() - t0;
 		at_run = gpc_counted_khz();
 #endif
+	}
+	clock_policy_sync_locked();
+	if (tgm_idle.run_pl != pl && !READ_ONCE(tgm_idle.low)) {
+		if (pl_switch(tgm_idle.run_pl))
+			idle_fail("policy", tgm_idle.run_pl);
 	}
 	tgm_idle.log_start = nvxnu_nanotime();
 	__atomic_store_n(&tgm_idle.last_busy, tgm_idle.log_start, __ATOMIC_SEQ_CST);

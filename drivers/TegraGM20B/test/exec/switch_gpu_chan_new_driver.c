@@ -44,11 +44,32 @@ void nvkm_ltc_flush(struct nvkm_ltc *ltc)
 	++ltc_flushes;
 }
 
+void nvkm_instobj_batch_begin(struct nvkm_device *dev)
+{
+	(void)dev;
+}
+
+unsigned nvkm_instobj_batch_end(struct nvkm_device *dev)
+{
+	(void)dev;
+	return 0;
+}
+
+void nvkm_instobj_batch_flush(struct nvkm_device *dev, unsigned pending)
+{
+	(void)dev;
+	(void)pending;
+}
+
 __attribute__((constructor)) static void switch_chan_new_device(void)
 {
 	device.ltc = &ltc_stub;
 	tgm_gpu.device = &device;
 	tgm_gpu.stage = 3;
+	mutex_init(&tgm_gpu.lock);
+	mutex_init(&tgm_gpu.mem_lock);
+	mutex_init(&tgm_gpu.vm_lock);
+	mutex_init(&tgm_gpu.chan_lock);
 }
 
 struct switch_chan_new_host *switch_chan_new_host(void)

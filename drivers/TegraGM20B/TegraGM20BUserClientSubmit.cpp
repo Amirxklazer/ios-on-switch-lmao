@@ -55,10 +55,6 @@ IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool r
 			*at = lease->next;
 			backing = lease->backing;
 			reservation = lease->reservation;
-			// lock_ keeps the backing's set alive: its release and the connection's close destroy sets under it
-			if (in->access & TegraGM20BCpuWrite)
-				if (auto *set = switch_gpu_backing_set(backing))
-					switch_gpu_set_host_written(set);
 			if (freeCpuLeaseCount_ < kMaxFreeCpuLeases) {
 				*lease = {};
 				lease->next = freeCpuLeases_;
@@ -71,6 +67,18 @@ IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool r
 		if (!backing)
 			return kIOReturnBadArgument;
 		const int result = reservation.release(backing);
+		if (!result) {
+			const int written = (in->access & TegraGM20BCpuWrite) != 0;
+			IOLockLock(lock_);
+			if (!submitGate_.closed()) {
+				for (auto *set : sets_) {
+					if (set &&
+					    switch_gpu_set_readmit(set, backing, written) != -2)
+						break;
+				}
+			}
+			IOLockUnlock(lock_);
+		}
 		switch_gpu_backing_release(backing);
 		if (lease)
 			IODelete(lease, CpuLease, 1);
@@ -119,6 +127,14 @@ IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool r
 			lease->reservation.release(lease->backing);
 	}
 	if (result) {
+		IOLockLock(lock_);
+		if (!submitGate_.closed()) {
+			for (auto *set : sets_) {
+				if (set && switch_gpu_set_readmit(set, lease->backing, 0) != -2)
+					break;
+			}
+		}
+		IOLockUnlock(lock_);
 		switch_gpu_backing_release(lease->backing);
 		IODelete(lease, CpuLease, 1);
 	}

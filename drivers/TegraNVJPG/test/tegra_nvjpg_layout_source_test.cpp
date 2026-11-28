@@ -31,8 +31,9 @@ TEST(NVJPGLayoutWiring, TheSeedMovesBeforeTheLayoutIsReadAndTheHoldOutlastsTheDe
     EXPECT_GT(begin.find("beginRepack(job)", seed), layout) << "no copy-engine re-pack before the ask";
     const std::string route = Body(
         source, "const char *routeJob(Job *job, const SwitchNVJPGBacking &target, void **hold, uint32_t *route)\n{");
-    EXPECT_LT(route.find("tegra_gm20b_surface_hold(target.pages[0], &tiled)"),
-              route.find("tegra_gm20b_surface_layout("));
+    EXPECT_THAT(route, HasSubstr("tegra_gm20b_surface_hold_info(target.pages[0], &tiled, &layout.layout, &compressed)"));
+    EXPECT_THAT(route, Not(HasSubstr("tegra_gm20b_surface_layout(")));
+    EXPECT_THAT(route, Not(HasSubstr("tegra_gm20b_surface_compressed(")));
     EXPECT_THAT(route, HasSubstr("tegra_nvjpg_route("));
     EXPECT_THAT(Body(source, "void giveHold(Job *job)\n{"), HasSubstr("tegra_gm20b_surface_unhold(job->hold);"));
     EXPECT_THAT(Body(source, "void conclude(Job *job)\n{"), HasSubstr("giveHold(job);"));

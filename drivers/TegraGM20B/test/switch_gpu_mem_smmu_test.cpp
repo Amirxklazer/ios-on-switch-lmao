@@ -62,6 +62,7 @@ struct FakeGpu {
 	int mmu = 0;
 	int mem_type = 0;
 	int lock = 0;
+	int mem_lock = 0;
 } tgm_gpu;
 
 unsigned gSmmuMaps, gSmmuUnmaps, gCtorCalls, gDtorCalls, gLtcInvalidates;
@@ -114,7 +115,7 @@ u64 nvxnu_nanotime()
 	return 0;
 }
 
-void tgm_gpu_lock()
+void mutex_lock(int *)
 {
 }
 

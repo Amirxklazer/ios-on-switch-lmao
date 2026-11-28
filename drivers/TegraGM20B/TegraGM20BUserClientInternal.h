@@ -59,7 +59,6 @@
 #include "SwitchGpuJobVisibility.h"
 #include "SwitchGpuPathStats.h"
 #include "SwitchGpuRefusalSites.h"
-#include "SwitchGpuTargetPeaks.h"
 #include "SwitchGpuEventClient.h"
 #include "SwitchGpuAsyncReference.h"
 #include "SwitchGpuAdmission.h"
@@ -74,7 +73,6 @@
 #include "shim/include/switch_tiled_cache.h"
 using tgm_scan::PushCounts;
 using tgm_scan::PushParse;
-using tgm_scan::scanPush;
 #include "../TegraDisplayFlip/TegraScanoutCopy.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 
@@ -130,6 +128,7 @@ extern volatile uint64_t gSmmuCompressibles;
 void pushOrphan(PoolOrphan *orphan);
 
 bool poolZeroLater(void *va, uint64_t pa, uint64_t bytes);
+void releaseOrphans();
 void scheduleOrphanRelease();
 #if TGM_STATS
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
@@ -137,10 +136,6 @@ extern "C" vm_map_t get_task_map(task_t task);
 extern "C" kern_return_t vm_map_region_recurse_64(vm_map_t map, uint64_t *address, uint64_t *size,
 						  natural_t *depth, vm_region_submap_info_64_t info,
 						  mach_msg_type_number_t *count);
-#endif
-#if TGM_DEBUG_PROBES
-// SwitchGpuTargetPeaks.h's line of every process's largest target image since boot
-void tgm_target_peaks_line(char *line, size_t size);
 #endif
 static inline uint64_t nowNs()
 {
@@ -160,7 +155,7 @@ static inline uint64_t statsNowNs()
 
 // Retired cached buffers keep their CE mapping through spare reuse. Only the final backing owner can recycle them;
 // client mappings or imported aliases keep the descriptor retained and exclude it from this pool.
-constexpr uint32_t kClasses = 53;  // 4 KiB .. 256 MiB (kMaxBoBytes)
+constexpr uint32_t kClasses = SWITCH_GPU_SPARE_CLASSES;  // 4 KiB .. 256 MiB (kMaxBoBytes)
 #if TGM_STATS
 constexpr uint32_t kOwners = 16;
 #endif
@@ -203,8 +198,8 @@ struct OwnerStat {
 struct SparePool {
 	IOLock *lock;
 	thread_call_t call;
-	thread_call_t recycleCall;
-	thread_call_t reclaimCall;
+	bool workerBusy;
+	bool workerAgain;
 	Spare *dirty;                          // freed, not yet zeroed
 	PoolZero *poolDirty;                   // freed pool BOs, not yet zeroed
 	Spare *ready[SWITCH_GPU_SPARE_SLOTS];  // zeroed and clean, by slot (SwitchGpuSpareBooks.h)
@@ -241,20 +236,6 @@ void parkedStatUnpark(bool reclaimed);
 void parkedStatsTake(uint64_t *parked, uint64_t *unparkResident, uint64_t *unparkReclaimed,
 		     uint64_t *reclaimedCached, uint64_t *reclaimedSystem);
 #endif
-
-// With the stats (also gpu_stats_tick.c's stats lines): the method stream of each connection's first kScanFirst
-// submissions and every kScanEvery-th after them is read back and what it asks of the GPU is counted, one line per process every 5 s ("tegra-gm20b: push
-// <process>", the window's first kPushOwners - 1 processes by name, the rest as "(others)"), per submission: render passes
-// (and of those, the ones with a depth target and the multisampled ones), bound color targets (RTs) and the pitch-linear
-// ones, draws, clears; every 3D wait-for-idle (WFI), shader cache invalidate that waits for idle and flushes (INVALIDATE_SHADER_CACHES,
-// NVK's FLUSH_SHADER_DATA barrier) and the ones that do not (_NO_WFI), texture data cache invalidate, host SET_REFERENCE
-// (a host wait for idle: NVK's HOST_WFI_FLUSH_SYSMEM and MME-data barriers), MEM_OP_D L2 system-memory invalidate and
-// host WFI; copy-engine copies with their bytes and the zero-length LAUNCH_DMAs NVK uses as a copy-engine WFI, 2D blits,
-// compute dispatches and semaphore acquires; "bad" counts streams with an opcode NVK does not emit. Pushes in host
-// imports (no kernel mapping) are not read; the line says what share of the push bytes was. The reader:
-// TegraGM20BPushScan.h. Every kProfileEvery-th submission read is also profiled (gpu_fenced.h "push profile").
-constexpr uint32_t kScanFirst = 16, kScanEvery = 4, kPushOwners = 4,
-		   kProfileEvery = 16;  // 1 submission in 64 profiled (its pushes WFI-stamped)
 
 static inline IOReturn ioreturn(int err)
 {
@@ -582,10 +563,6 @@ class AGXDeviceUserClient : public IOUserClient
 	int32_t ownerPid_ = 0;
 	int32_t zbcOwnerId_ = 0;
 	SwitchGpuOwnerMemory ownerMemory_ = {};  // debug kernels: what its BOs hold, under lock_
-	uint32_t pushSubmits_ =
-		0;  // the stats: its submissions (tgm_scan::scanWeight picks those read)
-	uint32_t pushScans_ =
-		0;  // the ones read, every kProfileEvery-th also profiled (gpu_fenced.h "push profile")
 	// the compositor's (TegraGM20BSchedPolicy.h tgm_compositor): its channels are critical, it has no pool quota
 	bool critical_ = false;
 	// what the connection's queues asked for (method 18), whether runningboardd denies it the GPU (then the background
@@ -665,12 +642,6 @@ class AGXDeviceUserClient : public IOUserClient
 	bool bindCuts(const TegraGM20BAbiVmBind *in, uint32_t count);
 	static bool bindingIs(const Binding &binding, const TegraGM20BAbiBindOp &op, const Bo *bo);
 	IOReturn bindOp(const TegraGM20BAbiBindOp &op, bool &changed);
-	void scanPushes(const tgm_push *pushes, uint32_t count, tgm_prof *prof, bool metalMacros,
-			uint32_t submits);
-	void deferScan(uint32_t slot, uint32_t fences, const tgm_push *pushes, uint32_t count,
-		       bool metalMacros, uint32_t submits);
-	const tgm_prof *scanSubmission(uint32_t slot, uint32_t fences, const tgm_push *pushes,
-				       uint32_t count, tgm_prof &prof, bool metalMacros);
 	const uint32_t *pushView(uint64_t va, uint64_t bytes,
 				 const BindingTable::Entry *&hit) const;
 	IOReturn run(uint32_t method, const void *in, uint32_t inSize, void *out,

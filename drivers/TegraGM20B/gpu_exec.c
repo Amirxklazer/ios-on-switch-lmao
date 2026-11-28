@@ -325,6 +325,7 @@ static u32 chan_fence_job(struct tgm_chan *chan, int external, u32 first, u32 ne
 			__atomic_fetch_add(&tgm_wstat.quiet, 1, __ATOMIC_RELAXED);
 	}
 	WRITE_ONCE(chan->submitted, next);
+	switch_gpu_live_dir_submitted(&tgm_live_dir, chan->chid, next);
 	/* The ownership order goes no earlier: a kill of the channel releases its fence word only up to chan->submitted
 	 * (tgm_chan_killed), so a reader that found the job's records before this store could acquire a seqno no kill
 	 * releases. */
@@ -554,7 +555,6 @@ int tgm_backing_dependencies(struct tgm_chan *chan, const struct switch_gpu_back
 struct chan_job {
 	struct tgm_chan *chan;
 	const struct tgm_push *pushes;
-	const struct tgm_prof *prof;
 	u32 first;        /* the GPFIFO entry the current batch starts at, for the hang log */
 	int unprefetched; /* the first push follows the L2 and TLB maintenance */
 };
@@ -565,20 +565,9 @@ static inline __attribute__((always_inline)) void chan_job_entry(void *context, 
 	struct chan_job *job = context;
 	struct tgm_chan *chan = job->chan;
 	const struct tgm_push *pushes = job->pushes;
-	const struct tgm_prof *prof = job->prof;
 
 	gm20b_gpfifo_push(&chan->chan, false, pushes[i].va, pushes[i].dwords << 2,
 			  pushes[i].no_prefetch || (job->unprefetched && !i));
-#if TGM_STATS && TGM_PROF
-	if (prof && chan->prof_cls[i] != TGM_PC_SKIP) {
-		push_stamp(&chan->chan.push,
-			   chan->ring_va + CHAN_PROF + i * sizeof(struct tgm_stamp),
-			   chan->submitted + 1);
-		gm20b_push_kick(&chan->chan);
-	}
-#else
-	(void)prof;
-#endif
 }
 
 /* A batch's end inside a job: the WFI release of its seqno, as an entry of the job's kick (deferred: no GP_PUT write; the
@@ -617,25 +606,11 @@ static void chan_submission_room(struct tgm_chan *chan, const struct tgm_push *p
 				 u32 dependency_count, u32 job_fences, const struct tgm_prof **prof,
 				 u32 *entries, u32 *words)
 {
-	u32 stamps = 0;
-#if TGM_STATS && TGM_PROF
-	u32 profiled = READ_ONCE(chan->prof_seqno);
-	u32 i;
-
-	if (profiled && (s32)(tgm_chan_completed(chan) - profiled) > CHAN_NSTAMPS)
-		profiled = 0;
-	if (*prof && (chan->kernel || count > TGM_PROF_MAX || profiled))
-		*prof = NULL;
-	for (i = 0; *prof && i < count; i++)
-		stamps += switch_gpu_prof_stamped(chan->critical, &pushes[i], i, count,
-						  (*prof)->cls[i]);
-#else
 	(void)chan;
 	(void)pushes;
 	*prof = NULL;
-#endif
-	*entries = count + 6 + stamps + job_fences + CHAN_WAKE_ENTRIES + 1;
-	*words = CHAN_FENCE_DWORDS + 64 + 5 * (dependency_count + 1) + 16 * stamps +
+	*entries = count + 6 + job_fences + CHAN_WAKE_ENTRIES + 1;
+	*words = CHAN_FENCE_DWORDS + 64 + 5 * (dependency_count + 1) +
 		 SWITCH_GPU_FENCE_POINT_DWORDS * job_fences + CHAN_WAKE_DWORDS + 16 +
 		 5 * SWITCH_GPU_MAX_RELEASES;
 }
@@ -737,12 +712,12 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	int host_written = !(visibility & SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT) ||
 			   (visibility & SWITCH_GPU_SUBMIT_HOST_WRITTEN);
 	int external = !(visibility & SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT) ||
-				       (visibility & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY) ||
-				       !chan->visible_cpu
+				       (visibility & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY)
 			       ? 1
 		       : (visibility & SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY)
 			       ? TGM_FENCE_VOLATILE_WRITES
-			       : 0;
+		       : !chan->visible_cpu ? 1
+					    : 0;
 	int quiet = (visibility & SWITCH_GPU_SUBMIT_QUIET) &&
 		    __atomic_load_n(&chan->wake, __ATOMIC_ACQUIRE);
 
@@ -783,15 +758,6 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 		WRITE_ONCE(chan->tracked, 1);
 		tgm_hold_track(tgm_gpu.device, chan->chid, 1);
 	}
-	/* a push profile (see "push profile"): only with the stats' stamps, one in flight per channel; one whose completion
-	 * the stats' interrupt pass no longer looks at (more than CHAN_NSTAMPS behind) is given up */
-#if TGM_STATS && TGM_PROF
-	{
-		u32 ps = READ_ONCE(chan->prof_seqno);
-		if (ps && (s32)(tgm_chan_completed(chan) - ps) > CHAN_NSTAMPS)
-			WRITE_ONCE(chan->prof_seqno, 0);
-	}
-#endif
 	chan_submission_room(chan, pushes, count,
 			     dependency_count + sibling_count + word_wait_count, fences, &prof,
 			     &entries, &words);
@@ -849,30 +815,6 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	if (chan->high)
 		waits = 1;
 #endif
-#if TGM_STATS && TGM_PROF
-	if (prof) {
-		u32 stamps = 0;
-
-		for (i = 0; i < count; ++i) {
-			const int stamped = switch_gpu_prof_stamped(chan->critical, &pushes[i], i,
-								    count, prof->cls[i]);
-
-			chan->prof_cls[i] = stamped ? prof->cls[i] : TGM_PC_SKIP;
-			stamps += stamped;
-		}
-		__atomic_fetch_add(&chan->prof_stamped, 1, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&chan->prof_stamps, stamps, __ATOMIC_RELAXED);
-		memcpy(chan->prof_draws, prof->draws, count * sizeof(prof->draws[0]));
-		memcpy(chan->prof_sdraws, prof->sampleDraws, count * sizeof(prof->sampleDraws[0]));
-		memcpy(chan->prof_kpx, prof->kpx, count * sizeof(prof->kpx[0]));
-		memcpy(chan->prof_ilk, prof->interlocks, count);
-		memcpy(chan->prof_twin, prof->twinDraws, count * sizeof(prof->twinDraws[0]));
-		WRITE_ONCE(chan->prof_count, count);
-		WRITE_ONCE(chan->prof_first, chan->submitted + 1);
-		WRITE_ONCE(chan->prof_seqno,
-			   chan->submitted + 1 + fences); /* before the fence that completes it */
-	}
-#endif
 	/* The L2 first: page-table lines a GPU-ordered map wrote around (TegraGM20BTlb.h) go before the TLB refetches. */
 	{
 		const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);
@@ -916,7 +858,6 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 		switch_gpu_backing_publish(owned);
 	job.chan = chan;
 	job.pushes = pushes;
-	job.prof = prof;
 	job.first = chan->chan.gpfifo.cur;
 	job.unprefetched = l2_inval;
 #if TGM_STATS

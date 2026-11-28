@@ -1175,10 +1175,21 @@ grep -q '^int tegra_gm20b_sync_for_cpu(' $@
 
 SYNC_UNIT_HDRS = [
     "gm20b_sync_stubs.h",
+    "//drivers/TegraGM20B:SwitchGpuChanTable.h",
+    "//drivers/TegraGM20B:SwitchGpuLiveDir.h",
     "//drivers/TegraGM20B:TegraGM20BABI.h",
     "//drivers/TegraGM20B:TegraGM20BFences.h",
     "//drivers/TegraGM20B:TegraGM20BGpu.h",
 ]
+
+host_test(
+    name = "switch_gpu_power_policy_test",
+    srcs = [
+        "switch_gpu_power_policy_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuPowerPolicy.h",
+    ],
+    cxx_std = "c++17",
+)
 
 host_library(
     name = "sync_unit",
@@ -1263,7 +1274,6 @@ host_test(
         "//kernel/switch:iokit/fresh_memory.cpp",
         "//kernel/switch:vm/park_vm.c",
         "//drivers/TegraGM20B:TegraGM20BPushScan.h",
-        "//drivers/TegraGM20B:TegraGM20BPushScanRun.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientChannel.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientInternal.h",
@@ -1286,6 +1296,7 @@ host_test(
         "//drivers/TegraGM20B:SwitchGpuChannelCompletion.h",
         "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
         "//drivers/TegraGM20B:SwitchGpuFenceWaiter.h",
+        "//drivers/TegraGM20B:SwitchGpuClockControl.h",
         "//drivers/TegraGM20B:recover.c",
         "//drivers/TegraGM20B:recover_engine.c",
         "//drivers/TegraGM20B:recover_held.c",
@@ -1687,7 +1698,6 @@ host_test(
         "//drivers/TegraGM20B:gpu_exec.c",
         "//drivers/TegraGM20B:SwitchGpuCachedBuffer.cpp",
         "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
-        "//drivers/TegraGM20B:TegraGM20BPushScanRun.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientChannel.cpp",
         "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
@@ -2390,6 +2400,7 @@ host_test(
         "switch_gpu_clock_test.cpp",
         "//drivers/TegraGM20B:SwitchGpuClock.h",
         "//drivers/TegraGM20B:SwitchGpuClockControl.h",
+        "//drivers/TegraGM20B:SwitchGpuPowerPolicy.h",
     ],
 )
 

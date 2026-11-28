@@ -372,6 +372,9 @@ static int m2(char *line, unsigned int len)
 	tgm_zcull_init(device);
 
 	mutex_init(&tgm_gpu.lock);
+	mutex_init(&tgm_gpu.mem_lock);
+	mutex_init(&tgm_gpu.vm_lock);
+	mutex_init(&tgm_gpu.chan_lock);
 	at = "nvif_driver_init";
 	ret = nvif_driver_init(NULL, "", "error", "tegra-gm20b", device->handle, &tgm_gpu.client);
 	if (!ret) {
