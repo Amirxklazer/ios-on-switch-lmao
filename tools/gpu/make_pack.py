@@ -70,17 +70,19 @@ COLOR_FIELDS = re.compile(r' c(\d)=(\d+):(\d+(?::\d+){7})(?= |$)')
 # (ycbcrRenderedFormat: two-plane YCbCr, and R10Unorm_PACKED and RG10Unorm_PACKED), and those of them it renders into
 # the RGBA32Float stand-in (ycbcrTargetRefusal, kYcbcrTargetStandIn)
 YCBCR_TARGETS = frozenset(range(500, 549)) - {542} | {588, 589}
+YCBCR_TEN_BIT = frozenset(range(504, 511)) | frozenset(range(524, 531)) | frozenset(range(543, 549))
 YCBCR_RENDERED = frozenset(
     {500, 502, 503, 505, 506, 507, 508, 509, 510, 520, 522, 523, 525, 526, 527, 528, 529, 530}
     | {540, 541, 543, 544, 545, 546, 547, 548, 588, 589}
 )
 YCBCR_STAND_IN = 125
+YCBCR_TEN_BIT_STAND_IN = 115
 # ycbcrStandInFormat: the packed planes' R32Float and RG32Float, of their fragments' one or two components
 STAND_INS = {588: 55, 589: 105}
 # format_standin.h formatStandIn: the formats the GM20B renders none of that a stand-in of another
 # format renders, and those of them that hold alpha (formatHoldsAlpha); not the extended-range ones (550 to 555), whose
 # states are the descriptor's own, which the translator lowers onto their stand-in
-FORMAT_STAND_INS = {11: 71, 31: 71, 41: 125, 42: 125, 44: 125, 84: 70, 85: 71, 93: 125}
+FORMAT_STAND_INS = {11: 71, 31: 71, 41: 115, 42: 115, 44: 115, 84: 70, 85: 71, 93: 115}
 HOLDS_ALPHA = frozenset({41, 42, 44, 84, 85})
 # standin_blend.h alphaOneFactor: MTLBlendFactorDestinationAlpha, OneMinusDestinationAlpha and
 # SourceAlphaSaturated where the destination alpha is 1, of a colour blend and of an alpha blend
@@ -164,7 +166,8 @@ def stand_in(line: str) -> str:
         if fmt in FORMAT_STAND_INS:
             fields = FORMAT_STAND_INS[fmt], m[3] if fmt in HOLDS_ALPHA else alpha_one(m[3])
         else:
-            fields = STAND_INS.get(fmt, YCBCR_STAND_IN), alpha_one(m[3])
+            default_stand_in = YCBCR_TEN_BIT_STAND_IN if fmt in YCBCR_TEN_BIT else YCBCR_STAND_IN
+            fields = STAND_INS.get(fmt, default_stand_in), alpha_one(m[3])
         head = head[: m.start(2)] + f'{fields[0]}:{fields[1]}' + head[m.end(3) :]
     return head + bar + tail
 
