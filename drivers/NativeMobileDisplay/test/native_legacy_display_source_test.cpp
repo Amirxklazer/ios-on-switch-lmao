@@ -120,8 +120,8 @@ TEST(DirectScanoutSource, SlotsHoldTheSurfaceTheyScan)
     EXPECT_TRUE(drop.before("probeDomain.unmap(", "tegra_gm20b_surface_unhold(slot.layout);"));
     EXPECT_TRUE(drop.before("tegra_gm20b_surface_unhold(slot.layout);", "OSSafeReleaseNULL(slot.surface);"));
     EXPECT_TRUE(method("void dropSlot(unsigned k)").has("dropSlotInternal(k, true);"));
-    EXPECT_TRUE(
-        method("void publishRefreshProperties()").has("setProperty(\"IOMFBUUID\", kSwitchPrimaryDisplayUUID);"));
+    // Built-in LCD stays the <main> display (no IOMFBUUID) so backboardd binds Switch Touch Screen to it.
+    EXPECT_FALSE(method("void publishRefreshProperties()").has("IOMFBUUID"));
     EXPECT_TRUE(code().has("static constexpr bool frameHists = SWITCH_FRAME_TIMELINE;"));
 }
 

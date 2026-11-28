@@ -5446,7 +5446,6 @@ public:
     {
         setInternalDisplay(true);
         setProperty("IOMFBDisplayExternal", kOSBooleanFalse);
-        setProperty("IOMFBUUID", kSwitchPrimaryDisplayUUID);
         IOWorkLoop *loop = getWorkLoop();
         if (!loop || loop->runAction(&publishRefreshGated, this) != kIOReturnSuccess) {
             IOLog("SwitchDisplay: IOMobileFramebufferLegacy::setDisplayRefreshProperties failed: no "

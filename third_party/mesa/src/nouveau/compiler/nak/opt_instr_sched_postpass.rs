@@ -468,25 +468,33 @@ mod postpass_sched_tests {
     #[test]
     fn postpass_pairs_independent_alu_and_sfu_for_maxwell_dual_issue() {
         let sm = ShaderModelInfo::new(53, 64);
-        // 4 independent FFMAs followed by 4 independent RROs (both 6-cycle
-        // fixed latency, Alu vs SfuCvt pipes) using disjoint GPR banks so each
-        // (FFMA, RRO) pair can dual-issue on SM53.
-        let rro = |dst, src| {
-            Instr::new(OpRro {
+        let fsetp = |p| {
+            Instr::new(OpFSetP {
+                dst: Dst::Reg(pred(p)),
+                set_op: PredSetOp::And,
+                cmp_op: FloatCmpOp::OrdLt,
+                srcs: [Src::from(gpr(0)), Src::from(gpr(1))],
+                accum: SrcRef::True.into(),
+                ftz: false,
+            })
+        };
+        let mufu = |dst, src| {
+            Instr::new(OpMuFu {
                 dst: Dst::Reg(gpr(dst)),
-                op: RroOp::SinCos,
+                op: MuFuOp::Rcp,
                 src: Src::from(gpr(src)),
+                op_type: FloatType::F32,
             })
         };
         let instrs = vec![
-            ffma(10, 0, 1, 2),
-            ffma(11, 0, 1, 2),
-            ffma(12, 0, 1, 2),
-            ffma(13, 0, 1, 2),
-            rro(14, 3),
-            rro(15, 3),
-            rro(16, 3),
-            rro(17, 3),
+            fsetp(0),
+            fsetp(1),
+            fsetp(2),
+            fsetp(3),
+            mufu(14, 3),
+            mufu(15, 3),
+            mufu(16, 3),
+            mufu(17, 3),
         ];
 
         let (scheduled, _cycles) = sched_buffer(&sm, instrs);

@@ -74,12 +74,21 @@ const SetMember *SetView::find(uint64_t va, uint64_t bytes) const
     return va - m.va < m.bytes && bytes <= m.bytes - (va - m.va) ? &m : nullptr;
 }
 
-bool SetView::named(uint64_t handle) const
+const SetMember *SetView::findHandle(uint64_t handle) const
 {
     for (const SetMember &m : members)
         if (m.handle == handle)
-            return true;
-    return false;
+            return &m;
+    return nullptr;
+}
+
+uint32_t SetView::handleAccess(uint64_t handle) const
+{
+    uint32_t access = 0;
+    for (const SetMember &m : members)
+        if (m.handle == handle)
+            access |= m.access;
+    return access;
 }
 
 bool SetView::UseCache::matches(uint32_t ch, uint32_t setId, bool isAdmitted, const TegraGM20BAbiSurfaceUse *items,
@@ -580,6 +589,29 @@ std::string ResourceSet::lastRefusal() const
     return lastRefusal_;
 }
 
+namespace {
+const SetMember *memberForUse(const SetView &view, const TegraGM20BAbiSurfaceUse &use)
+{
+    if (use.access & TegraGM20BSurfaceGpuAddress) {
+        const uint64_t bytes = (use.access & TegraGM20BSurfaceRange) && use.reserved ? uint64_t(use.reserved) : 1u;
+        return view.find(use.handle, bytes);
+    }
+    return view.findHandle(use.handle);
+}
+
+void appendUse(SurfaceList &list, const TegraGM20BAbiSurfaceUse &use)
+{
+    if (use.access & TegraGM20BSurfaceGpuAddress) {
+        const uint64_t bytes = (use.access & TegraGM20BSurfaceRange) && use.reserved ? uint64_t(use.reserved) : 1u;
+        const uint32_t meta = use.access & ~(TegraGM20BSurfaceGpuAddress | TegraGM20BSurfaceRead |
+                                             TegraGM20BSurfaceWrite);
+        list.addAddress(use.handle, bytes, (use.access & TegraGM20BSurfaceWrite) != 0, meta);
+    } else {
+        list.addAccess(use.handle, use.access);
+    }
+}
+}  // namespace
+
 bool submitInSet(Kernel &k, ResourceSet &set, SetView &view, bool named, KernelJob job, uint32_t &seqno, int *result,
                  SurfaceList *uses, const std::vector<SetUse> *recorded, uint32_t removals)
 {
@@ -587,15 +619,70 @@ bool submitInSet(Kernel &k, ResourceSet &set, SetView &view, bool named, KernelJ
     view.refused.clear();
     const bool isCancel = (job.admissionFlags & TegraGM20BJobAdmissionCancel) != 0;
     const bool admitted = (job.admissionFlags & (TegraGM20BJobAdmissionBegin | TegraGM20BJobAdmissionContinue)) != 0;
+    const bool baseNamed = named;
+    bool baseHostWritten = job.hostWritten;
+    std::vector<TegraGM20BAbiSurfaceUse> baseUses;
+    bool hasBaseUses = false;
     bool retriedSameUses = false;
     for (;;) {
+        bool attemptNamed = baseNamed;
+        bool attemptHostWritten = baseHostWritten;
         if (uses) {
-            for (const SetMember &m : view.outside)
-                uses->addAccess(m.handle, m.access);
-            if (recorded && view.removals != removals)
-                for (const SetUse &u : *recorded)
-                    if (!view.named(u.handle))
-                        uses->addAccess(u.handle, u.access);
+            const auto &source = hasBaseUses ? baseUses : uses->uses();
+            bool hasMemberUse = false;
+            uint64_t promoteHandle = 0;
+            for (const TegraGM20BAbiSurfaceUse &u : source) {
+                const SetMember *m = memberForUse(view, u);
+                if (!m)
+                    continue;
+                hasMemberUse = true;
+                if ((u.access & TegraGM20BSurfaceWrite) &&
+                    !(view.handleAccess(m->handle) & TegraGM20BSurfaceWrite)) {
+                    promoteHandle = m->handle;
+                    break;
+                }
+            }
+            if (promoteHandle) {
+                const uint32_t verBefore = view.version;
+                set.promote(k, promoteHandle);
+                set.view(view);
+                if (view.version != verBefore)
+                    continue;
+                view.refused = set.refusal();
+                if (result)
+                    *result = kIOReturnBadArgument;
+                return false;
+            }
+            const bool needsRebuild = hasBaseUses || hasMemberUse || !view.outside.empty() ||
+                                      (recorded && view.removals != removals);
+            if (needsRebuild) {
+                if (!hasBaseUses) {
+                    if (!uses->valid()) {
+                        if (result)
+                            *result = kIOReturnBadArgument;
+                        return false;
+                    }
+                    baseUses = uses->uses();
+                    hasBaseUses = true;
+                }
+                uses->clear();
+                for (const TegraGM20BAbiSurfaceUse &u : baseUses) {
+                    if (memberForUse(view, u)) {
+                        attemptNamed = true;
+                        if (u.access & TegraGM20BSurfaceHostWritten)
+                            attemptHostWritten = true;
+                        continue;
+                    }
+                    appendUse(*uses, u);
+                }
+                for (const SetMember &m : view.outside)
+                    if (!view.named(m.handle))
+                        uses->addAccess(m.handle, m.access);
+                if (recorded && view.removals != removals)
+                    for (const SetUse &u : *recorded)
+                        if (!view.named(u.handle))
+                            uses->addAccess(u.handle, u.access);
+            }
             if (!uses->valid()) {
                 if (result)
                     *result = kIOReturnBadArgument;
@@ -604,8 +691,9 @@ bool submitInSet(Kernel &k, ResourceSet &set, SetView &view, bool named, KernelJ
             job.uses = uses->uses().data();
             job.useCount = uint32_t(uses->uses().size());
         }
-        job.set = named ? view.set : 0;
+        job.set = attemptNamed ? view.set : 0;
         job.generation = job.set ? view.generation : 0;
+        job.hostWritten = attemptHostWritten;
         const bool canSameUses = !isCancel && !retriedSameUses && k.supportsSameUses() && job.useCount > 0 &&
                                  job.uses != nullptr &&
                                  view.useCache.matches(job.channel, job.set, admitted, job.uses, job.useCount);
@@ -636,7 +724,7 @@ bool submitInSet(Kernel &k, ResourceSet &set, SetView &view, bool named, KernelJ
                 switch (set.renew(k, job.generation)) {
                 case ResourceSet::Renewal::renewed:
                     if (set.hostWriteGen() != hostWriteBefore)
-                        job.hostWritten = true;
+                        baseHostWritten = true;
                     set.view(view);
                     break;
                 case ResourceSet::Renewal::current:
@@ -658,7 +746,7 @@ bool submitInSet(Kernel &k, ResourceSet &set, SetView &view, bool named, KernelJ
         switch (set.renew(k, job.generation)) {
         case ResourceSet::Renewal::renewed:
             if (set.hostWriteGen() != hostWriteBefore)
-                job.hostWritten = true;
+                baseHostWritten = true;
             break;
         case ResourceSet::Renewal::current:
             return false;

@@ -149,6 +149,62 @@ TEST_F(ResourceSetTest, ACpuLeasedMemberIsReadmittedOnRenewAfterLeaseEnds)
     EXPECT_FALSE(view.holds(tickets));
 }
 
+TEST_F(ResourceSetTest, ReadmittedMemberInSurfaceListIsPromotedAndStrippedFromUses)
+{
+    gm20b::Bo chunk;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, chunk));
+    ASSERT_TRUE(set.add(kernel, {{&root, kWrite}, {&chunk, kRead}, {&tickets, kWrite}}));
+    // CPU-lease chunk out of the set while the command buffer records an address use for it.
+    ASSERT_TRUE(kernel.cpuAccess(chunk, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    set.view(view);
+    ASSERT_FALSE(view.holds(chunk));
+
+    gm20b::SurfaceList uses;
+    uses.addAddress(chunk.va + 0x100, 0x200, true, TegraGM20BSurfaceRange | TegraGM20BSurfaceHostWritten);
+
+    // End the CPU lease and trigger a renewal so chunk is re-admitted before (or during) submitInSet.
+    ASSERT_TRUE(kernel.cpuAccess(chunk, 0, 0x1000, TegraGM20BCpuRead, false));
+    ASSERT_TRUE(kernel.cpuAccess(tickets, 0, 0x1000, TegraGM20BCpuRead, true));
+
+    gm20b::KernelJob j;
+    j.channel = channel;
+    uint32_t seqno = 0;
+    int kr = KERN_SUCCESS;
+    ASSERT_TRUE(gm20b::submitInSet(kernel, set, view, true, j, seqno, &kr, &uses));
+    EXPECT_EQ(kr, KERN_SUCCESS);
+    EXPECT_TRUE(view.holds(chunk));
+    EXPECT_TRUE(uses.uses().empty()) << "re-admitted member must be stripped from shared uses";
+    EXPECT_TRUE(used(chunk.handle, kWrite)) << "re-admitted read member must be promoted for write use";
+    EXPECT_TRUE(lastJob().hostWritten) << "host-written flag on stripped member use must reach the job";
+}
+
+TEST_F(ResourceSetTest, ReadmittedMemberInUnnamedTransferStillNamesSet)
+{
+    gm20b::Bo chunk;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, chunk));
+    ASSERT_TRUE(set.add(kernel, {{&root, kWrite}, {&chunk, kWrite}}));
+    ASSERT_TRUE(kernel.cpuAccess(chunk, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    ASSERT_TRUE(kernel.cpuAccess(chunk, 0, 0x1000, TegraGM20BCpuRead, false));
+
+    gm20b::SurfaceList uses;
+    uses.add(chunk.handle, false);
+    // Force re-admission before an unnamed transfer submits with chunk in `uses`.
+    ASSERT_TRUE(set.add(kernel, tickets, kRead));
+
+    const unsigned setJobsBefore = model.setJobs;
+    gm20b::KernelJob j;
+    j.channel = channel;
+    uint32_t seqno = 0;
+    int kr = KERN_SUCCESS;
+    ASSERT_TRUE(gm20b::submitInSet(kernel, set, view, false, j, seqno, &kr, &uses));
+    EXPECT_EQ(kr, KERN_SUCCESS);
+    EXPECT_TRUE(uses.uses().empty());
+    EXPECT_EQ(model.setJobs, setJobsBefore + 1u);
+    EXPECT_TRUE(used(chunk.handle, kWrite));
+}
+
 // A freed member leaves the view before its VA can go to another BO, and the set is made again without it, so the next job
 // names a current generation
 TEST_F(ResourceSetTest, AFreedMemberLeavesBeforeItsAddressIsGivenBack)

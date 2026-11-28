@@ -952,16 +952,11 @@ fn maxwell_pipe(op: &Op) -> MaxwellPipe {
         | Op::Shr(_)
         | Op::Sel(_)
         | Op::Prmt(_)
-        | Op::PopC(_)
-        | Op::Flo(_)
         | Op::Bfe(_)
-        | Op::IMul(_)
         | Op::Xmad(_)
         | Op::PSetP(_)
-        | Op::Copy(_)
         | Op::Mov(_) => MaxwellPipe::Alu,
         Op::MuFu(_)
-        | Op::Rro(_)
         | Op::F2F(_)
         | Op::F2I(_)
         | Op::I2F(_)
@@ -971,8 +966,6 @@ fn maxwell_pipe(op: &Op) -> MaxwellPipe {
         | Op::Ldc(_)
         | Op::SuLd(_)
         | Op::SuSt(_)
-        | Op::Atom(_)
-        | Op::SuAtom(_)
         | Op::ALd(_)
         | Op::ASt(_)
         | Op::Ipa(_)
@@ -984,6 +977,8 @@ fn maxwell_pipe(op: &Op) -> MaxwellPipe {
         | Op::Tmml(_)
         | Op::Txd(_)
         | Op::Txq(_) => MaxwellPipe::Tex,
+        // RRO is fixed-latency half-rate ALU on GM20B (dual-issuing it with ALU
+        // traps ILLEGAL_INSTR_ENCODING); POPC/FLO/IMUL are variable-latency MIO.
         _ => MaxwellPipe::None,
     }
 }
@@ -1063,6 +1058,18 @@ pub(crate) fn can_dual_issue_shape(
     {
         return false;
     }
+    debug_assert_eq!(
+        pa == MaxwellPipe::Alu,
+        a.op.has_fixed_latency(sm.sm()),
+        "Maxwell dual-issue Alu pipe must match fixed-latency ops: {}",
+        a.op
+    );
+    debug_assert_eq!(
+        pb == MaxwellPipe::Alu,
+        b.op.has_fixed_latency(sm.sm()),
+        "Maxwell dual-issue Alu pipe must match fixed-latency ops: {}",
+        b.op
+    );
 
     let (ra, wa, cbuf_a) = collect_instr_rw(a);
     let (rb, wb, cbuf_b) = collect_instr_rw(b);

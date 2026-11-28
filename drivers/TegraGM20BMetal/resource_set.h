@@ -74,7 +74,13 @@ struct SetView {
         return bo.handle && holds(bo.vaBase ? bo.vaBase : bo.va, bo.bytes);
     }
 
-    bool named(uint64_t handle) const;
+    const SetMember *findHandle(uint64_t handle) const;
+    uint32_t handleAccess(uint64_t handle) const;
+
+    bool named(uint64_t handle) const
+    {
+        return findHandle(handle) != nullptr;
+    }
 };
 
 class ResourceSet final : public FreeObserver {

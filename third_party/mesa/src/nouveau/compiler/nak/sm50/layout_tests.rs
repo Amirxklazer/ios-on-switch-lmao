@@ -203,3 +203,102 @@ fn sm53_dual_issue_pairs_independent_pipes_and_respects_hazards_and_boundaries()
         "slot 2 must never dual-issue across control-word boundary"
     );
 }
+
+#[test]
+fn sm53_dual_issue_rejects_rro_and_variable_latency_int_ops() {
+    let sm_info = ShaderModelInfo::new(53, 64);
+    let mut labels = LabelAllocator::new();
+
+    let hsetp2 = || {
+        Instr::new(OpHSetP2 {
+            dsts: [RegRef::new(RegFile::Pred, 1, 1).into(), Dst::None],
+            set_op: PredSetOp::And,
+            cmp_op: FloatCmpOp::OrdLt,
+            srcs: [Src::ZERO, reg(3, 1).into()],
+            accum: SrcRef::True.into(),
+            ftz: false,
+            horizontal: false,
+        })
+    };
+    let rro = |dst, src| {
+        Instr::new(OpRro {
+            dst: reg(dst, 1).into(),
+            op: RroOp::Exp2,
+            src: reg(src, 1).into(),
+        })
+    };
+    let mov32i = |dst| {
+        Instr::new(OpMov {
+            dst: reg(dst, 1).into(),
+            src: Src::from(0x3f80_0000_u32),
+            quad_lanes: 0xf,
+        })
+    };
+    let mufu = |dst, src| {
+        Instr::new(OpMuFu {
+            dst: reg(dst, 1).into(),
+            op: MuFuOp::Exp2,
+            src: reg(src, 1).into(),
+            op_type: FloatType::F32,
+        })
+    };
+    let f2f = |dst, src| {
+        Instr::new(OpF2F {
+            dst: reg(dst, 1).into(),
+            src: reg(src, 1).into(),
+            src_type: FloatType::F16,
+            dst_type: FloatType::F32,
+            rnd_mode: FRndMode::NearestEven,
+            integer_rnd: false,
+            ftz: false,
+        })
+    };
+    let popc = |dst, src| {
+        Instr::new(OpPopC {
+            dst: reg(dst, 1).into(),
+            src: reg(src, 1).into(),
+        })
+    };
+    let flo = |dst, src| {
+        Instr::new(OpFlo {
+            dst: reg(dst, 1).into(),
+            src: reg(src, 1).into(),
+            signed: false,
+            return_shift_amount: false,
+        })
+    };
+    let imul = |dst, a, b| {
+        Instr::new(OpIMul {
+            dst: reg(dst, 1).into(),
+            srcs: [reg(a, 1).into(), reg(b, 1).into()],
+            signed: [false, false],
+            high: false,
+        })
+    };
+
+    let forbidden = [
+        ("HSETP2+RRO", vec![hsetp2(), rro(2, 10)]),
+        ("RRO+MOV32I", vec![rro(2, 10), mov32i(4)]),
+        ("RRO+FADD", vec![rro(2, 10), fadd(4, 11, 12)]),
+        ("RRO+MUFU", vec![rro(2, 10), mufu(4, 11)]),
+        ("POPC+F2F", vec![popc(2, 10), f2f(4, 11)]),
+        ("FLO+F2F", vec![flo(2, 10), f2f(4, 11)]),
+        ("IMUL+F2F", vec![imul(2, 10, 11), f2f(4, 12)]),
+    ];
+    for (name, mut pair) in forbidden {
+        pair.push(Instr::new(OpExit {}));
+        let mut s = shader(
+            &sm_info,
+            vec![BasicBlock {
+                label: labels.alloc(),
+                uniform: true,
+                instrs: pair,
+            }],
+        );
+        s.calc_instr_deps();
+        assert!(
+            s.functions[0].blocks[0].instrs[0].deps.delay >= 1,
+            "{name} must not dual-issue on SM53"
+        );
+    }
+}

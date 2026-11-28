@@ -192,7 +192,6 @@ TEST(SwitchTouchSource, TouchHidDeviceUsesOwnWorkLoopAndPrimaryDisplayBinding)
     const std::string hid = SourceText("../SwitchHIDDevice.cpp");
     const std::string hidStart = Between(hid, "    bool start(IOService *provider) override", "\n    }\n");
     ASSERT_FALSE(hidStart.empty());
-    EXPECT_THAT(hidStart, HasSubstr("setProperty(\"DisplayUUID\", kSwitchPrimaryDisplayUUID);"));
-    EXPECT_THAT(hidStart, HasSubstr("setProperty(\"DisplayIntegrated\", true);"));
+    EXPECT_THAT(hidStart, Not(HasSubstr("DisplayUUID")));
     EXPECT_THAT(SourceText("../SwitchHID.h"), HasSubstr("kSwitchTouchReportIntervalUs = 5000;"));
 }
