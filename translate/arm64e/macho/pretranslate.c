@@ -145,6 +145,9 @@ struct pt {
     const struct a64x_macho *m;
     uint8_t *out;
     const uint8_t *data, *entries;
+    uint8_t *chk_head, *chk_body, *chk_free, *inlined;
+    const struct a64x_pt_edit *edits;
+    size_t nedits;
     uint64_t *fstarts;
     size_t nfs;
     struct hole *h3, *h5;
@@ -155,6 +158,7 @@ struct pt {
     struct a64x_pt_result *r;
     void *walk_buf;
     struct a64x_walk walk; /* FN_MAX_WORDS words: a whole function, or the window after a site */
+    uint64_t consumed_checks;
     bool oom;
 };
 
@@ -163,10 +167,41 @@ struct hole_ctx {
     uint64_t page;
 };
 
-static void add_hole(void *ctx, uint32_t index, uint32_t nwords)
+static bool bit_get(const struct a64x_macho *m, const uint8_t *bits, uint64_t off)
 {
+    if (!bits || off < m->exec_fileoff || off - m->exec_fileoff >= m->exec_filesize)
+        return false;
+    uint64_t k = (off - m->exec_fileoff) / 4;
+    return (bits[k >> 3] & (1u << (k & 7))) != 0;
+}
+
+static void bit_set(const struct a64x_macho *m, uint8_t *bits, uint64_t off)
+{
+    uint64_t k = (off - m->exec_fileoff) / 4;
+    bits[k >> 3] |= (uint8_t)(1u << (k & 7));
+}
+
+static void bit_clr(const struct a64x_macho *m, uint8_t *bits, uint64_t off)
+{
+    uint64_t k = (off - m->exec_fileoff) / 4;
+    bits[k >> 3] &= (uint8_t)~(1u << (k & 7));
+}
+
+static uint32_t dead_check_len(uint32_t head_word)
+{
+    return (head_word == 0xD50323FFu || head_word == 0xD50323BFu) ? 4u : 6u;
+}
+
+static void mark_free_check(void *ctx, uint32_t index, uint32_t nwords)
+{
+    (void)nwords;
     struct hole_ctx *hc = ctx;
-    struct pt *p = hc->p;
+    if (index > 0)
+        bit_set(hc->p->m, hc->p->chk_free, hc->page + 4ull * (index - 1));
+}
+
+static void push_hole(struct pt *p, uint64_t off, uint32_t nwords)
+{
     struct hole **h = nwords >= 5 ? &p->h5 : &p->h3;
     size_t *n = nwords >= 5 ? &p->n5 : &p->n3, *cap = nwords >= 5 ? &p->cap5 : &p->cap3;
     if (*n == *cap) {
@@ -179,7 +214,7 @@ static void add_hole(void *ctx, uint32_t index, uint32_t nwords)
         *h = nh;
         *cap = nc;
     }
-    (*h)[(*n)++] = (struct hole){hc->page + 4ull * index};
+    (*h)[(*n)++] = (struct hole){off};
     p->r->hole_words += nwords;
 }
 
@@ -417,6 +452,182 @@ static bool needs_stub(enum a64x_class c, uint32_t w)
            ((c == A64X_PAC_LDRA || c == A64X_FP16) && !a64x_rewrite1(w, &one));
 }
 
+struct inline_unit {
+    uint64_t lo;
+    uint32_t len;
+    bool is_check;
+};
+
+static bool in_edit_range(const struct pt *p, uint64_t off)
+{
+    for (size_t i = 0; i < p->nedits; i++) {
+        uint64_t lo = p->edits[i].fileoff, hi = lo + p->edits[i].stock_len;
+        if (off < hi && off + 4 > lo)
+            return true;
+    }
+    return false;
+}
+
+static bool inline_range_ok(const struct pt *p, uint64_t lo, uint32_t len)
+{
+    for (uint32_t j = 0; j < len; j++) {
+        uint64_t a = lo + 4ull * j;
+        if (!is_code((void *)p, a) || bit_get(p->m, p->inlined, a) || in_edit_range(p, a))
+            return false;
+    }
+    return true;
+}
+
+static bool place_inline_site(struct pt *p, struct pt_site *s, bool allow_checks)
+{
+    enum a64x_class c = (enum a64x_class)s->cls;
+    if (!a64x_class_is_lse(c) || bit_get(p->m, p->inlined, s->off) || in_edit_range(p, s->off))
+        return false;
+    uint32_t buf[A64X_STUB_MAX];
+    int n = a64x_inline_lse(s->w, s->dead & ~(1u << 30), buf, A64X_STUB_MAX);
+    if (n <= 0 || n > A64X_STUB_MAX)
+        return false;
+
+    const struct a64x_macho *m = p->m;
+    const uint64_t exec_lo = m->exec_fileoff, exec_hi = m->exec_fileoff + m->exec_filesize;
+    struct inline_unit left[A64X_STUB_MAX], right[A64X_STUB_MAX];
+    int nl = 0, nr = 0;
+    uint32_t lw = 0, rw = 0;
+
+    uint64_t cur = s->off + 4;
+    while (rw < (uint32_t)(n - 1) && nr < A64X_STUB_MAX && cur + 4 <= exec_hi) {
+        if (is_entered(p, cur) || !is_code(p, cur) || bit_get(m, p->inlined, cur) || in_edit_range(p, cur))
+            break;
+        if (bit_get(m, p->chk_head, cur)) {
+            if (!allow_checks || !bit_get(m, p->chk_free, cur))
+                break;
+            uint32_t clen = dead_check_len(rd32(m->base + cur));
+            if (cur + 4ull * clen > exec_hi || !inline_range_ok(p, cur, clen))
+                break;
+            bool ok = true;
+            for (uint32_t j = 1; j < clen && ok; j++)
+                ok = !is_entered(p, cur + 4ull * j);
+            if (!ok)
+                break;
+            right[nr++] = (struct inline_unit){cur, clen, true};
+            rw += clen;
+            cur += 4ull * clen;
+            continue;
+        }
+        if (bit_get(m, p->chk_body, cur))
+            break;
+        if (!a64x_is_pac_nop(rd32(m->base + cur)))
+            break;
+        right[nr++] = (struct inline_unit){cur, 1, false};
+        rw += 1;
+        cur += 4;
+    }
+
+    if (!is_entered(p, s->off)) {
+        cur = s->off;
+        while (lw < (uint32_t)(n - 1) && nl < A64X_STUB_MAX && cur >= exec_lo + 4) {
+            uint64_t prev = cur - 4;
+            if (!is_code(p, prev) || bit_get(m, p->inlined, prev) || in_edit_range(p, prev))
+                break;
+            if (bit_get(m, p->chk_body, prev)) {
+                if (!allow_checks)
+                    break;
+                uint64_t head = 0;
+                uint32_t clen = 0;
+                if (prev >= exec_lo + 12 && bit_get(m, p->chk_head, prev - 12) &&
+                    dead_check_len(rd32(m->base + prev - 12)) == 4) {
+                    head = prev - 12;
+                    clen = 4;
+                } else if (prev >= exec_lo + 20 && bit_get(m, p->chk_head, prev - 20) &&
+                           dead_check_len(rd32(m->base + prev - 20)) == 6) {
+                    head = prev - 20;
+                    clen = 6;
+                } else {
+                    break;
+                }
+                if (!bit_get(m, p->chk_free, head) || !inline_range_ok(p, head, clen))
+                    break;
+                bool ok = true;
+                for (uint32_t j = 1; j < clen && ok; j++)
+                    ok = !is_entered(p, head + 4ull * j);
+                if (!ok)
+                    break;
+                left[nl++] = (struct inline_unit){head, clen, true};
+                lw += clen;
+                cur = head;
+                if (is_entered(p, head))
+                    break;
+                continue;
+            }
+            if (!a64x_is_pac_nop(rd32(m->base + prev)))
+                break;
+            left[nl++] = (struct inline_unit){prev, 1, false};
+            lw += 1;
+            cur = prev;
+            if (is_entered(p, prev))
+                break;
+        }
+    }
+
+    if (lw + 1u + rw < (uint32_t)n)
+        return false;
+
+    int best_li = -1, best_ri = -1;
+    uint32_t best_chks = UINT32_MAX, best_w = UINT32_MAX;
+    uint32_t lsum = 0, lchk = 0;
+    for (int li = 0; li <= nl; li++) {
+        if (li > 0) {
+            lsum += left[li - 1].len;
+            lchk += left[li - 1].is_check ? 1u : 0u;
+        }
+        uint32_t rsum = 0, rchk = 0;
+        for (int ri = 0; ri <= nr; ri++) {
+            if (ri > 0) {
+                rsum += right[ri - 1].len;
+                rchk += right[ri - 1].is_check ? 1u : 0u;
+            }
+            uint32_t tot = lsum + 1u + rsum;
+            if (tot < (uint32_t)n || tot > A64X_STUB_MAX)
+                continue;
+            uint32_t chks = lchk + rchk;
+            if (chks < best_chks || (chks == best_chks && tot < best_w) ||
+                (chks == best_chks && tot == best_w && li < best_li)) {
+                best_chks = chks;
+                best_w = tot;
+                best_li = li;
+                best_ri = ri;
+            }
+        }
+    }
+    if (best_li < 0)
+        return false;
+
+    for (int i = 0; i < best_li; i++) {
+        if (left[i].is_check) {
+            bit_clr(m, p->chk_free, left[i].lo);
+            p->consumed_checks++;
+        }
+    }
+    for (int i = 0; i < best_ri; i++) {
+        if (right[i].is_check) {
+            bit_clr(m, p->chk_free, right[i].lo);
+            p->consumed_checks++;
+        }
+    }
+    uint64_t win_lo = best_li ? left[best_li - 1].lo : s->off;
+    for (uint32_t k = 0; k < best_w; k++) {
+        uint64_t at = win_lo + 4ull * k;
+        wr32(p->out + at, k < (uint32_t)n ? buf[k] : 0xD503201Fu);
+        bit_set(m, p->inlined, at);
+    }
+    p->r->inline_sites++;
+    p->r->stats.stubs[c]++;
+    p->r->stats.left[c]--;
+    p->r->sites++;
+    s->placed = true;
+    return true;
+}
+
 static bool place_shared_site(struct pt *p, struct pt_site *s)
 {
     enum a64x_class c = (enum a64x_class)s->cls;
@@ -476,14 +687,25 @@ static void free_pt(struct pt *p)
     free(p->h5);
     free(p->sh);
     free(p->walk_buf);
+    free(p->chk_head);
+    free(p->chk_body);
+    free(p->chk_free);
+    free(p->inlined);
     free((void *)p->data);
     free((void *)p->entries);
 }
 
-/* pass 1: one-word rewrites and dead checks, page by page; pass 2: shared BL stubs contiguously first, then per-site */
-static int translate(struct pt *p, uint32_t map_flags, char *why, size_t whylen)
+/* pass 1: one-word rewrites and dead checks; pass 2: inline LL/SC, then shared BL stubs, then per-site stubs */
+static int translate(struct pt *p, uint32_t map_flags, bool allow_inline_checks, char *why, size_t whylen)
 {
     const struct a64x_macho *m = p->m;
+    size_t bsz = (size_t)(m->exec_filesize / 32 + 1);
+    p->chk_head = calloc(bsz, 1);
+    p->chk_body = calloc(bsz, 1);
+    p->chk_free = calloc(bsz, 1);
+    p->inlined = calloc(bsz, 1);
+    if (!p->chk_head || !p->chk_body || !p->chk_free || !p->inlined)
+        return fail(why, whylen, "out of memory");
     struct a64x_code_map cm = {p, is_code, map_flags, is_entered};
     for (uint64_t off = m->exec_fileoff; off < m->exec_fileoff + m->exec_filesize; off += PAGE) {
         uint32_t in[WORDS] = {0}, now[WORDS];
@@ -492,8 +714,19 @@ static int translate(struct pt *p, uint32_t map_flags, char *why, size_t whylen)
         memcpy(in, m->base + off, keep);
         (void)a64x_translate_page(in, now, WORDS, off, &cm, NULL, 0, &p->r->stats);
         struct hole_ctx hc = {p, off};
-        if (!(map_flags & A64X_MAP_NO_PAC))
-            p->r->dead_checks += a64x_dead_checks(in, now, WORDS, off, &cm, add_hole, &hc);
+        if (!(map_flags & A64X_MAP_NO_PAC)) {
+            uint32_t pre[WORDS];
+            memcpy(pre, now, sizeof(pre));
+            (void)a64x_dead_checks(in, now, WORDS, off, &cm, mark_free_check, &hc);
+            for (uint32_t x = 0; x < keep / 4; x++) {
+                if (now[x] != pre[x] && (now[x] == 0x14000004u || now[x] == 0x14000006u)) {
+                    uint32_t clen = now[x] & 0xFu;
+                    bit_set(m, p->chk_head, off + 4ull * x);
+                    for (uint32_t j = 0; j < clen; j++)
+                        bit_set(m, p->chk_body, off + 4ull * (x + j));
+                }
+            }
+        }
         memcpy(p->out + off, now, keep);
     }
     if (p->oom)
@@ -522,8 +755,31 @@ static int translate(struct pt *p, uint32_t map_flags, char *why, size_t whylen)
         bool can_share = ((dead >> 30) & 1) && c != A64X_PAC_LDRA && !(a64x_stub_gprs(w) & (1u << 30));
         sites[nsites++] = (struct pt_site){off, w, dead, vdead, (uint8_t)c, can_share, false};
     }
+    if (!(map_flags & A64X_MAP_NO_PAC)) {
+        for (size_t i = 0; i < nsites; i++)
+            (void)place_inline_site(p, &sites[i], false);
+        if (allow_inline_checks) {
+            for (size_t i = 0; i < nsites; i++) {
+                if (!sites[i].placed)
+                    (void)place_inline_site(p, &sites[i], true);
+            }
+        }
+        for (uint64_t off = m->exec_fileoff; off + 4 <= m->exec_fileoff + m->exec_filesize; off += 4) {
+            if (!bit_get(m, p->chk_head, off) || bit_get(m, p->inlined, off))
+                continue;
+            p->r->dead_checks++;
+            if (bit_get(m, p->chk_free, off)) {
+                uint32_t clen = dead_check_len(rd32(m->base + off));
+                push_hole(p, off + 4, clen - 1);
+            }
+        }
+        if (p->oom) {
+            free(sites);
+            return fail(why, whylen, "out of memory");
+        }
+    }
     for (size_t i = 0; i < nsites; i++) {
-        if (sites[i].can_share)
+        if (!sites[i].placed && sites[i].can_share)
             (void)place_shared_site(p, &sites[i]);
         if (p->oom) {
             free(sites);
@@ -586,7 +842,7 @@ int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const stru
     struct a64x_image_xlate islands;
     if (a64x_pt_code_map(m, map_flags, &islands))
         return fail(err, errlen, "out of memory");
-    struct pt p = {.m = m, .out = out, .data = islands.data, .r = r};
+    struct pt p = {.m = m, .out = out, .data = islands.data, .edits = edits, .nedits = nedits, .r = r};
     r->island_words = islands.island_words;
     a64x_pt_tail(m, &p.tail, &p.tail_end);
     uint64_t tlo = p.tail, thi = p.tail_end;
@@ -596,8 +852,34 @@ int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const stru
     p.walk = a64x_walk_in(p.walk_buf, FN_MAX_WORDS);
     p.entries = a64x_pt_entries(m, p.data);
     int rc = !p.walk_buf ? fail(r->why, sizeof(r->why), "out of memory")
-             : p.entries ? translate(&p, map_flags, r->why, sizeof(r->why))
+             : p.entries ? translate(&p, map_flags, true, r->why, sizeof(r->why))
                          : fail(r->why, sizeof(r->why), "no entry map (out of memory or unreadable fixups)");
+    if (rc && p.consumed_checks && !p.oom) {
+        /* Retry preserving dead-check holes for shared out-of-line stubs when a zero-tail slice runs tight. */
+        uint8_t cdhash_in[A64X_CDHASH_SIZE];
+        memcpy(cdhash_in, r->cdhash_in, sizeof(cdhash_in));
+        memset(r, 0, sizeof(*r));
+        memcpy(r->cdhash_in, cdhash_in, sizeof(cdhash_in));
+        r->island_words = islands.island_words;
+        r->tail_words = (thi - tlo) / 4;
+        memcpy(out, m->base, m->size);
+        free(p.h3);
+        free(p.h5);
+        free(p.sh);
+        free(p.chk_head);
+        free(p.chk_body);
+        free(p.chk_free);
+        free(p.inlined);
+        p.h3 = p.h5 = NULL;
+        p.n3 = p.n5 = p.cap3 = p.cap5 = 0;
+        p.sh = NULL;
+        p.nsh = p.capsh = 0;
+        p.chk_head = p.chk_body = p.chk_free = p.inlined = NULL;
+        p.tail = tlo;
+        p.tail_end = thi;
+        p.consumed_checks = 0;
+        rc = translate(&p, map_flags, false, r->why, sizeof(r->why));
+    }
     if (rc) {
         free_pt(&p);
         memcpy(out, m->base, m->size);

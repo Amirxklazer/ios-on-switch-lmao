@@ -89,6 +89,11 @@ static bool acquire_release(uint32_t w)
     }
 }
 
+static bool store_exclusive(uint32_t w)
+{
+    return (w & 0x3FE07C00u) == 0x08007C00u || (w & 0xBFE00000u) == 0x88200000u;
+}
+
 static bool store_release_exclusive(uint32_t w)
 {
     return (w & 0x3FE08000u) == 0x08008000u || (w & 0xBFE08000u) == 0x88208000u;
@@ -99,6 +104,98 @@ static bool full_barrier(uint32_t w)
 {
     uint32_t crm = (w >> 8) & 0xF;
     return (w & 0xFFFFF0DFu) == 0xD503309Fu && (crm == 0x3 || crm == 0xB || crm == 0xF);
+}
+
+bool a64x_inline_is_ldxr(uint32_t w)
+{
+    return (w & 0x3FFF7C00u) == 0x085F7C00u || (w & 0xBFFF0000u) == 0x887F0000u;
+}
+
+bool a64x_inline_is_start(uint32_t w)
+{
+    return a64x_inline_is_ldxr(w) || (w & 0xFFFFFFE0u) == 0xD53B4200u;
+}
+
+bool a64x_inline_follow(uint64_t win_lo, uint64_t win_hi, bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w),
+                        const void *ctx)
+{
+    if (win_hi <= win_lo || (win_hi - win_lo) % 4 || (win_hi - win_lo) / 4 > A64X_STUB_MAX)
+        return false;
+    uint64_t work[64], seen[A64X_STUB_MAX];
+    int nw = 0, ns = 0;
+    bool saw_ldxr = false, saw_stxr = false, saw_exit = false;
+    work[nw++] = win_lo;
+    while (nw) {
+        uint64_t pc = work[--nw];
+        for (;;) {
+            if (pc == win_hi) {
+                saw_exit = true;
+                break;
+            }
+            if (pc < win_lo || pc > win_hi)
+                return false;
+            bool dup = false;
+            for (int i = 0; i < ns && !dup; i++)
+                dup = seen[i] == pc;
+            if (dup)
+                break;
+            if (ns == A64X_STUB_MAX)
+                return false;
+            seen[ns++] = pc;
+            uint32_t x;
+            if (!word_at(ctx, pc, &x))
+                return false;
+            if (a64x_class_is_baseline(a64x_classify(x)))
+                return false;
+            if ((x & 0xFE000000u) == 0xD6000000u || (x & 0xFC000000u) == 0x94000000u)
+                return false;
+            saw_ldxr |= a64x_inline_is_ldxr(x);
+            saw_stxr |= store_exclusive(x);
+            bool isb;
+            int64_t off = a64x_branch_offset(x, &isb);
+            if (!isb) {
+                pc += 4;
+                continue;
+            }
+            uint64_t t = pc + (uint64_t)off;
+            if (t < win_lo || t > win_hi)
+                return false;
+            bool uncond = (x & 0xFC000000u) == 0x14000000u || (x & 0xFF00000Fu) == 0x5400000Eu;
+            if (!uncond) {
+                if (nw == 64)
+                    return false;
+                work[nw++] = pc + 4;
+            }
+            pc = t;
+        }
+    }
+    return saw_ldxr && saw_stxr && saw_exit;
+}
+
+bool a64x_inline_ordered(uint32_t was, uint64_t win_lo, uint64_t win_hi,
+                         bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w), const void *ctx)
+{
+    if (!acquire_release(was))
+        return true;
+    bool stored = false;
+    uint64_t pc = win_lo;
+    for (int step = 0; step < 2 * A64X_STUB_MAX && pc >= win_lo && pc < win_hi; step++) {
+        uint32_t w;
+        if (!word_at(ctx, pc, &w))
+            return false;
+        if (stored && full_barrier(w))
+            return true;
+        stored |= store_release_exclusive(w);
+        if ((w & 0xFC000000u) == 0x14000000u) {
+            uint64_t t = pc + (uint64_t)((int64_t)(int32_t)(w << 6) >> 4);
+            if (t == win_hi)
+                return false;
+            pc = t;
+        } else {
+            pc += 4;
+        }
+    }
+    return false;
 }
 
 bool a64x_stub_ordered(uint32_t was, uint64_t site, uint32_t now,

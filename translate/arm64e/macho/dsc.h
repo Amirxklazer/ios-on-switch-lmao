@@ -87,7 +87,8 @@ int a64x_dsc_apply(const struct a64x_plan *plan, const struct a64x_dsc_file *f, 
  * file's signature checks.
  */
 struct a64x_dsc_verify {
-    uint64_t code_words, rewritten, dead_checks, stub_words, sites_ok, sites_bad, left_baseline, fips_macs;
+    uint64_t code_words, rewritten, dead_checks, stub_words, sites_ok, inline_sites, sites_bad, left_baseline,
+        fips_macs;
     uint64_t entered_stub_words;  /* stub words where the original code branches (each one fails the check) */
     uint64_t sites[64], left[64]; /* by class */
 };

@@ -39,7 +39,7 @@ static uint32_t rd32(const uint8_t *p)
 struct xmap {
     uint64_t addr, size;
     const uint8_t *in, *out;
-    uint8_t *freed, *entered;
+    uint8_t *freed, *entered, *dead_head, *inlined;
     bool all_code; /* a TEXT_STUBS mapping */
 };
 
@@ -244,6 +244,125 @@ static bool is_stub_class(enum a64x_class c, uint32_t w)
            ((c == A64X_PAC_LDRA || c == A64X_FP16) && !a64x_rewrite1(w, &one));
 }
 
+static bool map_out_word(const void *ctx, uint64_t va, uint32_t *w)
+{
+    const struct xmap *m = ctx;
+    if (va < m->addr || va - m->addr + 4 > m->size)
+        return false;
+    *w = rd32(m->out + (va - m->addr));
+    return true;
+}
+
+static bool map_is_code(const struct cache *c, const struct xmap *m, uint64_t va)
+{
+    return m->all_code || a64x_plan_is_code(c->plan, va);
+}
+
+static int check_inline_map(const struct cache *c, const struct xmap *m, struct a64x_dsc_verify *v, char *err,
+                            size_t errlen)
+{
+    const uint64_t nw = m->size / 4;
+    for (uint64_t k = 0; k < nw;) {
+        uint64_t va = m->addr + 4 * k;
+        uint32_t was = rd32(m->in + 4 * k), now = rd32(m->out + 4 * k), one;
+        if (!map_is_code(c, m, va) || (m->freed[k >> 3] & (1u << (k & 7))) || was == now ||
+            !a64x_inline_is_start(now)) {
+            k++;
+            continue;
+        }
+        enum a64x_class cw = a64x_classify(was);
+        bool head = (m->dead_head[k >> 3] & (1u << (k & 7))) != 0;
+        if (!a64x_class_is_lse(cw) && !head && !a64x_is_pac_nop(was)) {
+            k++;
+            continue;
+        }
+        if (head && now == (0x14000000u | ((was == 0xD50323FFu || was == 0xD50323BFu) ? 4u : 6u))) {
+            k++;
+            continue;
+        }
+        if (a64x_rewrite1(was, &one) && one == now) {
+            k++;
+            continue;
+        }
+        uint64_t p = k, lse_va = 0;
+        uint32_t lse_word = 0;
+        enum a64x_class lse_cls = A64X_OK;
+        bool seen_lse = false, seen_ldxr = false;
+        while (p < nw && p - k < A64X_STUB_MAX) {
+            uint64_t pva = m->addr + 4 * p;
+            if (p > k && (m->entered[p >> 3] & (1u << (p & 7))))
+                break;
+            if (!map_is_code(c, m, pva))
+                break;
+            uint32_t ow = rd32(m->in + 4 * p), nw_w = rd32(m->out + 4 * p);
+            if (p > k && seen_ldxr && a64x_inline_is_start(nw_w))
+                break;
+            if (m->dead_head[p >> 3] & (1u << (p & 7))) {
+                uint32_t clen = (ow == 0xD50323FFu || ow == 0xD50323BFu) ? 4u : 6u;
+                if (p + clen > nw || nw_w == (0x14000000u | clen))
+                    break;
+                bool ok = true, saw = seen_ldxr;
+                for (uint32_t j = 0; j < clen && ok; j++) {
+                    uint64_t pj = p + j;
+                    uint32_t cwj = rd32(m->out + 4 * pj);
+                    if (!map_is_code(c, m, m->addr + 4 * pj))
+                        ok = false;
+                    if (j > 0 && (m->entered[pj >> 3] & (1u << (pj & 7))))
+                        ok = false;
+                    if (pj > k && saw && a64x_inline_is_start(cwj))
+                        ok = false;
+                    saw |= a64x_inline_is_ldxr(cwj);
+                }
+                if (!ok)
+                    break;
+                seen_ldxr = saw;
+                p += clen;
+                continue;
+            }
+            if (m->freed[p >> 3] & (1u << (p & 7)))
+                break;
+            enum a64x_class oc = a64x_classify(ow);
+            if (a64x_class_is_lse(oc)) {
+                if (seen_lse)
+                    break;
+                seen_lse = true;
+                lse_va = pva;
+                lse_word = ow;
+                lse_cls = oc;
+                seen_ldxr |= a64x_inline_is_ldxr(nw_w);
+                p++;
+                continue;
+            }
+            if (a64x_is_pac_nop(ow)) {
+                if (p > k && (ow == nw_w || (a64x_rewrite1(ow, &one) && one == nw_w)))
+                    break;
+                seen_ldxr |= a64x_inline_is_ldxr(nw_w);
+                p++;
+                continue;
+            }
+            break;
+        }
+        uint64_t win_lo = m->addr + 4 * k, win_hi = m->addr + 4 * p;
+        if (!seen_lse || !a64x_inline_follow(win_lo, win_hi, map_out_word, m)) {
+            k++;
+            continue;
+        }
+        if (!a64x_inline_ordered(lse_word, win_lo, win_hi, map_out_word, m))
+            return fail(err, errlen,
+                        "site at 0x%llx: the inline sequence of %08x has no DMB ISH after its store-exclusive",
+                        (unsigned long long)lse_va, lse_word);
+        for (uint64_t q = k; q < p; q++) {
+            m->inlined[q >> 3] |= (uint8_t)(1u << (q & 7));
+            m->freed[q >> 3] &= (uint8_t)~(1u << (q & 7));
+        }
+        v->sites_ok++;
+        v->inline_sites++;
+        v->sites[lse_cls]++;
+        k = p;
+    }
+    return 0;
+}
+
 static int check_code(const struct cache *c, const struct xmap *m, struct a64x_dsc_verify *v, char *err, size_t errlen)
 {
     for (uint64_t k = 0; k < m->size / 4; k++) {
@@ -261,6 +380,8 @@ static int check_code(const struct cache *c, const struct xmap *m, struct a64x_d
             v->left_baseline++;
             v->left[cn]++;
         }
+        if (m->inlined[k >> 3] & (1u << (k & 7)))
+            continue;
         if (was == now)
             continue;
         bool next_freed = k + 1 < m->size / 4 && (m->freed[(k + 1) >> 3] & (1u << ((k + 1) & 7)));
@@ -340,8 +461,10 @@ int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *or
                                out[f].base + d->fileoff,
                                calloc(d->size / 32 + 1, 1),
                                calloc(d->size / 32 + 1, 1),
+                               calloc(d->size / 32 + 1, 1),
+                               calloc(d->size / 32 + 1, 1),
                                (d->flags & A64X_DSC_MAPPING_TEXT_STUBS) != 0};
-            if (!x->freed || !x->entered)
+            if (!x->freed || !x->entered || !x->dead_head || !x->inlined)
                 rc = fail(err, errlen, "out of memory");
         }
     }
@@ -353,8 +476,15 @@ int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *or
         for (uint64_t k = 0; k < c.maps[i].size; k += PAGE) {
             uint32_t in[WORDS], scratch[WORDS];
             memcpy(in, c.maps[i].in + k, PAGE);
+            memcpy(scratch, in, sizeof(in));
             struct hole_ctx h = {c.maps[i].freed, k / 4};
             a64x_dead_checks(in, scratch, WORDS, c.maps[i].addr + k, &code, mark_hole, &h);
+            for (uint32_t q = 0; q < WORDS; q++) {
+                if (scratch[q] != in[q] && (scratch[q] == 0x14000004u || scratch[q] == 0x14000006u)) {
+                    uint64_t widx = k / 4 + q;
+                    c.maps[i].dead_head[widx >> 3] |= (uint8_t)(1u << (widx & 7));
+                }
+            }
         }
         /* contiguous zero-padding islands inside code after an unconditional terminator (a64plan2.c) */
         uint64_t nw = c.maps[i].size / 4;
@@ -388,6 +518,8 @@ int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *or
     if (!rc && c.bad_fips)
         rc = fail(err, errlen, "%d FIPS integrity MACs not as the translation leaves them", c.bad_fips);
     for (int i = 0; i < c.n && !rc; i++)
+        rc = check_inline_map(&c, &c.maps[i], v, err, errlen);
+    for (int i = 0; i < c.n && !rc; i++)
         rc = check_code(&c, &c.maps[i], v, err, errlen);
     for (int f = 0; f < nfiles && !rc; f++) {
         uint8_t h[A64X_CDHASH_SIZE];
@@ -398,6 +530,8 @@ int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *or
     for (int i = 0; i < c.n; i++) {
         free(c.maps[i].freed);
         free(c.maps[i].entered);
+        free(c.maps[i].dead_head);
+        free(c.maps[i].inlined);
     }
     free(c.maps);
     if (!rc && v->entered_stub_words)

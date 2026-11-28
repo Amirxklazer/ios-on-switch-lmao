@@ -701,4 +701,330 @@ TEST(Pretranslate, CheckedEditsFailLoudOnStockMismatchOrBaselineInstruction)
     EXPECT_NE(std::string(err).find("outside executable code"), std::string::npos) << err;
 }
 
+constexpr uint32_t kPacda = 0xDAC10820;   // pacda x0, x1 (A64X_PAC_DP -> NOP)
+constexpr uint32_t kAutda = 0xDAC11820;   // autda x0, x1 (A64X_PAC_DP -> NOP)
+constexpr uint32_t kXpacd = 0xDAC147E0;   // xpacd x0     (A64X_PAC_XPAC -> NOP)
+constexpr uint32_t kLdadd = 0xF8220003;   // ldadd x2, x3, [x0] (4 words inline)
+constexpr uint32_t kSwpXzr = 0xF822801F;  // swp x2, xzr, [x0]  (3 words inline, needs 1 dead reg)
+constexpr uint32_t kNop = 0xD503201F;
+
+TEST(Pretranslate, InlinesLseIntoTrailingAndLeadingAndSplitPacNops)
+{
+    // f0: trailing PAC/AUT NOPs after LDADD (4 words total -> win_lo == site)
+    // f1: leading PAC/AUT NOPs before LDADDAL starting at entered PACIBSP (5 words total -> win_lo == fstart)
+    // f2: split PAC/AUT NOPs (2 before + LDADDAL + 2 after = 5 words total)
+    Spec s;
+    s.code = {
+        kLdadd,   kPacda, kAutda,   kXpacd, kRet,            // f0: 0..4
+        kPacibsp, kPacda, kAutda,   kXpacd, kLdaddal, kRet,  // f1: 5..10
+        kPacda,   kAutda, kLdaddal, kPacda, kXpacd,   kRet,  // f2: 11..16
+    };
+    s.starts = {0, 5, 11};
+    Result x;
+    run(s, x);
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    EXPECT_EQ(x.verified, 3) << x.err;
+    EXPECT_EQ(x.r.inline_sites, 3u);
+    EXPECT_EQ(x.r.shared_sites, 0u);
+    EXPECT_EQ(x.r.stub_words, 0u);
+    EXPECT_TRUE(a64x_inline_is_ldxr(text(x, 0)));
+    EXPECT_TRUE(a64x_inline_is_ldxr(text(x, 5)));
+    EXPECT_TRUE(a64x_inline_is_ldxr(text(x, 11)));
+    EXPECT_EQ(text(x, 4), kRet);
+    EXPECT_EQ(text(x, 10), kRet);
+    EXPECT_EQ(text(x, 16), kRet);
+
+    a64x_pt_check v{};
+    EXPECT_EQ(a64x_pt_verify(&x.m, x.out.data(), &v, x.err, sizeof(x.err)), 3) << x.err;
+    EXPECT_EQ(v.inline_sites, 3u);
+    EXPECT_EQ(v.stub_words, 0u);
+}
+
+TEST(Pretranslate, InlinesLseIntoAdjacentUnenteredDeadCheckAndBackToBack)
+{
+    // f0: LDADDAL + 4-word unentered LR dead check -> exact 5-word inline LL/SC (0 branches, 0 dead checks left)
+    // f1: LDADD + 6-word unentered pointer dead check + mov x9,#0 (gives 2 dead regs: x17, x9) -> 7-word inline window
+    // f2: two back-to-back inline LSE windows (second starts with leading PAC NOP right after first)
+    const uint32_t autia16 = 0xDAC11230;  // autia x16, x17
+    const uint32_t mov17 = 0xAA1003F1;    // mov x17, x16
+    const uint32_t xpaci17 = 0xDAC143F1;  // xpaci x17
+    const uint32_t cmp1617 = 0xEB11021F;  // cmp x16, x17
+    const uint32_t beq8 = 0x54000040;     // b.eq . + 8
+    const uint32_t brk70 = 0xD4388E00;    // brk #0xc470
+    const uint32_t movz9 = 0xD2800009;    // mov x9, #0 (makes x9 dead before ret)
+    Spec s;
+    s.code = {
+        kLdaddal, kAutibsp, 0xCA1E07D0, 0xB6F00050, 0xD4388E20, kRet,                          // f0: 0..5
+        kLdadd,   autia16,  mov17,      xpaci17,    cmp1617,    beq8,   brk70,  movz9,  kRet,  // f1: 6..14
+        kLdadd,   kPacda,   kAutda,     kXpacd,     kPacda,     kAutda, kLdadd, kPacda, kRet,  // f2: 15..23
+    };
+    s.starts = {0, 6, 15};
+    Result x;
+    run(s, x);
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    EXPECT_EQ(x.verified, 4) << x.err;
+    EXPECT_EQ(x.r.inline_sites, 4u);
+    EXPECT_EQ(x.r.dead_checks, 0u);
+    EXPECT_EQ(x.r.stub_words, 0u);
+    EXPECT_TRUE(a64x_inline_is_ldxr(text(x, 0)));
+    EXPECT_TRUE(a64x_inline_is_ldxr(text(x, 6)));
+    EXPECT_EQ(text(x, 10), kNop);
+    EXPECT_EQ(text(x, 11), kNop);
+    EXPECT_EQ(text(x, 12), kNop);
+    EXPECT_TRUE(a64x_inline_is_ldxr(text(x, 15)));
+    EXPECT_TRUE(a64x_inline_is_ldxr(text(x, 19)));
+}
+
+TEST(Pretranslate, BranchTargetsAndEnteredSitesBlockInlineOverlap)
+{
+    // f0: branch jumps to the 2nd trailing PAC NOP -> only 2 words before branch target, cannot inline 4-word LDADD
+    // f1: branch jumps straight to LDADD after 3 leading PAC NOPs -> cannot shift win_lo left across entered site
+    // f2: branch enters the EOR inside a dead check after LDADDAL -> dead check must stay intact, cannot inline
+    Spec s;
+    s.code = {
+        0xB4000080, kLdadd,   kPacda,   kAutda,     kXpacd,     kRet,  // f0: cbz x0, .+16 -> word 4 (kXpacd)
+        0xB4000080, kPacda,   kAutda,   kXpacd,     kLdadd,     kRet,  // f1: cbz x0, .+16 -> word 10 (kLdadd)
+        0xB4000080, kLdaddal, kAutibsp, 0xCA1E07D0, 0xB6F00050, 0xD4388E20, kRet,  // f2: cbz x0, .+16 -> EOR (15)
+    };
+    s.starts = {0, 6, 12};
+    Result x;
+    run(s, x);
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    EXPECT_EQ(x.verified, 3) << x.err;
+    EXPECT_EQ(x.r.inline_sites, 0u);
+    EXPECT_EQ(text(x, 4), kNop) << "branch target PAC NOP was rewritten to NOP, not overwritten";
+    EXPECT_EQ(text(x, 14), 0x14000004u) << "entered dead check keeps its b ok skip";
+    EXPECT_EQ(text(x, 15), 0xCA1E07D0u) << "entered EOR stays intact";
+}
+
+TEST(Pretranslate, CompetingLseSitesAndPlainArm64AndZeroTailRetry)
+{
+    // Competing LSE sites sharing only 4 PAC NOPs between them: first inlines (0..3), second goes out-of-line
+    {
+        Spec s;
+        s.code = {kLdadd, kPacda, kAutda, kXpacd, kPacda, kLdadd, kRet};
+        s.starts = {0};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 2) << x.err;
+        EXPECT_EQ(x.r.inline_sites, 1u);
+        EXPECT_EQ(text(x, 4), kNop);
+        EXPECT_NE(text(x, 5), kLdadd);
+    }
+    // Plain arm64 (A64X_MAP_NO_PAC) must never inline over PAC words
+    {
+        Spec s;
+        s.cpusubtype = 0;
+        s.code = {kLdadd, kPacda, kAutda, kXpacd, kRet};
+        s.starts = {0};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 1) << x.err;
+        EXPECT_EQ(x.r.inline_sites, 0u);
+        EXPECT_EQ(text(x, 1), kPacda);
+    }
+    // Zero-tail binary with two 5-word ptr checks and 3 identical SWP xzr sites (x30 dead, x16 live -> shared 6-word
+    // variant-0 stub splits across two 5-word holes): consuming f0's ptr check leaves one 5-word hole, which fits f1's
+    // 4-word unique stub but starves f2, so retry preserves both holes for one shared BL stub serving all 3 sites.
+    {
+        Spec s;
+        s.code.assign((kSeg - kTextOff) / 4, kAdd);
+        const uint32_t ptr_chk[] = {0xDAC11230, 0xAA1003F1, 0xDAC143F1, 0xEB11021F, 0x54000040, 0xD4388E00};
+        s.code[0] = kStpFp;
+        s.code[1] = kSwpXzr;
+        memcpy(&s.code[2], ptr_chk, sizeof(ptr_chk));
+        s.code[8] = kLdpFp;
+        s.code[9] = kRet;
+        s.code[10] = kStpFp;
+        s.code[11] = kSwpXzr;
+        s.code[12] = 0xAA1003E9;  // mov x9, x16 (keeps x16 live so all 3 sites match variant 0)
+        s.code[13] = kLdpFp;
+        s.code[14] = kRet;
+        s.code[15] = kStpFp;
+        s.code[16] = kSwpXzr;
+        s.code[17] = 0xAA1003E9;
+        s.code[18] = kLdpFp;
+        s.code[19] = kRet;
+        memcpy(&s.code[20], ptr_chk, sizeof(ptr_chk));
+        s.code[26] = kRet;
+        s.code.back() = kRet;
+        s.starts = {0, 10, 15, 20, 27};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 3) << x.err;
+        EXPECT_EQ(x.r.tail_words, 0u);
+        EXPECT_EQ(x.r.inline_sites, 0u);
+        EXPECT_EQ(x.r.shared_sites, 3u);
+    }
+}
+
+TEST(Pretranslate, UnwindInfoLandingPadBlocksInlineOverwrite)
+{
+    // Build a signed arm64e slice with __TEXT,__unwind_info + __TEXT,__gcc_except_tab whose LSDA landing pad targets
+    // the 2nd trailing PAC NOP after LDADD, proving pt_entries marks landing pads and inline LL/SC stays off them.
+    constexpr uint32_t kUiOff = 0x600, kLsdaOff = 0x700;
+    const uint32_t code[] = {kLdadd, kPacda, kAutda, kXpacd, kRet};
+    const uint32_t text_cmd = 72 + 80 * 3;  // __text, __unwind_info, __gcc_except_tab
+    const uint32_t ncmds = 4, sizeofcmds = text_cmd + 72 + 16 + 16;
+    const uint32_t fs_off = kSeg, sig_off = kSeg + 0x100, ident_off = 88, hash_off = ident_off + 2;
+    const uint32_t pages = (sig_off + 4095) / 4096, cd_len = hash_off + 32 * pages, sig_len = 20 + cd_len;
+    std::vector<uint8_t> b(sig_off + sig_len, 0);
+    put32(b, 0, 0xFEEDFACF);
+    put32(b, 4, 0x0100000C);
+    put32(b, 8, 0x80000002u);
+    put32(b, 12, 6);
+    put32(b, 16, ncmds);
+    put32(b, 20, sizeofcmds);
+    size_t at = 32;
+    put32(b, at, 0x19);
+    put32(b, at + 4, text_cmd);
+    name16(b, at + 8, "__TEXT");
+    put64(b, at + 24, kBase);
+    put64(b, at + 32, kSeg);
+    put64(b, at + 48, kSeg);
+    put32(b, at + 56, 5);
+    put32(b, at + 60, 5);
+    put32(b, at + 64, 3);
+    size_t sc = at + 72;
+    name16(b, sc, "__unwind_info");
+    name16(b, sc + 16, "__TEXT");
+    put64(b, sc + 32, kBase + kUiOff);
+    put64(b, sc + 40, 64);
+    put32(b, sc + 48, kUiOff);
+    sc += 80;
+    name16(b, sc, "__gcc_except_tab");
+    name16(b, sc + 16, "__TEXT");
+    put64(b, sc + 32, kBase + kLsdaOff);
+    put64(b, sc + 40, 16);
+    put32(b, sc + 48, kLsdaOff);
+    sc += 80;
+    name16(b, sc, "__text");
+    name16(b, sc + 16, "__TEXT");
+    put64(b, sc + 32, kBase + kTextOff);
+    put64(b, sc + 40, sizeof(code));
+    put32(b, sc + 48, kTextOff);
+    put32(b, sc + 52, 2);
+    put32(b, sc + 64, 0x80000400);
+    at += text_cmd;
+    put32(b, at, 0x19);
+    put32(b, at + 4, 72);
+    name16(b, at + 8, "__LINKEDIT");
+    put64(b, at + 24, kBase + kSeg);
+    put64(b, at + 32, kSeg);
+    put64(b, at + 40, kSeg);
+    put64(b, at + 48, b.size() - kSeg);
+    put32(b, at + 56, 1);
+    put32(b, at + 60, 1);
+    at += 72;
+    // LC_FUNCTION_STARTS: single function at kTextOff (0x1000 -> ULEB128 0x80 0x20)
+    b[fs_off] = 0x80;
+    b[fs_off + 1] = 0x20;
+    put32(b, at, 0x26);
+    put32(b, at + 4, 16);
+    put32(b, at + 8, fs_off);
+    put32(b, at + 12, 3);
+    at += 16;
+    put32(b, at, 0x1D);
+    put32(b, at + 4, 16);
+    put32(b, at + 8, sig_off);
+    put32(b, at + 12, sig_len);
+    // __unwind_info v1: index at +28 (2 entries = 24 bytes), LSDA table at +52 (1 entry = 8 bytes)
+    put32(b, kUiOff + 0, 1);
+    put32(b, kUiOff + 20, 28);
+    put32(b, kUiOff + 24, 2);
+    put32(b, kUiOff + 28 + 0, kTextOff);
+    put32(b, kUiOff + 28 + 8, 52);  // l0
+    put32(b, kUiOff + 28 + 12 + 0, kTextOff + sizeof(code));
+    put32(b, kUiOff + 28 + 12 + 8, 60);   // l1
+    put32(b, kUiOff + 52 + 0, kTextOff);  // fstart
+    put32(b, kUiOff + 52 + 4, kLsdaOff);  // lsda
+    // LSDA: lpenc=0xFF, ttenc=0xFF, csenc=0x01 (ULEB128), cslen=4: start=0, len=4, lp=8 (word 2 = kAutda), action=0
+    const uint8_t lsda[] = {0xFF, 0xFF, 0x01, 0x04, 0x00, 0x04, 0x08, 0x00};
+    memcpy(&b[kLsdaOff], lsda, sizeof(lsda));
+    memcpy(&b[kTextOff], code, sizeof(code));
+    // Ad hoc SHA-256 signature
+    putbe32(b, sig_off, 0xFADE0CC0);
+    putbe32(b, sig_off + 4, sig_len);
+    putbe32(b, sig_off + 8, 1);
+    putbe32(b, sig_off + 16, 20);
+    const size_t cd = sig_off + 20;
+    putbe32(b, cd, 0xFADE0C02);
+    putbe32(b, cd + 4, cd_len);
+    putbe32(b, cd + 8, 0x20400);
+    putbe32(b, cd + 12, 2);
+    putbe32(b, cd + 16, hash_off);
+    putbe32(b, cd + 20, ident_off);
+    putbe32(b, cd + 28, pages);
+    putbe32(b, cd + 32, sig_off);
+    b[cd + 36] = 32;
+    b[cd + 37] = 2;
+    b[cd + 39] = 12;
+    b[cd + ident_off] = 'u';
+    uint8_t h[A64X_CDHASH_SIZE];
+    ASSERT_EQ(a64x_cs_rehash(b.data(), b.size(), sig_off, sig_len, h, nullptr, 0), 0);
+
+    a64x_macho m{};
+    char err[256] = {};
+    ASSERT_EQ(a64x_macho_parse(b.data(), b.size(), &m, err, sizeof(err)), 0) << err;
+    a64x_image_xlate islands{};
+    ASSERT_EQ(a64x_pt_code_map(&m, 0, &islands), 0);
+    uint8_t *entries = a64x_pt_entries(&m, islands.data);
+    ASSERT_NE(entries, nullptr);
+    EXPECT_TRUE(a64x_pt_entered(&m, entries, kTextOff + 8)) << "LSDA landing pad must be marked entered";
+    EXPECT_FALSE(a64x_pt_entered(&m, entries, kTextOff + 4));
+    free(entries);
+    free(islands.data);
+
+    std::vector<uint8_t> out(b.size(), 0);
+    a64x_pt_result r{};
+    ASSERT_EQ(a64x_pretranslate(&m, out.data(), &r, err, sizeof(err)), 0) << err;
+    ASSERT_EQ(r.status, A64X_PT_TRANSLATED) << r.why;
+    EXPECT_EQ(r.inline_sites, 0u) << "landing pad at word 2 blocks 4-word inline window";
+    EXPECT_EQ(get32(out.data() + kTextOff + 8), kNop);
+    a64x_pt_check v{};
+    EXPECT_EQ(a64x_pt_verify(&m, out.data(), &v, err, sizeof(err)), 1) << err;
+}
+
+TEST(Pretranslate, TheVerifierCatchesCorruptedInlineWindows)
+{
+    Spec s;
+    s.code = {kLdaddal, kPacda, kAutda, kXpacd, kPacda, kRet};
+    s.starts = {0};
+    Result x;
+    run(s, x);
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    ASSERT_EQ(x.r.inline_sites, 1u);
+    ASSERT_EQ(x.verified, 1) << x.err;
+
+    uint64_t so, ss;
+    ASSERT_EQ(a64x_cs_find(x.out.data(), x.out.size(), &so, &ss), 0);
+    uint8_t h[A64X_CDHASH_SIZE];
+
+    // 1. Removing DMB ISH from an inline acquire+release LSE must fail verification.
+    ASSERT_EQ(text(x, 4), 0xD5033BBFu);
+    std::vector<uint8_t> no_dmb = x.out;
+    put32(no_dmb, kTextOff + 16, kNop);
+    ASSERT_EQ(a64x_cs_rehash(no_dmb.data(), no_dmb.size(), so, ss, h, x.err, sizeof(x.err)), 0);
+    a64x_pt_check v{};
+    EXPECT_LT(a64x_pt_verify(&x.m, no_dmb.data(), &v, x.err, sizeof(x.err)), 0);
+    EXPECT_NE(strstr(x.err, "DMB ISH"), nullptr) << x.err;
+
+    // 2. Branch escaping the inline window (cbnz targeting before win_lo) must fail verification.
+    std::vector<uint8_t> esc = x.out;
+    put32(esc, kTextOff + 12, 0x35FFFF90u);  // cbnz w16, . - 16 (before win_lo)
+    ASSERT_EQ(a64x_cs_rehash(esc.data(), esc.size(), so, ss, h, x.err, sizeof(x.err)), 0);
+    EXPECT_LT(a64x_pt_verify(&x.m, esc.data(), &v, x.err, sizeof(x.err)), 0);
+
+    // 3. Overwriting an entered interior PAC NOP must fail verification.
+    Spec entered_spec = s;
+    entered_spec.starts = {0, 2};  // word 2 is an entry target inside the 5-word inline window
+    std::vector<uint8_t> entered_in = build(entered_spec);
+    a64x_macho em{};
+    ASSERT_EQ(a64x_macho_parse(entered_in.data(), entered_in.size(), &em, x.err, sizeof(x.err)), 0);
+    EXPECT_LT(a64x_pt_verify(&em, x.out.data(), &v, x.err, sizeof(x.err)), 0);
+}
+
 }  // namespace

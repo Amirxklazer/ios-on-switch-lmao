@@ -61,7 +61,7 @@ static struct fmap fm[4096];
 static int nfm;
 static const uint8_t *fb[512];
 static uint64_t fsz[512];
-static uint8_t *codebits[512], *hotbits[512];
+static uint8_t *codebits[512], *hotbits[512], *chk_head[512], *chk_body[512], *inline_bits[512];
 
 struct vrange {
     uint64_t lo, hi;
@@ -1781,6 +1781,208 @@ static uint32_t vtemps_of(uint32_t w)
     return m & 0xFFFF0000u & ~ops;
 }
 
+struct inline_unit {
+    uint64_t va;
+    uint32_t len;
+    int64_t hole_idx;
+};
+
+static uint32_t dead_check_len(uint32_t head_word)
+{
+    return (head_word == 0xD50323FFu || head_word == 0xD50323BFu) ? 4u : 6u;
+}
+
+static int64_t find_free_hole(uint64_t hole_va)
+{
+    size_t lo = 0, hi = nholes;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (holes[mid].va < hole_va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < nholes && holes[lo].va == hole_va && !holes[lo].used)
+        return (int64_t)lo;
+    return -1;
+}
+
+static void consume_hole(int64_t hi)
+{
+    holes[hi].used = 1;
+    int64_t b = (int64_t)((holes[hi].va - bin_base) >> BIN_SHIFT);
+    if (b >= 0 && b < nbins)
+        bin_room[b] -= holes[hi].size - 1;
+    struct dsu *dc = holes[hi].size == 3 ? &d3 : &d5;
+    size_t lo = 0, up = dc->n;
+    while (lo < up) {
+        size_t mid = (lo + up) / 2;
+        if (dc->idx[mid] < hi)
+            lo = mid + 1;
+        else
+            up = mid;
+    }
+    if (lo < dc->n && dc->idx[lo] == hi)
+        dsu_take(dc, (int64_t)lo);
+}
+
+static bool place_inline_site(const struct site *s, bool allow_checks)
+{
+    if (!a64x_class_is_lse((enum a64x_class)s->cls))
+        return false;
+    int q = map_of(s->va);
+    if (q < 0)
+        return false;
+    int f = fm[q].file;
+    uint64_t map_lo = fm[q].addr, map_hi = fm[q].addr + fm[q].size;
+    uint64_t sx = (fm[q].off + s->va - map_lo) / 4;
+    if (BITV(inline_bits[f], sx))
+        return false;
+    uint32_t buf[A64X_STUB_MAX];
+    int n = a64x_inline_lse(s->w, s->dead, buf, A64X_STUB_MAX);
+    if (n <= 0 || n > A64X_STUB_MAX)
+        return false;
+
+    struct inline_unit left[A64X_STUB_MAX], right[A64X_STUB_MAX];
+    int nl = 0, nr = 0;
+    uint32_t lw = 0, rw = 0;
+    uint64_t cur = s->va + 4;
+    while (rw < (uint32_t)(n - 1) && nr < A64X_STUB_MAX && cur + 4 <= map_hi) {
+        uint64_t cx = (fm[q].off + cur - map_lo) / 4;
+        if (BITV(refbits[f], cx) || !BITV(codebits[f], cx) || BITV(inline_bits[f], cx))
+            break;
+        if (BITV(chk_head[f], cx)) {
+            if (!allow_checks)
+                break;
+            uint32_t clen = dead_check_len(u32(fb[f], 4 * cx));
+            int64_t hi = find_free_hole(cur + 4);
+            if (hi < 0 || cur + 4ull * clen > map_hi)
+                break;
+            bool ok = true;
+            for (uint32_t j = 0; j < clen && ok; j++) {
+                uint64_t xj = cx + j;
+                if (!BITV(codebits[f], xj) || BITV(inline_bits[f], xj) || BITV(refbits[f], xj))
+                    ok = false;
+            }
+            if (!ok)
+                break;
+            right[nr++] = (struct inline_unit){cur, clen, hi};
+            rw += clen;
+            cur += 4ull * clen;
+            continue;
+        }
+        if (BITV(chk_body[f], cx))
+            break;
+        if (!a64x_is_pac_nop(u32(fb[f], 4 * cx)))
+            break;
+        right[nr++] = (struct inline_unit){cur, 1, -1};
+        rw += 1;
+        cur += 4;
+    }
+
+    if (!BITV(refbits[f], sx)) {
+        cur = s->va;
+        while (lw < (uint32_t)(n - 1) && nl < A64X_STUB_MAX && cur >= map_lo + 4) {
+            uint64_t prev = cur - 4;
+            uint64_t px = (fm[q].off + prev - map_lo) / 4;
+            if (!BITV(codebits[f], px) || BITV(inline_bits[f], px))
+                break;
+            if (BITV(chk_body[f], px)) {
+                if (!allow_checks)
+                    break;
+                uint64_t head = 0;
+                uint32_t clen = 0;
+                if (prev >= map_lo + 12 && BITV(chk_head[f], px - 3) && dead_check_len(u32(fb[f], 4 * (px - 3))) == 4) {
+                    head = prev - 12;
+                    clen = 4;
+                } else if (prev >= map_lo + 20 && BITV(chk_head[f], px - 5) &&
+                           dead_check_len(u32(fb[f], 4 * (px - 5))) == 6) {
+                    head = prev - 20;
+                    clen = 6;
+                } else {
+                    break;
+                }
+                int64_t hi = find_free_hole(head + 4);
+                if (hi < 0)
+                    break;
+                uint64_t hx = (fm[q].off + head - map_lo) / 4;
+                bool ok = true;
+                for (uint32_t j = 0; j < clen && ok; j++) {
+                    uint64_t xj = hx + j;
+                    if (!BITV(codebits[f], xj) || BITV(inline_bits[f], xj))
+                        ok = false;
+                    if (j > 0 && BITV(refbits[f], xj))
+                        ok = false;
+                }
+                if (!ok)
+                    break;
+                left[nl++] = (struct inline_unit){head, clen, hi};
+                lw += clen;
+                cur = head;
+                if (BITV(refbits[f], hx))
+                    break;
+                continue;
+            }
+            if (!a64x_is_pac_nop(u32(fb[f], 4 * px)))
+                break;
+            left[nl++] = (struct inline_unit){prev, 1, -1};
+            lw += 1;
+            cur = prev;
+            if (BITV(refbits[f], px))
+                break;
+        }
+    }
+
+    if (lw + 1u + rw < (uint32_t)n)
+        return false;
+
+    int best_li = -1, best_ri = -1;
+    uint32_t best_chks = UINT32_MAX, best_w = UINT32_MAX;
+    uint32_t lsum = 0, lchk = 0;
+    for (int li = 0; li <= nl; li++) {
+        if (li > 0) {
+            lsum += left[li - 1].len;
+            lchk += left[li - 1].hole_idx >= 0 ? 1u : 0u;
+        }
+        uint32_t rsum = 0, rchk = 0;
+        for (int ri = 0; ri <= nr; ri++) {
+            if (ri > 0) {
+                rsum += right[ri - 1].len;
+                rchk += right[ri - 1].hole_idx >= 0 ? 1u : 0u;
+            }
+            uint32_t tot = lsum + 1u + rsum;
+            if (tot < (uint32_t)n || tot > A64X_STUB_MAX)
+                continue;
+            uint32_t chks = lchk + rchk;
+            if (chks < best_chks || (chks == best_chks && tot < best_w) ||
+                (chks == best_chks && tot == best_w && li < best_li)) {
+                best_chks = chks;
+                best_w = tot;
+                best_li = li;
+                best_ri = ri;
+            }
+        }
+    }
+    if (best_li < 0)
+        return false;
+
+    for (int i = 0; i < best_li; i++)
+        if (left[i].hole_idx >= 0)
+            consume_hole(left[i].hole_idx);
+    for (int i = 0; i < best_ri; i++)
+        if (right[i].hole_idx >= 0)
+            consume_hole(right[i].hole_idx);
+
+    uint64_t win_lo = best_li ? left[best_li - 1].va : s->va;
+    for (uint32_t k = 0; k < best_w; k++) {
+        uint64_t at = win_lo + 4ull * k;
+        uint64_t ax = (fm[q].off + at - map_lo) / 4;
+        inline_bits[f][ax >> 3] |= (uint8_t)(1u << (ax & 7));
+        add_patch(at, k < (uint32_t)n ? buf[k] : 0xD503201Fu);
+    }
+    return true;
+}
+
 static bool is_stub_class(enum a64x_class c, uint32_t w)
 {
     uint32_t one;
@@ -1831,6 +2033,9 @@ int a64x_cmd_plan2(int argc, char **argv)
         fb[f] = mapfile(path, &fsz[f]);
         codebits[f] = calloc(fsz[f] / 32 + 1, 1);
         hotbits[f] = calloc(fsz[f] / 32 + 1, 1);
+        chk_head[f] = calloc(fsz[f] / 32 + 1, 1);
+        chk_body[f] = calloc(fsz[f] / 32 + 1, 1);
+        inline_bits[f] = calloc(fsz[f] / 32 + 1, 1);
         uint32_t moff = u32(fb[f], 0x10), mcnt = u32(fb[f], 0x14);
         for (uint32_t i = 0; i < mcnt; i++) {
             const uint8_t *e = fb[f] + moff + 32 * i;
@@ -2035,6 +2240,17 @@ int a64x_cmd_plan2(int argc, char **argv)
             hole_page_va = base + 4 * pg;
             a64x_dead_checks(in, out, nw, base + 4 * pg, &plan_code_map, add_hole, NULL);
             for (uint32_t x = 0; x < nw; x++) {
+                if (out[x] != in[x] && (out[x] == 0x14000004u || out[x] == 0x14000006u)) {
+                    uint64_t xi = (fo0 + 4 * (pg + x)) / 4;
+                    uint32_t clen = out[x] & 0xFu;
+                    chk_head[f][xi >> 3] |= (uint8_t)(1u << (xi & 7));
+                    for (uint32_t j = 0; j < clen; j++) {
+                        uint64_t xj = xi + j;
+                        chk_body[f][xj >> 3] |= (uint8_t)(1u << (xj & 7));
+                    }
+                }
+            }
+            for (uint32_t x = 0; x < nw; x++) {
                 uint64_t fo = fo0 + 4 * (pg + x);
                 if (!(codebits[f][(fo / 4) >> 3] & (1 << ((fo / 4) & 7))))
                     continue;
@@ -2179,22 +2395,38 @@ int a64x_cmd_plan2(int argc, char **argv)
         hw += holes[i].size;
     printf("holes: %" PRIu64 " x3 + %" PRIu64 " x5 = %" PRIu64 " words; sites %zu\n", n3, n5, hw, nsites);
 
-    /* placement: hot first, then the rest */
-    uint64_t by_shared = 0, by_single = 0, by_pieces = 0, by_hop = 0, failed = 0, hot_sites = 0, hot_ok = 0,
-             lr_dead = 0;
+    /* placement: inline local LL/SC first, then hot shared/per-site stubs, then the rest */
+    uint64_t by_inline = 0, by_shared = 0, by_single = 0, by_pieces = 0, by_hop = 0, failed = 0, hot_sites = 0,
+             hot_ok = 0, lr_dead = 0;
     uint64_t spill_sites = 0, extra_branches = 0, failed_cls[A64X_NCLASSES] = {0};
     /*
-	 * Order: phase 0 = shared BL stubs (x30 dead), hot libraries first; phase 1 = per-site stubs, hot first, then
-	 * the densest neighbourhoods first (so a dense image like WebCore gets the holes around it before its
-	 * neighbours, which can reach holes farther away).
+	 * Order: inline pass (pure PAC/AUT NOPs first, then adjacent unentered dead checks); phase 0 = shared BL stubs
+	 * (x30 dead), hot libraries first; phase 1 = per-site stubs, hot first, then the densest neighbourhoods first.
 	 */
     uint8_t *done = calloc(nsites, 1);
+    for (int allow_chk = 0; allow_chk < 2; allow_chk++) {
+        for (int hot = 1; hot >= 0; hot--) {
+            for (size_t i = 0; i < nsites; i++) {
+                if (done[i] || sites[i].hot != hot)
+                    continue;
+                if (place_inline_site(&sites[i], allow_chk != 0)) {
+                    done[i] = 1;
+                    by_inline++;
+                    if (sites[i].hot) {
+                        hot_sites++;
+                        hot_ok++;
+                    }
+                    lr_dead += sites[i].lr_dead;
+                }
+            }
+        }
+    }
     size_t *ord = malloc(nsites * sizeof(size_t));
     double *dens = calloc(nsites, sizeof(double));
     {
         int64_t *cnt = calloc((size_t)nbins + 1, sizeof(int64_t));
         for (size_t i = 0; i < nsites; i++)
-            if (!sites[i].lr_dead && sites[i].va >= bin_base) {
+            if (!done[i] && !sites[i].lr_dead && sites[i].va >= bin_base) {
                 int64_t b = (int64_t)((sites[i].va - bin_base) >> BIN_SHIFT);
                 if (b < nbins)
                     cnt[b + 1]++;
@@ -2329,15 +2561,15 @@ int a64x_cmd_plan2(int argc, char **argv)
             }
         }
     }
-    uint64_t placed = by_shared + by_single + by_pieces + by_hop;
+    uint64_t placed = by_inline + by_shared + by_single + by_pieces + by_hop;
     if (fp_sites)
         printf("FP stubs (V temporaries): %llu sites; Q spills at %llu sites without V liveness, %llu with it; mean "
                "stub %.1f -> %.1f words\n",
                (unsigned long long)fp_sites, (unsigned long long)fp_vspill_before, (unsigned long long)fp_vspill_after,
                (double)fp_words_before / fp_sites, (double)fp_words_after / fp_sites);
-    printf("sites %zu: placed %" PRIu64 " (%.2f%%): shared BL %" PRIu64 ", one hole %" PRIu64 ", pieces %" PRIu64
-           " (mean %.2f holes), veneer %" PRIu64 "; trap %" PRIu64 "\n",
-           nsites, placed, 100.0 * placed / nsites, by_shared, by_single, by_pieces,
+    printf("sites %zu: placed %" PRIu64 " (%.2f%%): inline %" PRIu64 ", shared BL %" PRIu64 ", one hole %" PRIu64
+           ", pieces %" PRIu64 " (mean %.2f holes), veneer %" PRIu64 "; trap %" PRIu64 "\n",
+           nsites, placed, 100.0 * placed / nsites, by_inline, by_shared, by_single, by_pieces,
            stat_pieces_sites ? (double)stat_pieces_total / stat_pieces_sites : 0.0, by_hop, failed);
     printf("hot libraries: %" PRIu64 " / %" PRIu64 " placed; x30 dead at %" PRIu64 " sites; shared copies %" PRIu64
            " (%" PRIu64 " words, %" PRIu64 " stubs / %" PRIu64 " words in %zu islands)\n",
@@ -2372,14 +2604,113 @@ int a64x_cmd_plan2(int argc, char **argv)
     }
 
     /* verification: simulate the kernel transform; follow every translated site */
-    uint64_t ok = 0, bad = 0, changed = 0, pages = 0, vcls[A64X_NCLASSES] = {0};
+    uint64_t ok = 0, ok_inline = 0, bad = 0, changed = 0, pages = 0, vcls[A64X_NCLASSES] = {0};
     static uint8_t seen[1u << 29];
+    uint8_t *ver_inlined[512] = {0};
+    for (int f = 0; f < 512; f++)
+        if (fb[f])
+            ver_inlined[f] = calloc(fsz[f] / 32 + 1, 1);
+    for (int q = 0; q < nfm; q++) {
+        if (!(fm[q].prot & 4))
+            continue;
+        int f = fm[q].file;
+        uint64_t n = fm[q].size / 4, base = fm[q].addr, x0 = fm[q].off / 4;
+        for (uint64_t k = 0; k < n;) {
+            uint64_t va = base + 4 * k;
+            bool fnd;
+            uint32_t nw_w = patch_at(va, &fnd);
+            if (!fnd || !BITV(codebits[f], x0 + k) || !a64x_inline_is_start(nw_w)) {
+                k++;
+                continue;
+            }
+            uint32_t ow0 = u32(fb[f], 4 * (x0 + k));
+            enum a64x_class c0 = a64x_classify(ow0);
+            if (!a64x_class_is_lse(c0) && !BITV(chk_head[f], x0 + k) && !a64x_is_pac_nop(ow0)) {
+                k++;
+                continue;
+            }
+            uint64_t p = k;
+            uint32_t lse_word = 0;
+            enum a64x_class lse_cls = A64X_OK;
+            bool seen_lse = false, seen_ldxr = false;
+            while (p < n && p - k < A64X_STUB_MAX) {
+                uint64_t xp = x0 + p, pva = base + 4 * p;
+                if (p > k && BITV(refbits[f], xp))
+                    break;
+                if (!BITV(codebits[f], xp))
+                    break;
+                bool pf;
+                uint32_t pw = patch_at(pva, &pf);
+                if (!pf)
+                    break;
+                if (p > k && seen_ldxr && a64x_inline_is_start(pw))
+                    break;
+                uint32_t ow = u32(fb[f], 4 * xp);
+                if (BITV(chk_head[f], xp)) {
+                    uint32_t clen = dead_check_len(ow);
+                    if (p + clen > n)
+                        break;
+                    bool ok_c = true, saw = seen_ldxr;
+                    for (uint32_t j = 0; j < clen && ok_c; j++) {
+                        bool jf;
+                        uint32_t jw = patch_at(base + 4 * (p + j), &jf);
+                        if (!jf || !BITV(codebits[f], xp + j))
+                            ok_c = false;
+                        if (j > 0 && BITV(refbits[f], xp + j))
+                            ok_c = false;
+                        if (p + j > k && saw && a64x_inline_is_start(jw))
+                            ok_c = false;
+                        saw |= a64x_inline_is_ldxr(jw);
+                    }
+                    if (!ok_c)
+                        break;
+                    seen_ldxr = saw;
+                    p += clen;
+                    continue;
+                }
+                if (BITV(chk_body[f], xp))
+                    break;
+                enum a64x_class oc = a64x_classify(ow);
+                if (a64x_class_is_lse(oc)) {
+                    if (seen_lse)
+                        break;
+                    seen_lse = true;
+                    lse_word = ow;
+                    lse_cls = oc;
+                    seen_ldxr |= a64x_inline_is_ldxr(pw);
+                    p++;
+                    continue;
+                }
+                if (a64x_is_pac_nop(ow)) {
+                    seen_ldxr |= a64x_inline_is_ldxr(pw);
+                    p++;
+                    continue;
+                }
+                break;
+            }
+            uint64_t win_lo = base + 4 * k, win_hi = base + 4 * p;
+            if (!seen_lse || !a64x_inline_follow(win_lo, win_hi, plan_word, NULL) ||
+                !a64x_inline_ordered(lse_word, win_lo, win_hi, plan_word, NULL)) {
+                k++;
+                continue;
+            }
+            for (uint64_t qk = k; qk < p; qk++) {
+                uint64_t xq = x0 + qk;
+                ver_inlined[f][xq >> 3] |= (uint8_t)(1u << (xq & 7));
+            }
+            vcls[lse_cls]++;
+            ok++;
+            ok_inline++;
+            k = p;
+        }
+    }
     FILE *d = dump ? fopen(dump, "w") : NULL;
     for (int q = 0; q < nfm; q++) {
         if (!(fm[q].prot & 4))
             continue;
-        const uint8_t *t = fb[fm[q].file] + fm[q].off;
-        uint64_t n = fm[q].size / 4, base = fm[q].addr;
+        int f = fm[q].file;
+        const uint8_t *t = fb[f] + fm[q].off;
+        uint64_t n = fm[q].size / 4, base = fm[q].addr, x0 = fm[q].off / 4;
         for (uint64_t pg = 0; pg < n; pg += 1024) {
             uint32_t in[1024], out[1024];
             uint32_t nw = pg + 1024 <= n ? 1024 : (uint32_t)(n - pg);
@@ -2389,9 +2720,9 @@ int a64x_cmd_plan2(int argc, char **argv)
             a64x_translate_page(in, out, nw, va, &plan_code_map, NULL, 0, NULL);
             a64x_dead_checks(in, out, nw, va, &plan_code_map, NULL, NULL);
             for (uint32_t x = 0; x < nw; x++) {
-                bool f;
-                uint32_t w = patch_at(va + 4 * x, &f);
-                if (f)
+                bool fnd;
+                uint32_t w = patch_at(va + 4 * x, &fnd);
+                if (fnd)
                     out[x] = w;
             }
             pages++;
@@ -2404,6 +2735,8 @@ int a64x_cmd_plan2(int argc, char **argv)
                     seen[out[x] >> 3] |= 1 << (out[x] & 7);
                     fprintf(d, "%08x\n", out[x]);
                 }
+                if (BITV(ver_inlined[f], x0 + pg + x))
+                    continue;
                 enum a64x_class c = a64x_classify(in[x]);
                 if (c != A64X_PAC_LDRA && is_stub_class(c, in[x]) && out[x] != in[x]) {
                     vcls[c]++;
@@ -2434,11 +2767,14 @@ int a64x_cmd_plan2(int argc, char **argv)
             }
         }
     }
+    for (int f = 0; f < 512; f++)
+        free(ver_inlined[f]);
     if (d)
         fclose(d);
     printf("verify: %" PRIu64 " pages, %" PRIu64
-           " code words changed; stub sites with every path reaching their return %" PRIu64 ", broken %" PRIu64 " (",
-           pages, changed, ok, bad);
+           " code words changed; stub sites with every path reaching their return %" PRIu64 " (%" PRIu64
+           " inline), broken %" PRIu64 " (",
+           pages, changed, ok, ok_inline, bad);
     for (int c = 1; c < A64X_NCLASSES; c++)
         if (vcls[c])
             printf(" %s %" PRIu64, a64x_class_name(c), vcls[c]);

@@ -59,6 +59,20 @@ TEST(LseStubs, ACorruptedStubIsCaught)
     });
 }
 
+TEST(LseInline, SystematicEncodingsMatchTheInstruction)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        EXPECT_EQ(0, runLse({"--inline-gen", "6"}));
+    });
+}
+
+TEST(LseInline, RandomEncodingsMatchTheInstruction)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        EXPECT_EQ(0, runLse({"--inline-random", "3000", "4"}));
+    });
+}
+
 constexpr uint64_t kSite = 0x100000, kLaid = 0x200000;
 constexpr uint32_t kX16X17 = (1u << 16) | (1u << 17), kDmbIsh = 0xD5033BBF;
 
@@ -264,6 +278,51 @@ TEST(LseStubs, SpillTelemetryAndSbAndRdmNullOut)
     EXPECT_EQ(sb[2], 0xD65F03C0u);
     const int rdm_n = a64x_stub_v(0x6E408400u, kSite, kLaid, 0, 0, false, nullptr, 0);
     EXPECT_GT(rdm_n, 0);
+}
+
+TEST(LseInline, RejectsSpillsAndNonLseAndMatchesStubBody)
+{
+    constexpr uint32_t kManyDead = (1u << 14) | (1u << 15) | (1u << 16) | (1u << 17) | (1u << 20) | (1u << 21);
+    uint32_t buf[A64X_STUB_MAX];
+    EXPECT_EQ(a64x_inline_lse(0xF8360109u, 0, buf, A64X_STUB_MAX), -1);  // needs scratch -> refuses spill
+    EXPECT_EQ(a64x_inline_lse(0xD503201Fu, kManyDead, buf, A64X_STUB_MAX), -1);
+    EXPECT_EQ(a64x_inline_lse(0x8B020020u, kManyDead, buf, A64X_STUB_MAX), -1);
+    EXPECT_EQ(a64x_inline_lse(0x48217D56u, kManyDead, buf, A64X_STUB_MAX), -1);  // odd CASP pair
+
+    // Exact inline sizes for common forms
+    EXPECT_EQ(a64x_inline_lse(0xF8BF8121u, kManyDead, nullptr, 0), 3);  // swpa xzr, x1, [x9]
+    EXPECT_EQ(a64x_inline_lse(0xF8360109u, kManyDead, nullptr, 0), 4);  // ldadd x22, x9, [x8]
+    EXPECT_EQ(a64x_inline_lse(0xF8E90118u, kManyDead, nullptr, 0), 5);  // ldaddal x9, x24, [x8]
+    EXPECT_EQ(a64x_inline_lse(0x38288008u, kManyDead, nullptr, 0), 4);  // swpb w8, w8, [x0] (aliasing)
+
+    for (uint32_t insn : lseForms()) {
+        const enum a64x_class cls = a64x_classify(insn);
+        const bool cas = cls == A64X_LSE_CAS || cls == A64X_LSE_CASP;
+        const bool both = cas ? ((insn >> 22) & 1) && ((insn >> 15) & 1) : ((insn >> 22) & 3) == 3;
+        const int n = a64x_inline_lse(insn, kManyDead, buf, A64X_STUB_MAX);
+        ASSERT_GT(n, 0) << std::hex << insn;
+        ASSERT_LE(n, A64X_STUB_MAX) << std::hex << insn;
+        EXPECT_FALSE(a64x_stub_spills(buf, n)) << std::hex << insn;
+        EXPECT_EQ(a64x_inline_lse(insn, kManyDead, nullptr, 0), n);
+
+        const std::vector<uint32_t> st = stubOf(insn, kManyDead);
+        ASSERT_FALSE(st.empty()) << std::hex << insn;
+        if (!cas) {
+            ASSERT_EQ(static_cast<size_t>(n) + 1u, st.size()) << std::hex << insn;
+            EXPECT_EQ(std::vector<uint32_t>(buf, buf + n), std::vector<uint32_t>(st.begin(), st.end() - 1))
+                << std::hex << insn;
+        } else {
+            // Inline CAS/CASP drops the trailing return branch and turns the mid-stub return branch into `b end`.
+            ASSERT_EQ(static_cast<size_t>(n) + 1u, st.size()) << std::hex << insn;
+            int dmb_count = 0;
+            for (int i = 0; i < n; i++) {
+                EXPECT_FALSE(a64x_class_is_baseline(a64x_classify(buf[i]))) << std::hex << insn;
+                EXPECT_NE(buf[i], 0xD65F03C0u) << std::hex << insn;
+                dmb_count += buf[i] == kDmbIsh;
+            }
+            EXPECT_EQ(dmb_count, both ? 1 : 0) << std::hex << insn;
+        }
+    }
 }
 
 // Every sampled form of the class has a stub that matches the instruction; for these classes the classifier is exact

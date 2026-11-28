@@ -901,8 +901,8 @@ static inline void emit_ret(struct emit *e, bool shared, uint64_t ret_pc)
     put(e, shared ? RET : enc_b(here(e), ret_pc));
 }
 
-static int stub_ldop_swp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead, bool shared, uint32_t *out,
-                         int max)
+static int stub_ldop_swp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead, bool shared, bool inlined,
+                         uint32_t *out, int max)
 {
     uint32_t size = BITS(w, 31, 30), rs = BITS(w, 20, 16), rn = BITS(w, 9, 5), rt = BITS(w, 4, 0);
     bool x = size == 3, acq = BIT(w, 23), rel = BIT(w, 22);
@@ -918,6 +918,9 @@ static int stub_ldop_swp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t
     uint32_t avoid = XMASK(rs) | XMASK(rn) | XMASK(rt) | XMASK(18) | XMASK(29) | XMASK(30);
     uint32_t sc[8], spill, adr;
     if (pick_regs(dead, avoid, need, rn == 31, sc, &adr, &spill) < 0) {
+        return -1;
+    }
+    if (inlined && spill) {
         return -1;
     }
     int k = 0;
@@ -978,18 +981,24 @@ static int stub_ldop_swp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t
     if (!direct && rt != 31) {
         put(&e, enc_mov(x, rt, old)); /* B/H: LDXRB/H already zero-extended */
     }
-    emit_spill(&e, frame_regs, false);
-    emit_ret(&e, shared, ret_pc);
+    if (!inlined) {
+        emit_spill(&e, frame_regs, false);
+        emit_ret(&e, shared, ret_pc);
+    }
     return e.n;
 }
 
-static int stub_cas(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead, bool shared, uint32_t *out, int max)
+static int stub_cas(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead, bool shared, bool inlined,
+                    uint32_t *out, int max)
 {
     uint32_t size = BITS(w, 31, 30), rs = BITS(w, 20, 16), rn = BITS(w, 9, 5), rt = BITS(w, 4, 0);
     bool x = size == 3, acq = BIT(w, 22), rel = BIT(w, 15);
     uint32_t avoid = XMASK(rs) | XMASK(rn) | XMASK(rt) | XMASK(18) | XMASK(29) | XMASK(30);
     uint32_t sc[4], spill, adr;
     if (pick_regs(dead, avoid, 2, rn == 31, sc, &adr, &spill) < 0) {
+        return -1;
+    }
+    if (inlined && spill) {
         return -1;
     }
     uint32_t old = sc[0], tmp = sc[1];
@@ -1012,22 +1021,36 @@ static int stub_cas(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead
     if (!x && rs != 31) {
         put(&e, enc_mov(false, rs, old)); /* zero-extend upper bits of Xrs */
     }
-    emit_spill(&e, frame_regs, false);
-    emit_ret(&e, shared, ret_pc);
+    int done_br = -1;
+    if (inlined) {
+        done_br = e.n;
+        put(&e, 0);
+    } else {
+        emit_spill(&e, frame_regs, false);
+        emit_ret(&e, shared, ret_pc);
+    }
     uint64_t fail = here(&e);
-    if (fail_br < max) {
+    if (out && fail_br < max) {
         out[fail_br] = enc_cbnz(x, tmp, (int64_t)(fail - (stub_pc + 4 * (uint64_t)fail_br)));
     }
     put(&e, CLREX);
     if (rs != 31) {
         put(&e, enc_mov(x, rs, old));
     }
-    emit_spill(&e, frame_regs, false);
-    emit_ret(&e, shared, ret_pc);
+    if (inlined) {
+        uint64_t end = here(&e);
+        if (out && done_br >= 0 && done_br < max) {
+            out[done_br] = enc_b(stub_pc + 4 * (uint64_t)done_br, end);
+        }
+    } else {
+        emit_spill(&e, frame_regs, false);
+        emit_ret(&e, shared, ret_pc);
+    }
     return e.n;
 }
 
-static int stub_casp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead, bool shared, uint32_t *out, int max)
+static int stub_casp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead, bool shared, bool inlined,
+                     uint32_t *out, int max)
 {
     uint32_t rs = BITS(w, 20, 16), rn = BITS(w, 9, 5), rt = BITS(w, 4, 0);
     bool x = BIT(w, 30), acq = BIT(w, 22), rel = BIT(w, 15);
@@ -1038,6 +1061,9 @@ static int stub_casp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
         XMASK(rs) | XMASK(rs + 1) | XMASK(rn) | XMASK(rt) | XMASK(rt + 1) | XMASK(18) | XMASK(29) | XMASK(30);
     uint32_t sc[4], spill, adr;
     if (pick_regs(dead, avoid, 3, rn == 31, sc, &adr, &spill) < 0) {
+        return -1;
+    }
+    if (inlined && spill) {
         return -1;
     }
     uint32_t o1 = sc[0], o2 = sc[1], t1 = sc[2];
@@ -1061,13 +1087,19 @@ static int stub_casp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
         put(&e, enc_mov(false, rs, o1));
         put(&e, enc_mov(false, rs + 1, o2));
     }
-    emit_spill(&e, frame_regs, false);
-    emit_ret(&e, shared, ret_pc);
+    int done_br = -1;
+    if (inlined) {
+        done_br = e.n;
+        put(&e, 0);
+    } else {
+        emit_spill(&e, frame_regs, false);
+        emit_ret(&e, shared, ret_pc);
+    }
     uint64_t fail = here(&e);
-    if (fail_br1 < max) {
+    if (out && fail_br1 < max) {
         out[fail_br1] = enc_cbnz(x, t1, (int64_t)(fail - (stub_pc + 4 * (uint64_t)fail_br1)));
     }
-    if (fail_br2 < max) {
+    if (out && fail_br2 < max) {
         out[fail_br2] = enc_cbnz(x, t1, (int64_t)(fail - (stub_pc + 4 * (uint64_t)fail_br2)));
     }
     /* store back: the pair read is only atomic if a store succeeds */
@@ -1075,8 +1107,15 @@ static int stub_casp(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
     put(&e, enc_cbnz(false, t1, (int64_t)(loop - here(&e))));
     put(&e, enc_mov(x, rs, o1));
     put(&e, enc_mov(x, rs + 1, o2));
-    emit_spill(&e, frame_regs, false);
-    emit_ret(&e, shared, ret_pc);
+    if (inlined) {
+        uint64_t end = here(&e);
+        if (out && done_br >= 0 && done_br < max) {
+            out[done_br] = enc_b(stub_pc + 4 * (uint64_t)done_br, end);
+        }
+    } else {
+        emit_spill(&e, frame_regs, false);
+        emit_ret(&e, shared, ret_pc);
+    }
     return e.n;
 }
 
@@ -1432,11 +1471,11 @@ int a64x_stub_v(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, u
     switch (a64x_classify(w)) {
     case A64X_LSE_LDOP:
     case A64X_LSE_SWP:
-        return stub_ldop_swp(w, stub_pc, ret_pc, dead, shared, out, max);
+        return stub_ldop_swp(w, stub_pc, ret_pc, dead, shared, false, out, max);
     case A64X_LSE_CAS:
-        return stub_cas(w, stub_pc, ret_pc, dead, shared, out, max);
+        return stub_cas(w, stub_pc, ret_pc, dead, shared, false, out, max);
     case A64X_LSE_CASP:
-        return stub_casp(w, stub_pc, ret_pc, dead, shared, out, max);
+        return stub_casp(w, stub_pc, ret_pc, dead, shared, false, out, max);
     case A64X_PAC_LDRA: {
         uint32_t one;
         if (a64x_rewrite1(w, &one)) {
@@ -1459,6 +1498,21 @@ int a64x_stub_v(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, u
         emit_ret(&e, shared, ret_pc);
         return e.n;
     }
+    default:
+        return -1;
+    }
+}
+
+int a64x_inline_lse(uint32_t w, uint32_t dead, uint32_t *out, int max)
+{
+    switch (a64x_classify(w)) {
+    case A64X_LSE_LDOP:
+    case A64X_LSE_SWP:
+        return stub_ldop_swp(w, 0, 0, dead, false, true, out, max);
+    case A64X_LSE_CAS:
+        return stub_cas(w, 0, 0, dead, false, true, out, max);
+    case A64X_LSE_CASP:
+        return stub_casp(w, 0, 0, dead, false, true, out, max);
     default:
         return -1;
     }

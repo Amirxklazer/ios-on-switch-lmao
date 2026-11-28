@@ -39,6 +39,22 @@ int a64x_stub_split(const uint32_t *st, int n, uint64_t laid, const uint64_t *ad
 bool a64x_stub_ordered(uint32_t was, uint64_t site, uint32_t now,
                        bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w), const void *ctx);
 
+/*
+ * Inline LL/SC window verification ([win_lo, win_hi)):
+ *  - a64x_inline_is_ldxr: LDXR{B,H,}/LDAXR{B,H,}/LDXP/LDAXP
+ *  - a64x_inline_is_start: a64x_inline_is_ldxr or MRS Xt, NZCV (every inline LL/SC opens with one and emits none after
+ *    its load-exclusive, delimiting back-to-back inline windows unambiguously)
+ *  - a64x_inline_follow: every path from win_lo stays inside [win_lo, win_hi), executes a load- and store-exclusive
+ *    with no A12-baseline/register-branch/BL words, and reaches win_hi
+ *  - a64x_inline_ordered: acquire+release ordering along the inline success path to win_hi
+ */
+bool a64x_inline_is_ldxr(uint32_t w);
+bool a64x_inline_is_start(uint32_t w);
+bool a64x_inline_follow(uint64_t win_lo, uint64_t win_hi, bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w),
+                        const void *ctx);
+bool a64x_inline_ordered(uint32_t was, uint64_t win_lo, uint64_t win_hi,
+                         bool (*word_at)(const void *ctx, uint64_t at, uint32_t *w), const void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

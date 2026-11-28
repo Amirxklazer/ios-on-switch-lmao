@@ -135,6 +135,11 @@ int a64x_stub(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, uin
 /* same, with SIMD&FP registers dead at the site and shared (RET vs B site_pc+4) exit selection */
 int a64x_stub_v(uint32_t w, uint64_t site_pc, uint64_t stub_pc, uint32_t dead, uint32_t vdead, bool shared,
                 uint32_t *out, int max);
+/*
+ * Position-independent inline ARMv8.0 LL/SC sequence for an LSE atomic w (zero stack spills, falls through after the
+ * last word). Returns the word count, or -1 if w is not a valid LSE atomic or needs a spill.
+ */
+int a64x_inline_lse(uint32_t w, uint32_t dead, uint32_t *out, int max);
 #define A64X_STUB_MAX 64
 
 static inline bool a64x_stub_spills(const uint32_t *st, int n)
@@ -143,9 +148,10 @@ static inline bool a64x_stub_spills(const uint32_t *st, int n)
         return false;
     }
     uint32_t w = st[0];
-    return (w & 0xFFE003E0u) == 0xA9A003E0u || (w & 0xFFF00FE0u) == 0xF8100FE0u ||
-           (w & 0xFFE003E0u) == 0xADA003E0u || (w & 0xFFF00FE0u) == 0x3C900FE0u;
+    return (w & 0xFFE003E0u) == 0xA9A003E0u || (w & 0xFFF00FE0u) == 0xF8100FE0u || (w & 0xFFE003E0u) == 0xADA003E0u ||
+           (w & 0xFFF00FE0u) == 0x3C900FE0u;
 }
+
 /* B from -> to, or 0 if out of range. */
 uint32_t a64x_branch(uint64_t from, uint64_t to);
 
@@ -176,6 +182,18 @@ bool a64x_rewrite1_kernel(uint32_t w, uint32_t *out);
 static inline bool a64x_class_is_pac(enum a64x_class c)
 {
     return c >= A64X_PAC_BR && c <= A64X_PAC_LDRA;
+}
+
+static inline bool a64x_class_is_lse(enum a64x_class c)
+{
+    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP;
+}
+
+/* PAC/AUT/XPAC instructions that are identity NOPs in arm64e (excludes plain NOP and non-NOP PAC ops). */
+static inline bool a64x_is_pac_nop(uint32_t w)
+{
+    enum a64x_class c = a64x_classify(w);
+    return c == A64X_PAC_DP || c == A64X_PAC_XPAC || a64x_is_pac_hint(w);
 }
 
 struct a64x_stub_region {
