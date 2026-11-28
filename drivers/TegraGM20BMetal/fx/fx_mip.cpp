@@ -355,7 +355,8 @@ void emitGenerate(Push &p, const MipChain &c, uint64_t chainVa, const Pitch *lev
     }
     for (uint32_t l = firstLevel; l < lastLevel; l++) {
         const MipLevel &s = c.level[l], &d = c.level[l + 1];
-        p.m(TWOD_WAIT_FOR_IDLE, 0, kSubc2D);  // level l's writes are done before level l + 1 reads them
+        if (level0 || l > firstLevel)
+            p.m(TWOD_WAIT_FOR_IDLE, 0, kSubc2D);  // level l's writes are done before level l + 1 reads them
         surface(p, TWOD_SET_DST_FORMAT, fmt2d, true, d.yLog2, 0, d.width, d.height, chainVa + d.offset);
         surface(p, TWOD_SET_SRC_FORMAT, fmt2d, true, s.yLog2, 0, s.width, s.height, chainVa + s.offset);
         const uint64_t du = ratio(s.width, d.width), dv = ratio(s.height, d.height);
@@ -397,7 +398,8 @@ void emitPointGenerate(Push &p, const MipChain &c, uint64_t chainVa, uint32_t fm
     begin(p);
     for (uint32_t l = firstLevel; l < lastLevel; l++) {
         const MipLevel &s = c.level[l], &d = c.level[l + 1];
-        p.m(TWOD_WAIT_FOR_IDLE, 0, kSubc2D);  // level l's writes are done before level l + 1 reads them
+        if (l > firstLevel)
+            p.m(TWOD_WAIT_FOR_IDLE, 0, kSubc2D);  // level l's writes are done before level l + 1 reads them
         surface(p, TWOD_SET_DST_FORMAT, fmt2d, true, d.yLog2, 0, d.width, d.height, chainVa + d.offset);
         surface(p, TWOD_SET_SRC_FORMAT, fmt2d, true, s.yLog2, 0, s.width, s.height, chainVa + s.offset);
         uint64_t du, dv, sx, sy;

@@ -9,6 +9,7 @@
 #include "native_plane.h"
 #include "surface_refusal.h"
 #include "texture_shape.h"
+#include "xr_pools.h"
 #include "ycbcr.h"
 #include "zeta.h"
 #include <mach/vm_page_size.h>
@@ -304,7 +305,7 @@ const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane,
     }
     if (!t->_gm20bOk)
         return unmadeSurfaceTexture(d, s, plane);
-    if (t->_raw.converted())
+    if (t->_raw.converted() || t->_raw.standIn || t->_raw.sampled || gm20b::xrPlanesPooled(t->_raw))
         surfaceConverted(t->_surfaceWrites, true);
     if (writesTexture(d))
         declareGpuWrites(t);

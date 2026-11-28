@@ -70,6 +70,9 @@ def program_name(mode: str, extended: bool, unbounded: bool) -> str | None:
     return name if name in PROGRAMS else None
 
 
+NOOP_ZERO_SOURCE_EXCLUDED = frozenset({'dlc', 'dlc.u', 'sds', 'adc.f16'})
+
+
 def record(prog: Program) -> dict:
     """Give the program as packfile.iterated_bytes lays out a PackIteratedBlend."""
     source, dest = (prog.alpha[1], prog.alpha[2]) if prog.alpha[0] == 'ff' else ('ONE', 'ZERO')
@@ -80,6 +83,7 @@ def record(prog: Program) -> dict:
         'constants': dict(prog.consts),
         'alpha_source': OGL[source],
         'alpha_dest': OGL[dest],
+        'noop_zero_source': prog.name not in NOOP_ZERO_SOURCE_EXCLUDED and not prog.name.endswith('.x'),
     }
 
 

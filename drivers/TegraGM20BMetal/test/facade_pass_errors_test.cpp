@@ -391,12 +391,12 @@ std::vector<std::pair<std::string, MTLPixelFormat>> a1bgr5States(uint32_t sample
 {
     const auto view = MTLPixelFormat(gm20b::formatStoreView(gm20b::kA1Bgr5Unorm));
     std::vector<std::pair<std::string, MTLPixelFormat>> states = {
-        {gm20b::formatLoadState(gm20b::kA1Bgr5Unorm), MTLPixelFormatRGBA32Float},
+        {gm20b::formatLoadState(gm20b::kA1Bgr5Unorm), MTLPixelFormatRGBA16Float},
         {gm20b::formatStoreState(gm20b::kA1Bgr5Unorm), view}};
     if (samples > 1) {
-        states.push_back({gm20b::formatLoadState(gm20b::kA1Bgr5Unorm, samples), MTLPixelFormatRGBA32Float});
+        states.push_back({gm20b::formatLoadState(gm20b::kA1Bgr5Unorm, samples), MTLPixelFormatRGBA16Float});
         states.push_back({gm20b::formatStoreState(gm20b::kA1Bgr5Unorm, samples), view});
-        states.push_back({gm20b::resolveState(125, samples), MTLPixelFormatRGBA32Float});
+        states.push_back({gm20b::resolveState(115, samples), MTLPixelFormatRGBA16Float});
     }
     return states;
 }
@@ -432,10 +432,10 @@ void anRgb9e5ResolveIsItsOwnStates()
 {
     const auto view = MTLPixelFormat(gm20b::formatStoreView(gm20b::kRgb9e5Float));
     id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "",
-                                          {{gm20b::formatLoadState(gm20b::kRgb9e5Float, 2), MTLPixelFormatRGBA32Float},
+                                          {{gm20b::formatLoadState(gm20b::kRgb9e5Float, 2), MTLPixelFormatRGBA16Float},
                                            {gm20b::formatStoreState(gm20b::kRgb9e5Float, 2), view},
-                                           {gm20b::formatResolveState(gm20b::kRgb9e5Float), MTLPixelFormatRGBA32Float},
-                                           {gm20b::formatLoadState(gm20b::kRgb9e5Float), MTLPixelFormatRGBA32Float},
+                                           {gm20b::formatResolveState(gm20b::kRgb9e5Float), MTLPixelFormatRGBA16Float},
+                                           {gm20b::formatLoadState(gm20b::kRgb9e5Float), MTLPixelFormatRGBA16Float},
                                            {gm20b::formatStoreState(gm20b::kRgb9e5Float), view}}));
     ASSERT_TRUE(device != nil);
     id<MTLTexture> two = texture(device, MTLPixelFormatRGB9E5Float, 2);

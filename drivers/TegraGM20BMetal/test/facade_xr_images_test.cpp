@@ -465,7 +465,100 @@ void writtenOverATiledSurfaceIsHeldInItsLayout()
         CFRelease(s);
 }
 
+// Cross-CB persistence of shadow pools (fresh_) and XR stand-ins (standInFresh_): an unchanged IOSurface texture
+// skips pool fills and stand-in conversion passes in subsequent command buffers, and refreshes again after a CPU or
+// GPU write invalidates it.
+void shadowAndStandInFreshnessPersistsAcrossCommandBuffers()
+{
+    RenderCompiler compiler;
+    compiler.shapes = samplesTextureZeroInPairs;
+    id<MTLDevice> device = nil;
+    id<MTLLibrary> library = served(compiler, "xr-persist",
+                                    writePack(packKey(MTLPixelFormatRGBA16Float), {}, {}, true, "",
+                                              {{"raw.xr.xr_two_planes_frag", MTLPixelFormatRGBA16Float},
+                                               {"raw.xr.xr_planes_merge_frag", MTLPixelFormatRG32Uint},
+                                               {"raw.xr.xr_planes_split_frag", MTLPixelFormatR32Uint},
+                                               {gm20b::xrConversionOf(552), MTLPixelFormatRGBA16Float}}),
+                                    device);
+    ASSERT_TRUE(library != nil);
+    id<MTLRenderPipelineState> state =
+        [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatBGRA8Unorm) error:nil];
+    ASSERT_TRUE(state != nil && ((SwitchMetalPipeline *)state)->_raw);
+    id<MTLTexture> pooled = twoPlaneTexture(device, 16);
+    ASSERT_TRUE(pooled != nil && ((SwitchMetalTexture *)pooled)->_gm20bOk);
+    const gm20b::Texture &px = ((SwitchMetalTexture *)pooled)->_raw;
+    ASSERT_TRUE(px.xrPlanes && px.luma->sampled && px.chroma->sampled);
+
+    IOSurfaceRef xrSurface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+        (id)kIOSurfaceWidth : @64,
+        (id)kIOSurfaceHeight : @64,
+        (id)kIOSurfaceBytesPerElement : @8,
+        (id)kIOSurfacePixelFormat : @(uint32_t('bg1a'))
+    });
+    ASSERT_TRUE(xrSurface);
+    id<MTLTexture> xrTex = [device newTextureWithDescriptor:rendered(552, 64) iosurface:xrSurface plane:0];
+    ASSERT_TRUE(xrTex != nil && ((SwitchMetalTexture *)xrTex)->_gm20bOk);
+    const gm20b::Texture *standIn = ((SwitchMetalTexture *)xrTex)->_raw.standIn;
+    ASSERT_NE(standIn, nullptr);
+
+    id<MTLTexture> colour = attachmentTexture(device, MTLPixelFormatBGRA8Unorm, 64, 64);
+    ASSERT_TRUE(colour != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    gm20b::RenderVariant pairs;
+    pairs.xrSlots = 1;
+
+    const auto sampleInCb = [&](id<MTLTexture> tex, bool wantPairs) -> std::vector<Event> {
+        const size_t first = kernel_model::model.jobs.size();
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+        p.colorAttachments[0].texture = colour;
+        p.colorAttachments[0].loadAction = MTLLoadActionClear;
+        p.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+        [e setRenderPipelineState:state];
+        [e setFragmentTexture:tex atIndex:0];
+        if (wantPairs) {
+            gm20b::Variant<gm20b::Pipeline> *variant = variantOf(state, pairs);
+            EXPECT_TRUE(variant && ready(*variant));
+        }
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        expectRaw(device, cb);
+        return events(first);
+    };
+    const auto poolFills = [&](const std::vector<Event> &ev) {
+        size_t n = 0;
+        for (const Event &e : ev)
+            if (e.copy && (e.address == px.luma->sampled->va || e.address == px.chroma->sampled->va))
+                n++;
+        return n;
+    };
+
+    EXPECT_EQ(poolFills(sampleInCb(pooled, true)), 2u);
+    EXPECT_EQ(poolFills(sampleInCb(pooled, true)), 0u);
+    uint32_t pixel = 0;
+    [pooled replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&pixel bytesPerRow:4];
+    EXPECT_EQ(poolFills(sampleInCb(pooled, true)), 2u);
+    EXPECT_EQ(poolFills(sampleInCb(pooled, true)), 0u);
+
+    EXPECT_NE(indexOf(sampleInCb(xrTex, false), false, standIn->va), SIZE_MAX);
+    EXPECT_EQ(indexOf(sampleInCb(xrTex, false), false, standIn->va), SIZE_MAX);
+    uint64_t xrPixel = 0;
+    [xrTex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&xrPixel bytesPerRow:8];
+    EXPECT_NE(indexOf(sampleInCb(xrTex, false), false, standIn->va), SIZE_MAX);
+    EXPECT_EQ(indexOf(sampleInCb(xrTex, false), false, standIn->va), SIZE_MAX);
+
+    CFRelease(xrSurface);
+}
+
 }  // namespace
+
+TEST(GM20BFacadeXrImages, ShadowAndStandInFreshnessPersistsAcrossCommandBuffers)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(shadowAndStandInFreshnessPersistsAcrossCommandBuffers);
+}
 
 TEST(GM20BFacadeXrImages, WrittenOverOnePlaneIsHeldInIt)
 {

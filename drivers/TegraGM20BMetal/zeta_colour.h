@@ -64,7 +64,7 @@ inline const char *stencilColourState(uint32_t format, uint32_t samples, Stencil
 // Whether the one-draw route writes zeta `z`
 template <typename Texture> bool zetaColourWrites(const Texture &z)
 {
-    return zetaColourFormat(z.format) && z.samples == 1 && !z.comptags;
+    return zetaColourFormat(z.format) && z.samples == 1;
 }
 
 // Zeta `z`'s memory as a colour target of `format`, rendered through a pool image

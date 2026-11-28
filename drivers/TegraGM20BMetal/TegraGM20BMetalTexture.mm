@@ -3,6 +3,7 @@
 #import "TegraGM20BMetalInternal.h"
 #import "TegraGM20BMetalFresh.h"
 #import "TegraGM20BMetalDecoded.h"
+#include "xr_pools.h"
 
 // Before the driver first renders into a surface texture: the kernel takes the surface's imports as only sampled until
 // then, so a CPU lock of a surface the GPU never writes invalidates nothing.
@@ -64,7 +65,7 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
         const gm20b::Texture::StorageRange storage = _raw.storageRange();
         gm20bHeapForget(_heap, storage.bytes ? storage.va : _raw.va);
     }
-    if (_gm20bOk && _surface && _raw.converted())
+    if (_gm20bOk && _surface && (_raw.converted() || _raw.standIn || _raw.sampled || gm20b::xrPlanesPooled(_raw)))
         surfaceConverted(_surfaceWrites, false);
     gm20bHeapForgetTexture(self);
     if (_gm20bOk)

@@ -174,6 +174,19 @@ enum class SwitchMetalShareable : uint8_t {
     uint64_t _imageNativeGeneration;
     uint64_t _imageWrites;  // and its surface's writes the seed does not show (surfaceWrites)
     bool _imageCurrent;
+    // Cross-CB freshness for sampled shadow pools (fresh_) and XR/sRGB stand-ins (standInFresh_),
+    // keyed on channel generation, IOSurface seed, surface/private write count, and native view generation.
+    uint64_t _ownerWriteGen;
+    uint64_t _shadowChannelGen;
+    uint32_t _shadowSeed;
+    uint64_t _shadowWrites;
+    uint64_t _shadowNativeGen;
+    bool _shadowCurrent;
+    uint64_t _standInChannelGen;
+    uint32_t _standInSeed;
+    uint64_t _standInWrites;
+    uint64_t _standInNativeGen;
+    bool _standInCurrent;
     SwitchMetalTexture *_parent;  // a view's
     // a view of part of its parent (newTextureViewWithPixelFormat:textureType:levels:slices:): those of the parent; the
     // view's type is its descriptor's

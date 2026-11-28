@@ -448,7 +448,7 @@ static const uint32_t vcm_clip[] = {0x3180d1e9, 0x1000cb99, 0x3100d1e9, 0x1000cb
 static const uint32_t vcm_scale[] = {
     0x3080a1a9, 0x3080af99, 0x0080af99, 0xb16891f1, 0x000009a6, 0x3100d1ee, 0x0000c986, 0x10009b86, 0x1000bb81,
 };
-static const uint32_t vcm_tail[] = {0x305811b1, 0x000d5f81, 0x305811b1, 0x128e6f81, 0x000091a9};
+static const uint32_t vcm_tail[] = {0x305811b1, 0x000d5f81, 0x128b7d81, 0x000091a9};
 
 #define VCM_GUARD       0x068e /* half 1.0e-4: QuartzCore's max(Da, e) */
 #define HALF_MINUS_HALF 0xb800

@@ -38,14 +38,6 @@ vertex Out resolve_vert(uint vid [[vertex_id]])
 
 typedef texture2d_ms<float, access::read> Samples;
 
-static float4 unorm8(Samples s, uint n, uint2 at)
-{
-    uint4 sum = uint4(n / 2);
-    for (uint k = 0; k < n; k++)
-        sum += uint4(s.read(at, k) * 255.0 + 0.5);
-    return float4(sum / n) * as_type<float>(0x3b808081u);  // 1 / 255
-}
-
 // The same with the sample count built in, in floats: an 8-bit unorm sample reads as the float nearest code / 255, so
 // rint(x * 255) is its code, the codes and half the count sum exactly, and dividing by a power of two and flooring is the
 // integer quotient. With the count from a buffer the loop runs to eight guarded fetches and each conversion to an integer
@@ -58,14 +50,39 @@ template <uint N> static float4 unorm8Of(Samples s, uint2 at)
     return floor(sum * (1.0 / N)) * as_type<float>(0x3b808081u);  // 1 / 255
 }
 
+static float4 unorm8(Samples s, uint n, uint2 at)
+{
+    if (n == 2)
+        return unorm8Of<2>(s, at);
+    if (n == 4)
+        return unorm8Of<4>(s, at);
+    uint4 sum = uint4(n >> 1);
+    for (uint k = 0; k < n; k++)
+        sum += uint4(s.read(at, k) * 255.0 + 0.5);
+    return float4(sum / n) * as_type<float>(0x3b808081u);  // 1 / 255
+}
+
 // An 8-bit snorm sample reads as the float nearest code / 127, so rint(x * 127) is its code; the codes and half the count
 // sum exactly, and the count is a power of two
-static float4 snorm8(Samples s, uint n, uint2 at)
+template <uint C> static float4 snorm8(Samples s, uint n, uint2 at)
 {
-    float4 sum = float4(n / 2);
+    const float inv127 = as_type<float>(0x3c010204u);  // 1 / 127
+    if (n == 2) {
+        const float4 sum = float4(1.0f) + rint(s.read(at, 0) * 127.0f) + rint(s.read(at, 1) * 127.0f);
+        const float4 out = floor(sum * 0.5f) * inv127;
+        return C == 1 ? float4(out.x, 0.0f, 0.0f, 1.0f) : C == 2 ? float4(out.xy, 0.0f, 1.0f) : out;
+    }
+    if (n == 4) {
+        const float4 sum = float4(2.0f) + rint(s.read(at, 0) * 127.0f) + rint(s.read(at, 1) * 127.0f) +
+                           rint(s.read(at, 2) * 127.0f) + rint(s.read(at, 3) * 127.0f);
+        const float4 out = floor(sum * 0.25f) * inv127;
+        return C == 1 ? float4(out.x, 0.0f, 0.0f, 1.0f) : C == 2 ? float4(out.xy, 0.0f, 1.0f) : out;
+    }
+    float4 sum = float4(n >> 1);
     for (uint k = 0; k < n; k++)
-        sum += rint(s.read(at, k) * 127.0);
-    return floor(sum / float(n)) * as_type<float>(0x3c010204u);  // 1 / 127
+        sum += rint(s.read(at, k) * 127.0f);
+    const float4 out = floor(sum / float(n)) * inv127;
+    return C == 1 ? float4(out.x, 0.0f, 0.0f, 1.0f) : C == 2 ? float4(out.xy, 0.0f, 1.0f) : out;
 }
 
 // The tables are read by name, so m2v keeps them as the program's own constants
@@ -75,29 +92,36 @@ static float4 srgb8Encoded(uint4 mean)
            as_type<float>(0x3b808081u);  // 1 / 255
 }
 
-static float4 srgb8(Samples s, uint n, uint2 at)
-{
-    uint4 sum = uint4(n / 2);
-    for (uint k = 0; k < n; k++) {
-        const uint4 code = uint4(s.read(at, k) * 255.0 + 0.5);
-        for (uint c = 0; c < 3; c++)
-            sum[c] += kSrgbLinear[code[c]];
-        sum.w += code.w;
-    }
-    return srgb8Encoded(sum / n);
-}
-
 // The same with the sample count built in, as unorm8Of: no guarded fetches past the count
 template <uint N> static float4 srgb8Of(Samples s, uint2 at)
 {
     uint4 sum = uint4(N / 2);
     for (uint k = 0; k < N; k++) {
         const uint4 code = uint4(rint(s.read(at, k) * 255.0));
-        for (uint c = 0; c < 3; c++)
-            sum[c] += kSrgbLinear[code[c]];
+        sum.x += kSrgbLinear[code.x];
+        sum.y += kSrgbLinear[code.y];
+        sum.z += kSrgbLinear[code.z];
         sum.w += code.w;
     }
-    return srgb8Encoded(sum / N);
+    const uint4 mean = N == 2 ? (sum >> 1u) : N == 4 ? (sum >> 2u) : (sum / N);
+    return srgb8Encoded(mean);
+}
+
+static float4 srgb8(Samples s, uint n, uint2 at)
+{
+    if (n == 2)
+        return srgb8Of<2>(s, at);
+    if (n == 4)
+        return srgb8Of<4>(s, at);
+    uint4 sum = uint4(n >> 1);
+    for (uint k = 0; k < n; k++) {
+        const uint4 code = uint4(s.read(at, k) * 255.0 + 0.5);
+        sum.x += kSrgbLinear[code.x];
+        sum.y += kSrgbLinear[code.y];
+        sum.z += kSrgbLinear[code.z];
+        sum.w += code.w;
+    }
+    return srgb8Encoded(sum / n);
 }
 
 // A half resolve: each sample's value (a NaN counts 0, an infinity 65536 of its sign) summed, times one over the count, rounded
@@ -126,18 +150,26 @@ static uint4 magnitude(float4 x)
     return as_type<uint4>(x) & 0x7fffffffu;
 }
 
-static float4 halfMean(Samples s, uint n, uint2 at)
+template <uint C> static float4 halfMean(Samples s, uint n, uint2 at)
 {
     const float4 a = counted(s.read(at, 0)), b = counted(s.read(at, 1));
-    float4 sum = a + b;
+    float4 x;
     if (n == 4) {
         const float4 c = counted(s.read(at, 2)), d = counted(s.read(at, 3));
         const uint4 top = max(max(magnitude(a), magnitude(b)), max(magnitude(c), magnitude(d)));
         const uint4 field = max(top >> 23, uint4(127u - 14u)) - 14u;
         const float4 g = as_type<float4>(field << 23), inv = as_type<float4>((254u - field) << 23);
-        sum = floor(a * inv) * g + floor(b * inv) * g + floor(c * inv) * g + floor(d * inv) * g;
+        const float4 sum = floor(a * inv) * g + floor(b * inv) * g + floor(c * inv) * g + floor(d * inv) * g;
+        x = sum * 0.25f;
+    } else {
+        x = (a + b) * (n == 2 ? 0.5f : (1.0f / float(n)));
     }
-    const float4 x = sum * (1.0 / float(n));
+    if (C == 1)
+        return float4(halfGrid(x.x), 0.0f, 0.0f, 1.0f);
+    if (C == 2)
+        return float4(halfGrid(x.x), halfGrid(x.y), 0.0f, 1.0f);
+    if (C == 3)
+        return float4(halfGrid(x.x), halfGrid(x.y), halfGrid(x.z), 1.0f);
     return float4(halfGrid(x.x), halfGrid(x.y), halfGrid(x.z), halfGrid(x.w));
 }
 
@@ -154,17 +186,29 @@ static float smallFloat(float x, uint m)
 
 static float4 smallFloats(Samples s, uint n, uint2 at)
 {
-    const float4 h = halfMean(s, n, at);
+    const float4 h = halfMean<3>(s, n, at);
     return float4(smallFloat(h.x, 6), smallFloat(h.y, 6), smallFloat(h.z, 5), 1.0);
 }
 
 // A unorm channel of `max` (2^bits - 1) codes: its codes summed with half the count, over the count
-static float4 unormOf(Samples s, uint n, uint2 at, float4 max)
+template <uint C> static float4 unormOf(Samples s, uint n, uint2 at, float4 max)
 {
-    uint4 sum = uint4(n / 2);
-    for (uint k = 0; k < n; k++)
-        sum += uint4(rint(s.read(at, k) * max));
-    return float4(sum / n) / max;
+    uint4 mean;
+    if (n == 2) {
+        const uint4 sum = uint4(1u) + uint4(rint(s.read(at, 0) * max)) + uint4(rint(s.read(at, 1) * max));
+        mean = sum >> 1u;
+    } else if (n == 4) {
+        const uint4 sum = uint4(2u) + uint4(rint(s.read(at, 0) * max)) + uint4(rint(s.read(at, 1) * max)) +
+                          uint4(rint(s.read(at, 2) * max)) + uint4(rint(s.read(at, 3) * max));
+        mean = sum >> 2u;
+    } else {
+        uint4 sum = uint4(n >> 1);
+        for (uint k = 0; k < n; k++)
+            sum += uint4(rint(s.read(at, k) * max));
+        mean = sum / n;
+    }
+    const float4 out = float4(mean) / max;
+    return C == 1 ? float4(out.x, 0.0f, 0.0f, 1.0f) : C == 2 ? float4(out.xy, 0.0f, 1.0f) : out;
 }
 
 static float4 flushed(float4 x)
@@ -173,12 +217,25 @@ static float4 flushed(float4 x)
     return as_type<float4>(select(bits, bits & 0x80000000u, (bits & 0x7f800000u) == 0u));
 }
 
-static float4 float32Mean(Samples s, uint n, uint2 at)
+template <uint C> static float4 float32Mean(Samples s, uint n, uint2 at)
 {
     float4 sum = flushed(s.read(at, 0));
-    for (uint k = 1; k < n; k++)
-        sum = flushed(sum + flushed(s.read(at, k)));
-    return flushed(sum * (1.0 / float(n)));
+    float scale;
+    if (n == 2) {
+        sum = flushed(sum + flushed(s.read(at, 1)));
+        scale = 0.5f;
+    } else if (n == 4) {
+        sum = flushed(sum + flushed(s.read(at, 1)));
+        sum = flushed(sum + flushed(s.read(at, 2)));
+        sum = flushed(sum + flushed(s.read(at, 3)));
+        scale = 0.25f;
+    } else {
+        for (uint k = 1; k < n; k++)
+            sum = flushed(sum + flushed(s.read(at, k)));
+        scale = 1.0f / float(n);
+    }
+    const float4 out = flushed(sum * scale);
+    return C == 1 ? float4(out.x, 0.0f, 0.0f, 1.0f) : C == 2 ? float4(out.xy, 0.0f, 1.0f) : out;
 }
 
 // Bit a x 32 + b: two 5-bit codes a and b of an odd sum resolve to the code above the floor of their mean; bit a x 64 + b
@@ -231,56 +288,56 @@ static float4 packedOf(Samples s, uint n, uint2 at, uint4 bits)
     return float4(out) / max;
 }
 
-#define UNORM_RESOLVE(name, r, g, b, a)                                                  \
+#define UNORM_RESOLVE(name, channels, r, g, b, a)                                        \
     fragment float4 resolve_##name##_frag(Out in [[stage_in]], Samples s [[texture(0)]], \
                                           constant uint &n [[buffer(0)]])                \
     {                                                                                    \
-        return unormOf(s, n, uint2(in.position.xy), float4(r, g, b, a));                 \
+        return unormOf<channels>(s, n, uint2(in.position.xy), float4(r, g, b, a));       \
     }
 
-UNORM_RESOLVE(a8, 255.0, 255.0, 255.0, 255.0)
-UNORM_RESOLVE(r8, 255.0, 255.0, 255.0, 255.0)
-UNORM_RESOLVE(rg8, 255.0, 255.0, 255.0, 255.0)
-UNORM_RESOLVE(r16, 65535.0, 65535.0, 65535.0, 65535.0)
-UNORM_RESOLVE(rg16, 65535.0, 65535.0, 65535.0, 65535.0)
-UNORM_RESOLVE(rgba16, 65535.0, 65535.0, 65535.0, 65535.0)
-UNORM_RESOLVE(rgb10a2, 1023.0, 1023.0, 1023.0, 3.0)
-UNORM_RESOLVE(bgr10a2, 1023.0, 1023.0, 1023.0, 3.0)
+UNORM_RESOLVE(a8, 4, 255.0, 255.0, 255.0, 255.0)
+UNORM_RESOLVE(r8, 1, 255.0, 255.0, 255.0, 255.0)
+UNORM_RESOLVE(rg8, 2, 255.0, 255.0, 255.0, 255.0)
+UNORM_RESOLVE(r16, 1, 65535.0, 65535.0, 65535.0, 65535.0)
+UNORM_RESOLVE(rg16, 2, 65535.0, 65535.0, 65535.0, 65535.0)
+UNORM_RESOLVE(rgba16, 4, 65535.0, 65535.0, 65535.0, 65535.0)
+UNORM_RESOLVE(rgb10a2, 4, 1023.0, 1023.0, 1023.0, 3.0)
+UNORM_RESOLVE(bgr10a2, 4, 1023.0, 1023.0, 1023.0, 3.0)
 
-#define SNORM8_RESOLVE(name)                                                             \
+#define SNORM8_RESOLVE(name, channels)                                                   \
     fragment float4 resolve_##name##_frag(Out in [[stage_in]], Samples s [[texture(0)]], \
                                           constant uint &n [[buffer(0)]])                \
     {                                                                                    \
-        return snorm8(s, n, uint2(in.position.xy));                                      \
+        return snorm8<channels>(s, n, uint2(in.position.xy));                            \
     }
 
-SNORM8_RESOLVE(r8snorm)
-SNORM8_RESOLVE(rg8snorm)
-SNORM8_RESOLVE(rgba8snorm)
+SNORM8_RESOLVE(r8snorm, 1)
+SNORM8_RESOLVE(rg8snorm, 2)
+SNORM8_RESOLVE(rgba8snorm, 4)
 
 fragment float4 resolve_r16f_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
 {
-    return halfMean(s, n, uint2(in.position.xy));
+    return halfMean<1>(s, n, uint2(in.position.xy));
 }
 
 fragment float4 resolve_rg16f_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
 {
-    return halfMean(s, n, uint2(in.position.xy));
+    return halfMean<2>(s, n, uint2(in.position.xy));
 }
 
 fragment float4 resolve_r32f_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
 {
-    return float32Mean(s, n, uint2(in.position.xy));
+    return float32Mean<1>(s, n, uint2(in.position.xy));
 }
 
 fragment float4 resolve_rg32f_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
 {
-    return float32Mean(s, n, uint2(in.position.xy));
+    return float32Mean<2>(s, n, uint2(in.position.xy));
 }
 
 fragment float4 resolve_rgba32f_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
 {
-    return float32Mean(s, n, uint2(in.position.xy));
+    return float32Mean<4>(s, n, uint2(in.position.xy));
 }
 
 fragment float4 resolve_b5g6r5_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
@@ -360,7 +417,7 @@ fragment float4 resolve_rg11b10f_frag(Out in [[stage_in]], Samples s [[texture(0
 
 fragment float4 resolve_rgba16f_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
 {
-    return halfMean(s, n, uint2(in.position.xy));
+    return halfMean<4>(s, n, uint2(in.position.xy));
 }
 
 typedef depth2d_ms<float, access::read> DepthSamples;
@@ -372,7 +429,19 @@ struct Depth {
 static Depth depthOf(DepthSamples s, uint n, uint2 at, uint filter)
 {
     float d = s.read(at, 0);
-    for (uint k = 1; filter && k < n; k++)
+    if (!filter)
+        return {d};
+    if (n == 2) {
+        const float d1 = s.read(at, 1);
+        return {filter == 1 ? min(d, d1) : max(d, d1)};
+    }
+    if (n == 4) {
+        const float d1 = s.read(at, 1), d2 = s.read(at, 2), d3 = s.read(at, 3);
+        const float a = filter == 1 ? min(d, d1) : max(d, d1);
+        const float b = filter == 1 ? min(d2, d3) : max(d2, d3);
+        return {filter == 1 ? min(a, b) : max(a, b)};
+    }
+    for (uint k = 1; k < n; k++)
         d = filter == 1 ? min(d, s.read(at, k)) : max(d, s.read(at, k));
     return {d};
 }

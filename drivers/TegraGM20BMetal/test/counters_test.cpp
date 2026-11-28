@@ -242,6 +242,18 @@ TEST(GM20BCounters, TheKernelsWordArithmeticIsTheCpusResolve)
     EXPECT_EQ(resolvedInWords(Record{kPayload, 0, 0}, one), kErrorValue);
 }
 
+TEST(GM20BCounters, ReciprocalDivisionAndRingModuloAreExact)
+{
+    for (uint32_t x : {0u, 1u, 127u, 128u, 383u, 384u, 385u, 767u, 768u, 25'165'822u, 25'165'823u, 0xffffffffu})
+        EXPECT_EQ(div384(x), x / 384u) << x;
+    for (uint32_t x : {0u, 1u, 61u, 62u, 63u, 64u, 125u, 126u, 127u, 1'000'000u, 0x7fffffffu, 0xfffffffeu, 0xffffffffu})
+        EXPECT_EQ(mod63(x), x % 63u) << x;
+    for (uint32_t x = 0; x < 4096u; x++) {
+        EXPECT_EQ(div384(x), x / 384u) << x;
+        EXPECT_EQ(mod63(x), x % 63u) << x;
+    }
+}
+
 // What the GPU does with a report: its payload and PTIMER at the report's address, the record a sample is resolved from
 Record released(const uint32_t *words, size_t addressWord, uint64_t units)
 {

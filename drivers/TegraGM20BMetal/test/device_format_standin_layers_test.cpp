@@ -19,7 +19,7 @@ uint64_t headerAddress(gm20b::Device &dev, uint32_t tic)
 
 TEST_F(DeviceFormatStandIn, ALayeredPassRendersEachLayerThroughItsStandIn)
 {
-    addState(gm20b::formatLoadState(gm20b::kAbgr4Unorm), 125);
+    addState(gm20b::formatLoadState(gm20b::kAbgr4Unorm), 115);
     addState(gm20b::formatStoreState(gm20b::kAbgr4Unorm), gm20b::formatStoreView(gm20b::kAbgr4Unorm));
     gm20b::Texture t;
     ASSERT_TRUE(dev.createArray(32, 16, 3, gm20b::kAbgr4Unorm, gm20b::fx::kTexTwoDArray, t));
@@ -56,7 +56,7 @@ TEST_F(DeviceFormatStandIn, ALayeredPassRendersEachLayerThroughItsStandIn)
 // past the last
 TEST_F(DeviceFormatStandIn, A3DLevelsPlanesAreTheStandInsLayers)
 {
-    addState(gm20b::formatLoadState(gm20b::kRgb9e5Float), 125);
+    addState(gm20b::formatLoadState(gm20b::kRgb9e5Float), 115);
     addState(gm20b::formatStoreState(gm20b::kRgb9e5Float), gm20b::formatStoreView(gm20b::kRgb9e5Float));
     gm20b::Texture t, part;
     ASSERT_TRUE(dev.createVolume(32, 12, 4, gm20b::kRgb9e5Float, true, t));
@@ -93,7 +93,7 @@ TEST_F(DeviceFormatStandIn, A3DLevelsPlanesAreTheStandInsLayers)
 
 TEST_F(DeviceFormatStandIn, ALayeredPassOfMoreLayersThanItsTargetHasNoStandIn)
 {
-    addState(gm20b::formatLoadState(gm20b::kAbgr4Unorm), 125);
+    addState(gm20b::formatLoadState(gm20b::kAbgr4Unorm), 115);
     addState(gm20b::formatStoreState(gm20b::kAbgr4Unorm), gm20b::formatStoreView(gm20b::kAbgr4Unorm));
     gm20b::Texture t;
     ASSERT_TRUE(dev.createArray(16, 16, 2, gm20b::kAbgr4Unorm, gm20b::fx::kTexTwoDArray, t));
@@ -111,7 +111,7 @@ TEST_F(DeviceFormatStandIn, AMultisampledTargetIsFilledAndStoredPerSample)
 {
     gm20b::Texture t;
     ASSERT_TRUE(dev.createStoredMultisample(16, 8, gm20b::kAbgr4Unorm, 4, t));
-    addState(gm20b::formatLoadState(gm20b::kAbgr4Unorm), 125);
+    addState(gm20b::formatLoadState(gm20b::kAbgr4Unorm), 115);
     addState(gm20b::formatStoreState(gm20b::kAbgr4Unorm), gm20b::formatStoreView(gm20b::kAbgr4Unorm));
     gm20b::CommandBuffer *cb = dev.begin();
     ASSERT_NE(cb, nullptr);
@@ -124,7 +124,7 @@ TEST_F(DeviceFormatStandIn, AMultisampledTargetIsFilledAndStoredPerSample)
     EXPECT_STREQ(gm20b::formatLoadState(gm20b::kAbgr4Unorm, 4), "raw.fmt.fmt_load_ms4_frag");
     EXPECT_STREQ(gm20b::formatStoreState(gm20b::kAbgr4Unorm, 2), "raw.fmt.fmt_store_abgr4_ms2_frag");
     EXPECT_EQ(gm20b::formatLoadState(gm20b::kAbgr4Unorm, 8), nullptr);
-    addState(gm20b::formatLoadState(gm20b::kAbgr4Unorm, 4), 125, 4);
+    addState(gm20b::formatLoadState(gm20b::kAbgr4Unorm, 4), 115, 4);
     addState(gm20b::formatStoreState(gm20b::kAbgr4Unorm, 4), gm20b::formatStoreView(gm20b::kAbgr4Unorm), 4);
     cb = dev.begin();
     ASSERT_NE(cb, nullptr);
@@ -132,7 +132,7 @@ TEST_F(DeviceFormatStandIn, AMultisampledTargetIsFilledAndStoredPerSample)
     gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 0, true, &why);
     ASSERT_NE(s, nullptr) << why;
     EXPECT_EQ(s->samples, 4u);
-    EXPECT_EQ(s->format, 125u);
+    EXPECT_EQ(s->format, 115u);
     const uint64_t standIn = s->va;
     ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why)) << why;
     uint32_t seq = 0;

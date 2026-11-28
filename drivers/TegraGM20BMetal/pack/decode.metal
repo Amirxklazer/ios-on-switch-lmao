@@ -30,7 +30,7 @@ struct Rows {
 
 static gm20b::decode::Words2 blockAt(Rows r, int x, int y)
 {
-    const uint at = (r.first + uint(y) * r.rowBytes + uint(x) * 8) / 4;
+    const uint at = (r.first + uint(y) * r.rowBytes + (uint(x) << 3)) >> 2;
     return {r.words[at], r.words[at + 1]};
 }
 
@@ -41,14 +41,28 @@ vertex Out decode_vert(uint vid [[vertex_id]])
     return o;
 }
 
+static void blockCoord(uint p, uint origin, uint dim, thread uint &block, thread uint &local)
+{
+    const uint rel = p - origin;
+    if ((dim & (dim - 1u)) == 0u) {
+        const uint shift = ctz(dim);
+        block = rel >> shift;
+        local = p & (dim - 1u);
+        return;
+    }
+    block = rel / dim;
+    local = p % dim;
+}
+
 static gm20b::decode::Texel astcTexelAt(Out in, constant DecodeStep &s, device const uint *words)
 {
     const uint2 p = uint2(in.position.xy);
-    const uint2 block = (p - uint2(s.x, s.y)) / uint2(s.blockW, s.blockH);
-    const uint at = (s.first + block.y * s.rowBytes + block.x * 16) / 4;
+    uint bx, by, lx, ly;
+    blockCoord(p.x, s.x, s.blockW, bx, lx);
+    blockCoord(p.y, s.y, s.blockH, by, ly);
+    const uint at = (s.first + by * s.rowBytes + (bx << 4)) >> 2;
     const gm20b::decode::Words4 b = {words[at], words[at + 1], words[at + 2], words[at + 3]};
-    return gm20b::decode::astcTexel(b, int(s.blockW), int(s.blockH), int(p.x % s.blockW), int(p.y % s.blockH),
-                                  int(s.form));
+    return gm20b::decode::astcTexel(b, int(s.blockW), int(s.blockH), int(lx), int(ly), int(s.form));
 }
 
 // sRGB 4x2 and 8x4: the 8-bit codes, into RGBA8Unorm_sRGB's words viewed as R32Uint

@@ -535,8 +535,8 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
     }
     // the formats the GM20B renders none of (runtime/format_standin.h): their stand-ins' load and store states and their
     // mip states, each into its words' integer view
-    for (const char *out : {"125 | v fmt_vert | f fmt_load_frag",
-                            "125 | v fmt_vert | f fmt_load_rgb9e5_frag",
+    for (const char *out : {"115 | v fmt_vert | f fmt_load_frag",
+                            "115 | v fmt_vert | f fmt_load_rgb9e5_frag",
                             "23 | v fmt_vert | f fmt_store_abgr4_frag",
                             "23 | v fmt_vert | f fmt_store_a1bgr5_frag",
                             "23 | v fmt_vert | f fmt_store_bgra4_frag",
@@ -618,7 +618,7 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
     // a multisampled format stand-in's per-sample load and store states (runtime/format_standin.h bySamples), drawn at
     // the target's sample count; RGB9E5Float's resolve of one (runtime/attachment_target.h formatResolveState)
     for (const char *samples : {"2", "4"})
-        for (const char *out : {"125 | v fmt_vert | f fmt_load_ms", "125 | v fmt_vert | f fmt_load_rgb9e5_ms",
+        for (const char *out : {"115 | v fmt_vert | f fmt_load_ms", "115 | v fmt_vert | f fmt_load_rgb9e5_ms",
                                 "23 | v fmt_vert | f fmt_store_abgr4_ms", "23 | v fmt_vert | f fmt_store_bgra4_ms",
                                 "23 | v fmt_vert | f fmt_store_a1bgr5_ms", "53 | v fmt_vert | f fmt_store_rgb9e5_ms",
                                 "115 | v xr_target_vert | f xr_target_load_bgr10_ms",
@@ -634,7 +634,7 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
             lines.push_back(std::string("@O R ok=1 label=raw.own samples=") + samples + " topo=0 ds=0/0 c0=" +
                             o.substr(0, bar) + ":15:0:1:0:0:1:0:0" + o.substr(bar) + samples + "_frag");
         }
-    lines.push_back("@O R ok=1 label=raw.own samples=1 topo=0 ds=0/0 c0=125:15:0:1:0:0:1:0:0 | v fmt_vert | f "
+    lines.push_back("@O R ok=1 label=raw.own samples=1 topo=0 ds=0/0 c0=115:15:0:1:0:0:1:0:0 | v fmt_vert | f "
                     "fmt_resolve_rgb9e5_frag");
     // and the one-draw stencil route's (runtime/zeta_colour.h): a multisampled Depth32Float_Stencil8 source's through
     // write mask G alone (MTLColorWriteMaskGreen), its target's depth word kept

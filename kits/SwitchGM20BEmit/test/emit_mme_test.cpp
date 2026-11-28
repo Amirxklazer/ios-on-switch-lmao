@@ -208,10 +208,10 @@ TEST(EmitMme, TheColourMatrixBecomesTheIteratedBlendsConstants)
 
 TEST(EmitMme, TheClampPairPicksTheColourMatrixProgram)
 {
-    // programs_long.py vcm, vcm.clip and vcm.scale: 26, 34 and 38 passes
+    // programs_long.py vcm, vcm.clip and vcm.scale: 25, 33 and 37 passes
     const std::pair<std::pair<uint16_t, uint16_t>, uint32_t> cases[] = {
-        {{0x0000, 0x3c00}, 26}, {{0xba66, 0x3c00}, 26}, {{0x7e00, 0x0000}, 26},
-        {{0x3a66, 0x0000}, 34}, {{0x3a66, 0x8000}, 34}, {{0x3a66, 0x3c00}, 38},
+        {{0x0000, 0x3c00}, 25}, {{0xba66, 0x3c00}, 25}, {{0x7e00, 0x0000}, 25},
+        {{0x3a66, 0x0000}, 33}, {{0x3a66, 0x8000}, 33}, {{0x3a66, 0x3c00}, 37},
     };
     for (const auto &[clamp, want] : cases) {
         uint32_t passes = 0, enable = 0;

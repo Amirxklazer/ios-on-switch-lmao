@@ -2,6 +2,48 @@
 #import "TegraGM20BMetalRangeEncode.h"
 #import "TegraGM20BMetalPipeline.h"
 #include "lock.h"
+#include "xr_pools.h"
+
+namespace {
+
+bool shadowPersistEligible(SwitchMetalTexture *t)
+{
+    const gm20b::Texture &x = t->_raw;
+    if (x.surfaceView || x.texelRows || t->_kind == SwitchMetalTextureBuffer)
+        return false;
+    if (!gm20b::xrPlanesPooled(x) && !x.sampled)
+        return false;
+    return t->_surface != nullptr ||
+           (t->_descriptor.storageMode == MTLStorageModePrivate && !t->_buffer && !t->_heap && !t->_aliasable);
+}
+
+bool standInPersistEligible(SwitchMetalTexture *holder)
+{
+    SwitchMetalTexture *owner = gm20bStorageOwner(holder);
+    const gm20b::Texture &x = holder->_raw;
+    if (!x.standIn || x.type == gm20b::fx::kTexOneDBuffer || x.texelRows || owner->_buffer)
+        return false;
+    if (owner->_surface != nullptr) {
+        const gm20b::Texture &ox = owner->_raw;
+        return ox.converted() || ox.standIn || ox.sampled || gm20b::xrPlanesPooled(ox);
+    }
+    return owner->_descriptor.storageMode == MTLStorageModePrivate && !owner->_heap && !owner->_aliasable;
+}
+
+uint64_t textureNativeGen(gm20b::CommandBuffer *rc, SwitchMetalTexture *owner, bool xrPlanes)
+{
+    if (xrPlanes) {
+        const gm20b::Texture *l = rc->readTexture(owner->_raw.luma);
+        const gm20b::Texture *c = rc->readTexture(owner->_raw.chroma);
+        const uint64_t lg = l ? l->nativeGeneration : 0;
+        const uint64_t cg = c ? c->nativeGeneration : 0;
+        return lg ^ (cg * 0x9e3779b97f4a7c15ull);
+    }
+    const gm20b::Texture *r = rc->readTexture(&owner->_raw);
+    return r ? r->nativeGeneration : 0;
+}
+
+}  // namespace
 
 // ---- the tape onto the driver ----
 
@@ -115,6 +157,52 @@ __attribute__((objc_externally_retained)) bool SwitchMetalRangeEncode::open(Swit
     SWITCH_METAL_ENCODE_BEGIN(resourceSpan, Resources);
     if (whole) {
         resources(from, to);
+        if (sampledShadows_ || standIns_) {
+            std::vector<std::pair<void *, SwitchMetalTexture *>> writtenTargets;
+            cb->_plan.forEachResource(
+                from, to, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
+                    if (!(use.access & gm20b::ResourceUse::Write))
+                        return;
+                    __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
+                    SwitchMetalTexture *o = gm20bStorageOwner(t);
+                    void *key = o->_surfaceWrites ? static_cast<void *>(o->_surfaceWrites) : (__bridge void *)o;
+                    writtenTargets.emplace_back(key, t);
+                });
+            const auto aliasedWrite = [&](SwitchMetalTexture *owner, SwitchMetalTexture *self) {
+                void *key = owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;
+                for (const auto &[k, writer] : writtenTargets)
+                    if (k == key && writer != self)
+                        return true;
+                return false;
+            };
+            cb->_plan.forEachResource(
+                from, to, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
+                    if (!(use.access & gm20b::ResourceUse::Sample))
+                        return;
+                    __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
+                    if (sampledShadows_ && t->_shadowCurrent && shadowPersistEligible(t) && !aliasedWrite(t, t)) {
+                        const uint32_t seed = t->_surface ? IOSurfaceGetSeed(t->_surface) : 0;
+                        const uint64_t writes = t->_surface ? surfaceWrites(t->_surfaceWrites) : t->_ownerWriteGen;
+                        const uint64_t nat = textureNativeGen(rc_, t, gm20b::xrPlanesPooled(t->_raw));
+                        if (t->_shadowChannelGen == generation_ && t->_shadowSeed == seed &&
+                            t->_shadowWrites == writes && t->_shadowNativeGen == nat)
+                            fresh_.insert(t);
+                    }
+                    if (standIns_) {
+                        __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(t);
+                        SwitchMetalTexture *owner = gm20bStorageOwner(holder);
+                        if (holder->_standInCurrent && standInPersistEligible(holder) && !aliasedWrite(owner, holder)) {
+                            const uint32_t seed = owner->_surface ? IOSurfaceGetSeed(owner->_surface) : 0;
+                            const uint64_t writes =
+                                owner->_surface ? surfaceWrites(owner->_surfaceWrites) : owner->_ownerWriteGen;
+                            const uint64_t nat = textureNativeGen(rc_, owner, owner->_raw.xrPlanes);
+                            if (holder->_standInChannelGen == generation_ && holder->_standInSeed == seed &&
+                                holder->_standInWrites == writes && holder->_standInNativeGen == nat)
+                                standInFresh_.insert(holder);
+                        }
+                    }
+                });
+        }
         counters_.emplace(cb, from, to, *rc_);
     } else {
         counters_.emplace(*rc_);

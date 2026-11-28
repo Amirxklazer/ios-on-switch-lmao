@@ -27,13 +27,16 @@ constexpr uint32_t kAmplificationWords = mme::kAmplificationScratchWords + mme::
 void RenderEncoder::setAmplification(uint32_t count, const uint32_t (&viewports)[kAmplificationMaps],
                                      const uint32_t (&layers)[kAmplificationMaps])
 {
-    const bool same = std::max(1u, count) == amplifications_ &&
-                      std::equal(std::begin(viewports), std::end(viewports), amplificationViewports_) &&
-                      std::equal(std::begin(layers), std::end(layers), amplificationLayers_);
-    amplificationScratchDirty_ |= !same;
-    amplifications_ = std::max(1u, count);
-    std::copy(std::begin(viewports), std::end(viewports), amplificationViewports_);
-    std::copy(std::begin(layers), std::end(layers), amplificationLayers_);
+    const uint32_t clamped = std::max(1u, count);
+    const uint32_t used = std::min(clamped, kAmplificationMaps);
+    const bool same = clamped == amplifications_ && std::equal(viewports, viewports + used, amplificationViewports_) &&
+                      std::equal(layers, layers + used, amplificationLayers_);
+    if (same)
+        return;
+    amplificationScratchDirty_ = true;
+    amplifications_ = clamped;
+    std::copy(viewports, viewports + used, amplificationViewports_);
+    std::copy(layers, layers + used, amplificationLayers_);
     amplificationDirty_ = true;
 }
 

@@ -124,10 +124,12 @@ TEST(GM20BFetchRungs, IteratedBlendTakesTheProgramsWhosePassesBeatTheInterlockOn
         a.program = gm20b::iteratedProgramName(slower);
         EXPECT_FALSE(gm20b::iteratedBlendUsable(a)) << slower << " costs more passes than the interlock";
     }
-    a.program = gm20b::iteratedProgramName("llt");
-    a.programWords = 9;
-    EXPECT_FALSE(gm20b::iteratedBlendUsable(a))
-        << "llt's 9 passes ran slower than its storage form (gpu.gm20b.fetch_rung3)";
+    for (const auto &[fast, passes] :
+         std::initializer_list<std::pair<const char *, uint32_t>>{{"llt", 5}, {"sbt", 4}, {"hlt", 10}}) {
+        a.program = gm20b::iteratedProgramName(fast);
+        a.programWords = passes;
+        EXPECT_TRUE(gm20b::iteratedBlendUsable(a)) << fast << " fits within the 10-pass bound";
+    }
     EXPECT_NE(gm20b::iteratedProgramName("dso"), gm20b::iteratedProgramName("pld"));
 }
 
