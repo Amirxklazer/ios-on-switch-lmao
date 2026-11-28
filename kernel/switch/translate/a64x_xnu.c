@@ -648,7 +648,7 @@ static int a64x_build_image(struct a64x_image *im, vnode_t vp, const struct a64x
         text_buf = kalloc_data(text_bytes, Z_WAITOK);
     } else if (text_bytes <= A64X_SINGLE_PASS_MAX_BYTES) {
         text_kmem_size = round_page(text_bytes);
-        if (kmem_alloc(kernel_map, &text_kmem, text_kmem_size, KMA_DATA | KMA_PAGEABLE, VM_KERN_MEMORY_FILE) ==
+        if (kmem_alloc(kernel_map, &text_kmem, text_kmem_size, KMA_DATA_SHARED | KMA_PAGEABLE, VM_KERN_MEMORY_FILE) ==
             KERN_SUCCESS) {
             text_buf = (uint32_t *)text_kmem;
         }
@@ -1177,7 +1177,8 @@ static void a64x_plan_load(void)
     if (!error && (size < sizeof(struct a64x_plan_hdr) || size > (512u << 20))) {
         error = EINVAL;
     }
-    if (!error && kmem_alloc(kernel_map, &buf, size, KMA_DATA | KMA_PAGEABLE, VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
+    if (!error &&
+        kmem_alloc(kernel_map, &buf, size, KMA_DATA_SHARED | KMA_PAGEABLE, VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
         error = ENOMEM;
     }
     for (vm_size_t done = 0; !error && done < size;) {

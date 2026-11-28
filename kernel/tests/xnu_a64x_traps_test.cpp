@@ -126,4 +126,15 @@ TEST(XnuA64xTrapsSource, TextMappingIsBoundedByExecVmsize)
                 HasSubstr("MIN(lay->exec_filesize, lay->exec_vmsize) > size"));
 }
 
+TEST(XnuA64xTrapsSource, PageableKmemUsesSharedDataHeap)
+{
+    const std::string xnu = switch_ios::test::SourceText("../switch/translate/a64x_xnu.c");
+    EXPECT_EQ(xnu.find("KMA_DATA | KMA_PAGEABLE"), std::string::npos);
+    EXPECT_EQ(xnu.find("KMA_PAGEABLE | KMA_DATA"), std::string::npos);
+    EXPECT_THAT(switch_ios::test::Body(xnu, "static int a64x_build_image("),
+                HasSubstr("KMA_DATA_SHARED | KMA_PAGEABLE"));
+    EXPECT_THAT(switch_ios::test::Body(xnu, "static void a64x_plan_load("),
+                HasSubstr("KMA_DATA_SHARED | KMA_PAGEABLE"));
+}
+
 }  // namespace
