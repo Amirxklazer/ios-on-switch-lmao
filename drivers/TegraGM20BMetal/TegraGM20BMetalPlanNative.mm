@@ -85,6 +85,16 @@ struct NativePlanSink {
             render->setSampler(int(stage), slot, object ? &object->_raw : nullptr);
     }
 
+    void inlineScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool set)
+    {
+        SWITCH_METAL_ENCODE_SPAN(Apply);
+        SWITCH_METAL_ENCODE_COUNT(Applied);
+        if (set)
+            render->setScissor(x, y, w, h);
+        else
+            render->setScissor(0, 0, render->areaWidth(), render->areaHeight());
+    }
+
     void kernel(const gm20b::KernelState &, const gm20b::KernelState *)
     {}
 

@@ -72,9 +72,14 @@ uint32_t nvTopology(uint32_t mtl)
 // pass's transform and its clip-space swizzle at each index (index 0's is the pass's prologue's)
 void RenderEncoder::emitViewports(Push &p)
 {
+    if (!views_.extra) {
+        views_.dirtyViewports = views_.dirtyScissors = 0;
+        return;
+    }
+    const ViewportArray::Extra &extra = *views_.extra;
     for (uint32_t dirty = views_.dirtyViewports; dirty; dirty &= dirty - 1) {
         const uint32_t j = uint32_t(__builtin_ctz(dirty));
-        switch_gm20b_viewport_state v = viewportState(views_.viewport[j]);
+        switch_gm20b_viewport_state v = viewportState(extra.viewport[j]);
         turnViewport(rot_, v);
         kit(p, switch_gm20b_viewport, j, &v);
         if (rot_.turned() && !(views_.swizzled >> j & 1)) {
@@ -84,7 +89,7 @@ void RenderEncoder::emitViewports(Push &p)
     }
     for (uint32_t dirty = views_.dirtyScissors; dirty; dirty &= dirty - 1) {
         const uint32_t j = uint32_t(__builtin_ctz(dirty));
-        const ScissorBox &b = views_.scissor[j];
+        const ScissorBox &b = extra.scissor[j];
         const Rect s = planeRect(b.x0, b.y0, b.x1, b.y1);
         kit(p, switch_gm20b_scissor, j, uint16_t(s.x0), uint16_t(s.x1), uint16_t(s.y0), uint16_t(s.y1));
     }
@@ -103,31 +108,35 @@ uint32_t RenderEncoder::colorTargets() const
 
 // Set-0 entry `e` of `pl` into `set`, its buffer's bind residual into `prepared`; false: the draw is refused (`why`)
 __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline *pl, const PackEntry &e, uint32_t *set,
-                                                                        SetResiduals &prepared, const char **why)
+                                                                        SetResiduals &prepared, const char **why,
+                                                                        bool *memoryChanged)
 {
     Device &d = *dev_;
     const PackPipeline &r = *pl->rec;
     uint32_t *at = set + e.offset / 4;
+    const auto write4 = [&](uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+        if (memoryChanged && !*memoryChanged && (at[0] != w0 || at[1] != w1 || at[2] != w2 || at[3] != w3))
+            *memoryChanged = true;
+        at[0] = w0;
+        at[1] = w1;
+        at[2] = w2;
+        at[3] = w3;
+    };
     if (e.kind == EntrySpillTable)
         return true;
     if (e.kind == EntryColorTable) {
-        at[0] = uint32_t(d.colorTable_.va);
-        at[1] = uint32_t(d.colorTable_.va >> 32);
-        at[2] = kColorTableBytes;
-        at[3] = 0;
+        write4(uint32_t(d.colorTable_.va), uint32_t(d.colorTable_.va >> 32), kColorTableBytes, 0);
         return true;
     }
     if (e.kind == EntryTextureTable || e.kind == EntrySamplerTable) {
         const bool textures = e.kind == EntryTextureTable;
         const uint64_t va = textures ? d.heapTables_.textureTableVa() : d.heapTables_.samplerTableVa();
-        at[0] = uint32_t(va);
-        at[1] = uint32_t(va >> 32);
-        at[2] = textures ? d.heapTables_.textureTableBytes() : d.heapTables_.samplerTableBytes();
-        at[3] = 0;
+        write4(uint32_t(va), uint32_t(va >> 32),
+               textures ? d.heapTables_.textureTableBytes() : d.heapTables_.samplerTableBytes(), 0);
         return true;
     }
     if (e.kind == EntryUbo || e.kind == EntryTessBuffer) {
-        const Bound b = e.kind == EntryUbo ? bufs_[e.stage][e.slot] : tessBuffer(e.slot);
+        const Bound b = e.kind == EntryUbo ? bufs_[e.stage - 1][e.slot] : tessBuffer(e.slot);
         if (bufferStorage(e))
             cb_->bufferWrites_.note(b.va, b.size);
         if (b.buffer)
@@ -153,10 +162,7 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
             cb_->clean(b.buffer->cpu + b.offset, std::min<uint64_t>(desc.range - desc.residual, b.size));
         // a slot bound to nothing reads the zero page: no buffer load is bounds-checked (nak_target.h)
         const uint64_t base = b.va ? desc.base : d.zero_.va;
-        at[0] = uint32_t(base);
-        at[1] = uint32_t(base >> 32);
-        at[2] = b.va ? desc.range : 0;
-        at[3] = 0;
+        write4(uint32_t(base), uint32_t(base >> 32), b.va ? desc.range : 0, 0);
         return true;
     }
     SWITCH_METAL_ENCODE_SPAN(Textures);
@@ -316,7 +322,10 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
             return false;
         }
     }
-    at[0] = tic | tsc << 20;
+    const uint32_t handle = tic | tsc << 20;
+    if (memoryChanged && !*memoryChanged && at[0] != handle)
+        *memoryChanged = true;
+    at[0] = handle;
     return true;
 }
 
@@ -359,9 +368,10 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     // viewport its vertex function may choose
     uint32_t x[2], y[2];
     viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
-    for (uint32_t j = 1; pl->viewportIndex && j < views_.viewports; j++) {
+    for (uint32_t j = 1; pl->viewportIndex && j < views_.viewports && views_.extra; j++) {
         uint32_t xj[2], yj[2];
-        viewportPixels(views_.vp[j], j < views_.scissors ? views_.scissor[j] : ScissorBox{0, 0, areaW_, areaH_}, areaW_,
+        viewportPixels(views_.extra->vp[j],
+                       j < views_.scissors ? views_.extra->scissor[j] : ScissorBox{0, 0, areaW_, areaH_}, areaW_,
                        areaH_, xj, yj);
         if (xj[1] <= xj[0] || yj[1] <= yj[0])
             continue;
@@ -411,14 +421,15 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     SWITCH_METAL_ENCODE_BEGIN(geometrySpan, Geometry);
     const PixelBox limit = {x[0], y[0], x[1], y[1]};
     // splitTwin() re-loads splitSource with acquire before dereferencing; a relaxed null check avoids a per-draw barrier.
-    const bool hasSplit = !indirectGeometry_ &&
-                          __atomic_load_n(&splitBase->splitSource, __ATOMIC_RELAXED) != nullptr;
-    const bool needGeometry = firstDraw || mayFetch_ || hasSplit || splitBase->fetchBits != 0;
+    const bool hasSplit = !indirectGeometry_ && __atomic_load_n(&splitBase->splitSource, __ATOMIC_RELAXED) != nullptr;
+    const bool needCover = firstDraw && !indirectGeometry_ && clearableMask_ != 0 &&
+                           ((splitBase->writeBits | prepared->writeBits) & clearableMask_) != 0;
+    const bool needGeometry = needCover || mayFetch_ || hasSplit || splitBase->fetchBits != 0;
     std::optional<WrittenRegion::Analysis> geometryAnalysis;
     Pipeline *twin = splitBase;
     if (needGeometry) {
         DrawGeometry g;
-        if (firstDraw || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits))
+        if (needCover || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits))
             g = geometry(*splitBase, primitive, first, indexed ? drawIndexCount_ : count, limit);
         else
             g.limit = limit;
@@ -607,19 +618,27 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     const uint32_t *set = nullptr;
     const SetResiduals *built = nullptr;
     uint64_t setVa = 0;
+    const bool sameBoundPipeline = descriptorBinding_.samePipeline(pl);
+    uint32_t movedMask = ~0u;
+    bool isWide = false;
     SWITCH_METAL_ENCODE_BEGIN(descriptorSpan, Descriptors);
     if (!entries.wide() && setBytes <= kRenderSetBytes) {
-        wideDescriptors_.forget();
-        const auto *prepared = descriptors_.resolve(
-            pl, movedEntries(entries), pl->memoryEntries,
-            [&](PreparedDescriptorWords &prepared, uint32_t moved) {
+        if (wideDescriptors_)
+            wideDescriptors_->forget();
+        movedMask = movedEntries(entries);
+        const auto *prepared = descriptors_.resolveTracked(
+            pl, movedMask, pl->memoryEntries,
+            [&](PreparedDescriptorWords &prepared, uint32_t moved, bool &memoryChanged) {
                 SWITCH_METAL_ENCODE_COUNT(DescriptorBuilds);
                 uint32_t *set = prepared.words.data();
                 for (uint32_t i = 0; i < entries.size(); i++)
-                    if ((moved >> i & 1) && !writeSetEntry(pl, entries[i], set, prepared, why))
-                        return false;
+                    if (moved >> i & 1) {
+                        const bool inMem = (pl->memoryEntries >> i & 1) != 0;
+                        if (!writeSetEntry(pl, entries[i], set, prepared, why, inMem ? &memoryChanged : nullptr))
+                            return false;
+                    }
                 if (r.spillWords[0] || r.spillWords[1])
-                    fillSpills(*pl, moved, false, prepared, set);
+                    fillSpills(*pl, moved, false, prepared, set, &memoryChanged);
                 return true;
             },
             [&](const DescriptorWords &words) {
@@ -629,8 +648,11 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         if (prepared)
             set = prepared->words.data(), built = prepared, setVa = prepared->address;
     } else {
+        isWide = true;
         descriptors_.leave();
-        const auto *prepared = wideDescriptors_.resolve(
+        if (!wideDescriptors_)
+            wideDescriptors_ = std::make_unique<WideDescriptors>();
+        const auto *prepared = wideDescriptors_->resolve(
             pl, anyEntryMoved(entries), setBytes,
             [&](WideDescriptorWords &prepared) {
                 SWITCH_METAL_ENCODE_COUNT(DescriptorBuilds);
@@ -658,13 +680,14 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     prepared_ = pl;
     preparedSet_ = setVa;
     SWITCH_METAL_ENCODE_BEGIN(bindSpan, Bind);
-    const bool plainRaster = !depthBias_.constant && !depthBias_.slope && raster_.cull == rasterHeld_.cull &&
-                             raster_.winding == rasterHeld_.winding && raster_.fill == rasterHeld_.fill &&
-                             icb::triangles(primitive) == rasterHeld_.bias && !rasterHeld_.biasConstant &&
-                             !rasterHeld_.biasSlope && !rasterHeld_.biasClamp;
+    const Raster &held = cb_->rasterHeld_;
+    const bool plainRaster = !depthBias_.constant && !depthBias_.slope && raster_.cull == held.cull &&
+                             raster_.winding == held.winding && raster_.fill == held.fill &&
+                             icb::triangles(primitive) == held.bias && !held.biasConstant && !held.biasSlope &&
+                             !held.biasClamp;
     Raster raster;
     if (plainRaster) {
-        raster = rasterHeld_;
+        raster = held;
     } else {
         raster = rasterFor(primitive);
         writeRaster(p, raster);
@@ -716,42 +739,50 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         // the state's push words into the root table, as m2v's vkCmdPushConstants ranges reach it through NVK: the words its
         // ranges cover (the rest keep what an earlier state wrote), the draw's residuals in theirs, one LOAD_CONSTANT_BUFFER per
         // run of words that change
-        uint32_t want[32];
-        memcpy(want, pl->push, sizeof want);
-        if (patches) {
-            controlWords(r, want);
-            tessWordsDirty_ = false;
-        }
-        drawnWords(*pl, want);
-        for (uint32_t m = residualMask; m; m &= m - 1)
-            want[__builtin_ctz(m)] = residuals[__builtin_ctz(m)];
-        patchBlendPush(r, blendColor_, want);
-        patchShaderTestPush(r.shaderTests, ds_, stencilRef_, depthRange_, false, want);
-        for (uint32_t k = 0; k < 2; k++)
-            if (const uint8_t word = r.rootTableWord[k]; r.rootSlots[k] && word && word <= 31) {
-                if (rootTableDirty(k)) {
-                    rootTableVa_[k] = rootTable(r, k, pl->writesMemory[k]);
-                    rootTableSlots_[k] = r.rootSlots[k];
-                    rootTableWrites_[k] = pl->writesMemory[k];
-                    rootBufDirty_[k] &= ~r.rootSlots[k];
+        const bool anyPush = pl->pushMask || pl->guestBases[0].word || r.rootSlots[0] || r.rootSlots[1];
+        if (anyPush) {
+            uint32_t want[32];
+            memcpy(want, pl->push, sizeof want);
+            if (patches) {
+                controlWords(r, want);
+                tessWordsDirty_ = false;
+            }
+            drawnWords(*pl, want);
+            for (uint32_t m = residualMask; m; m &= m - 1)
+                want[__builtin_ctz(m)] = residuals[__builtin_ctz(m)];
+            patchBlendPush(r, blendColor_, want);
+            patchShaderTestPush(r.shaderTests, ds_, stencilRef_, depthRange_, false, want);
+            for (uint32_t k = 0; k < 2; k++)
+                if (const uint8_t word = r.rootTableWord[k]; r.rootSlots[k] && word && word <= 31) {
+                    if (rootTableDirty(k)) {
+                        rootTableVa_[k] = rootTable(r, k, pl->writesMemory[k]);
+                        rootTableSlots_[k] = r.rootSlots[k];
+                        rootTableWrites_[k] = pl->writesMemory[k];
+                        rootBufDirty_[k] &= ~r.rootSlots[k];
+                    }
+                    const uint64_t table = rootTableVa_[k];
+                    want[word - 1] = uint32_t(table);
+                    want[word] = uint32_t(table >> 32);
                 }
-                const uint64_t table = rootTableVa_[k];
-                want[word - 1] = uint32_t(table);
-                want[word] = uint32_t(table >> 32);
+            const uint32_t pushMask = pl->pushMask | (pl->guestBases[0].word ? guestBaseWords(*pl, want) : 0u);
+            for (uint32_t rem = pushMask; rem;) {
+                const int i = __builtin_ctz(rem);
+                if (root[i] == want[i]) {
+                    rem &= rem - 1;
+                    continue;
+                }
+                int j = i + 1;
+                while (j < 32 && (pushMask >> j & 1) && root[j] != want[j])
+                    j++;
+                p.m(LOAD_CB_OFFSET, 0x700 + 4 * i);
+                p.nonInc(LOAD_CB, want + i, j - i);
+                memcpy(root + i, want + i, (j - i) * 4);
+                rem &= j < 32 ? (~0u << j) : 0u;
             }
-        const uint32_t pushMask = pl->pushMask | (pl->guestBases[0].word ? guestBaseWords(*pl, want) : 0u);
-        for (int i = 0; i < 32;) {
-            if (!(pushMask >> i & 1) || root[i] == want[i]) {
-                i++;
-                continue;
-            }
-            int j = i;
-            while (j < 32 && (pushMask >> j & 1) && root[j] != want[j])
-                j++;
-            p.m(LOAD_CB_OFFSET, 0x700 + 4 * i);
-            p.nonInc(LOAD_CB, want + i, j - i);
-            memcpy(root + i, want + i, (j - i) * 4);
-            i = j;
+        } else {
+            if (patches)
+                tessWordsDirty_ = false;
+            amplificationDirty_ = false;
         }
         emitted_ = pl;
         residualsPushed_ = residualMask != 0;
@@ -839,17 +870,21 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         }
     }
     // NVK_MME_BIND_CBUF_DESC's bindings, read from cached CPU words rather than the WC upload.
-    for (uint8_t u = 0; u < pl->uboCount; u++) {
-        const Pipeline::UboCbuf &c = pl->ubos[u];
-        const uint32_t *desc = set + entries[c.entry].offset / 4;
-        if (!descriptorBinding_.uboMoved(u, desc))
-            continue;
-        if (desc[2]) {
-            p.inc(CB_SELECTOR_A, {cbufBindBytes(desc[2]), desc[1], desc[0]});
-            p.m(BIND_GROUP_CB + 0x20 * c.group, 1 | uint32_t(c.slot) << 4);
-            selected = true;
-        } else {
-            p.m(BIND_GROUP_CB + 0x20 * c.group, uint32_t(c.slot) << 4);
+    if (pl->uboCount && (!sameBoundPipeline || isWide || movedMask)) {
+        for (uint8_t u = 0; u < pl->uboCount; u++) {
+            const Pipeline::UboCbuf &c = pl->ubos[u];
+            if (sameBoundPipeline && !isWide && c.entry < 32 && !(movedMask >> c.entry & 1))
+                continue;
+            const uint32_t *desc = set + entries[c.entry].offset / 4;
+            if (!descriptorBinding_.uboMoved(u, desc))
+                continue;
+            if (desc[2]) {
+                p.inc(CB_SELECTOR_A, {cbufBindBytes(desc[2]), desc[1], desc[0]});
+                p.m(BIND_GROUP_CB + 0x20 * c.group, 1 | uint32_t(c.slot) << 4);
+                selected = true;
+            } else {
+                p.m(BIND_GROUP_CB + 0x20 * c.group, uint32_t(c.slot) << 4);
+            }
         }
     }
     if (selected)
@@ -862,7 +897,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     if (cb_->splitCapturing_ && twin->splitOf && !indexed)
         captureSplit(*pl, *geometryAnalysis, primitive, vFirst, count);
 #endif
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_PROBES
     countRules(*pl);
 #endif
     // framebuffer fetch reads a color attachment through the texture unit: a barrier where a draw since the last one wrote
@@ -886,7 +921,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             break;
         }
     }
-    if (firstDraw && !indirectGeometry_ && !pl->dropsPixels && !(alphaWanted_ & kAlphaToCoverage)) {
+    if (needCover && !pl->dropsPixels && !(alphaWanted_ & kAlphaToCoverage)) {
         const uint8_t opaque = pl->writeBits & ~(pl->readBits | pl->fetchBits | pl->storageBits);
         if (opaque && geometryAnalysis->covers(primitive == 3, areaW_, areaH_))
             covered_ = opaque;
@@ -929,7 +964,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     SWITCH_METAL_ENCODE_END(barrierSpan);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.interlockDraws += pl->storageBits != 0);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.rasterOrderedDraws += pl->rec && (pl->rec->flags & PipelineRasterOrdered));
-#if SWITCH_METAL_DIAGNOSTICS
+#if SWITCH_METAL_PROBES
     if (pl->rec && pl->storageBits)
         dev_->stats.fetch.interlockKeys.note(pl->rec->keyHash);
     if (pl->rec && __atomic_load_n(&pl->genericState, __ATOMIC_RELAXED))
@@ -1000,23 +1035,22 @@ void RenderEncoder::fetchBarrier(Push &p)
     kit(p, switch_gm20b_pixel_shader_barrier);
 }
 
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_PROBES
 void RenderEncoder::countRules(const Pipeline &pl)
 {
     if (pl.fetchBits && anyWritten_) {
-        SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetchBarriersAnyColor++);
+        dev_->stats.fetchBarriersAnyColor++;
         anyWritten_ = false;
     }
     anyWritten_ |= pl.writeBits != 0;
     const uint8_t stored = pl.fetchBits & pl.writeBits, ropWrites = pl.writeBits & ~pl.fetchBits;
     if ((pl.fetchBits & ropWritten_) || (ropWrites & storageWritten_)) {
-        SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetchBarriersInterlocked++);
+        dev_->stats.fetchBarriersInterlocked++;
         ropWritten_ = storageWritten_ = 0;
     }
     ropWritten_ |= ropWrites;
     storageWritten_ |= stored;
 }
-
 #endif
 
 }  // namespace gm20b

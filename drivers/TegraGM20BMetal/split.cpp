@@ -191,7 +191,7 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
         if (entry < 0)
             return whole(SplitWhole::Unbound);
         const PackEntry &e = pl->entries[uint32_t(entry)];
-        const Bound &b = bufs_[e.stage][e.slot];
+        const Bound &b = bufs_[e.stage - 1][e.slot];
         if (!b.va)
             return whole(SplitWhole::Unbound);
         // the prologue's constant buffer of it (launchSplit): its first kMaxCbufBytes at most
@@ -299,12 +299,12 @@ void RenderEncoder::captureSplit(const Pipeline &pl, WrittenRegion::Analysis &an
     // a draw whose vertices pass the cap is replayed over its box with the template's quad
     const uint64_t vertexBytes = uint64_t(first + count) * rec.vertexStride;
     if (rec.vertexSlot != 0xff && vertexBytes <= kSplitCaptureVertexBytes)
-        r.vertices = copy(bufs_[1][rec.vertexSlot], vertexBytes);
+        r.vertices = copy(bufs_[0][rec.vertexSlot], vertexBytes);
     for (uint32_t k = 0; k < pl.entries.size() && r.blocks.size() < kSplitCaptureBlocks; k++) {
         const PackEntry &e = pl.entries[k];
         if (e.kind != EntryUbo)
             continue;
-        const Bound &b = bufs_[e.stage][e.slot];
+        const Bound &b = bufs_[e.stage - 1][e.slot];
         if (b.cpu && b.size)
             r.blocks.push_back({e.stage, e.slot, uint32_t(b.va & 255), copy(b, kSplitCaptureBlockBytes)});
     }

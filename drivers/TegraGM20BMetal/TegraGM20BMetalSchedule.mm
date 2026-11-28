@@ -320,45 +320,54 @@ void gm20bReleaseAhead(bool yieldOpen)
     dispatch_semaphore_wait(move.done, DISPATCH_TIME_FOREVER);
 }
 
-struct EarlyPromisedEntry {
-    void *cb = nullptr;
-    std::vector<uint64_t> handles;
+struct EarlyPromisedState {
+    gm20b::UnfairMutex lock;
+    std::unordered_map<uint64_t, uint32_t> handleCounts;
+    std::unordered_map<void *, std::vector<uint64_t>> byCb;
+    std::atomic<uint32_t> activeCount{0};
 };
 
-static gm20b::UnfairMutex &earlyPromisedLock()
+static EarlyPromisedState &earlyPromised()
 {
-    static auto *lock = new gm20b::UnfairMutex;
-    return *lock;
+    static auto *state = new EarlyPromisedState;
+    return *state;
 }
 
-static std::vector<EarlyPromisedEntry> &earlyPromised()
+static bool hasEarlyPromisedHandleLocked(const EarlyPromisedState &state, const std::vector<uint64_t> &handles)
 {
-    static auto *entries = new std::vector<EarlyPromisedEntry>;
-    return *entries;
-}
-
-static bool hasEarlyPromisedHandle(const std::vector<uint64_t> &handles)
-{
-    for (const EarlyPromisedEntry &entry : earlyPromised())
-        for (uint64_t h : handles)
-            if (std::find(entry.handles.begin(), entry.handles.end(), h) != entry.handles.end())
-                return true;
+    if (state.handleCounts.empty())
+        return false;
+    for (uint64_t h : handles)
+        if (state.handleCounts.find(h) != state.handleCounts.end())
+            return true;
     return false;
+}
+
+static void recordEarlyPromisedLocked(EarlyPromisedState &state, void *cbKey, const std::vector<uint64_t> &handles)
+{
+    auto &entry = state.byCb[cbKey];
+    entry = handles;
+    for (uint64_t h : entry)
+        ++state.handleCounts[h];
+    state.activeCount.fetch_add(1, std::memory_order_release);
 }
 
 static void releaseEarlyPromised(SwitchMetalCommandBuffer *cb)
 {
     if (!cb->_earlyPromised.exchange(false, std::memory_order_acq_rel))
         return;
-    std::lock_guard<gm20b::UnfairMutex> l(earlyPromisedLock());
-    auto &entries = earlyPromised();
-    void *key = (__bridge void *)cb;
-    for (size_t i = 0; i < entries.size(); ++i)
-        if (entries[i].cb == key) {
-            entries[i] = std::move(entries.back());
-            entries.pop_back();
-            return;
-        }
+    EarlyPromisedState &state = earlyPromised();
+    std::lock_guard<gm20b::UnfairMutex> l(state.lock);
+    auto it = state.byCb.find((__bridge void *)cb);
+    if (it == state.byCb.end())
+        return;
+    for (uint64_t h : it->second) {
+        auto hit = state.handleCounts.find(h);
+        if (hit != state.handleCounts.end() && --hit->second == 0)
+            state.handleCounts.erase(hit);
+    }
+    state.byCb.erase(it);
+    state.activeCount.fetch_sub(1, std::memory_order_release);
 }
 
 static void fallbackScheduledPresentsToDeferred(SwitchMetalCommandBuffer *cb)
@@ -487,12 +496,13 @@ static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit)
         if (!handles.empty()) {
             if (!hasScheduledPresents)
                 return false;
-            std::lock_guard<gm20b::UnfairMutex> ep(earlyPromisedLock());
-            if (hasEarlyPromisedHandle(handles))
+            EarlyPromisedState &epState = earlyPromised();
+            std::lock_guard<gm20b::UnfairMutex> ep(epState.lock);
+            if (hasEarlyPromisedHandleLocked(epState, handles))
                 return false;
             if (!promiseWritesEarly(cb, handles))
                 return false;
-            earlyPromised().push_back({(__bridge void *)cb, handles});
+            recordEarlyPromisedLocked(epState, (__bridge void *)cb, handles);
             cb->_earlyPromised.store(true, std::memory_order_release);
         }
     }
@@ -545,13 +555,14 @@ static bool tryEarlySchedule(GM20BState &r, SwitchMetalCommandBuffer *cb, bool q
     static thread_local std::vector<uint64_t> handles;
     earlyWrittenSurfaces(cb, handles);
     {
-        std::lock_guard<gm20b::UnfairMutex> ep(earlyPromisedLock());
-        if (!handles.empty() && hasEarlyPromisedHandle(handles))
+        EarlyPromisedState &epState = earlyPromised();
+        std::lock_guard<gm20b::UnfairMutex> ep(epState.lock);
+        if (!handles.empty() && hasEarlyPromisedHandleLocked(epState, handles))
             return refused(O::Busy);
         if (!promiseWritesEarly(cb, handles))
             return refused(O::Kernel);
         if (!handles.empty()) {
-            earlyPromised().push_back({(__bridge void *)cb, handles});
+            recordEarlyPromisedLocked(epState, (__bridge void *)cb, handles);
             cb->_earlyPromised.store(true, std::memory_order_release);
         }
     }

@@ -41,7 +41,7 @@ template <typename T> class ComputeKernelSet;
 struct ComputeState;
 }
 
-@class SwitchMetalDevice, SwitchMetalCommandBuffer, SwitchMetalCounterSampleBuffer;
+@class SwitchMetalDevice, SwitchMetalCommandBuffer, SwitchMetalCounterSampleBuffer, SwitchMetalRenderEncoder;
 struct SurfaceWriteCount;
 struct SwitchMetalPassCache;
 
@@ -65,6 +65,7 @@ inline uint64_t gm20bNewIdentity()
     __unsafe_unretained id _device;
     // a texture's or buffer's number, never another object's in this process (gm20bNewIdentity); 0 otherwise
     uint64_t _identity;
+    NSString *_label;
 }
 @property (nonatomic, copy) NSString *label;
 @end
@@ -625,6 +626,7 @@ struct SwitchMetalRenderSlots {
     SwitchMetalPassCachePtr _passCache;
     std::vector<uint8_t> _passKey;
     SwitchMetalRenderSlots _renderSlots;
+    SwitchMetalRenderEncoder *_recycledRenderEncoder;
     gm20b::GrowList<SwitchMetalPass> _passes;  // OpRender's (Cmd::x)
     uint32_t _recordedPass;                    // the OpRender the draws being recorded belong to
     bool
@@ -891,7 +893,8 @@ uint64_t nextTraceId();
     bool _hasForms;    // non-default variant state was prepared on this encoder
     size_t _renderAt;  // its OpRender in the command buffer's plan
     __unsafe_unretained id<MTLBuffer> _visibility;  // its pass's visibility result buffer (the command buffer holds it)
-    bool _drew;                                     // a draw recorded
+    bool _visibilityAccumulate;
+    bool _drew;  // a draw recorded
     // setTessellationFactorBuffer:offset:instanceStride: and setTessellationFactorScale:, which its patch draws record
     // (TegraGM20BMetalTessellation.mm; unretained: each draw retains what it reads)
     __unsafe_unretained SwitchMetalBuffer *_tessFactors;

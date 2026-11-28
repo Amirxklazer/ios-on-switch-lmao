@@ -71,9 +71,9 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
             added = true;
         }
     };
-    cb->_plan.forEachRasterGroup(
+    cb->_plan.forEachRasterGroupArea(
         begin,
-        [&](const gm20b::RasterState &state, uint32_t draws) {
+        [&](const gm20b::RasterState &state, uint32_t draws, bool scissorBounded, uint32_t maxScissorPixels) {
             if (!haveLast || state.pipeline != lastPipe || state.nativePipeline != lastNative ||
                 state.nativeVariant != lastVar) {
                 lastPipe = state.pipeline;
@@ -85,7 +85,9 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
             }
             if (!lastDrawn)
                 return;
-            const uint64_t pixels = gm20b::rasterPixelLimit(state, encoder.areaWidth(), encoder.areaHeight());
+            uint64_t pixels = gm20b::rasterPixelLimit(state, encoder.areaWidth(), encoder.areaHeight());
+            if (scissorBounded && uint64_t(maxScissorPixels) < pixels)
+                pixels = maxScissorPixels;
             if (lastSource && !(turned && lastDrawn->turnedVariant)) {
                 encoder.addSplitCandidates(lastDrawn, draws, pixels);
                 added = true;

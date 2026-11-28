@@ -35,10 +35,12 @@ thread_local const DrawFormHint *gDrawFormHint = nullptr;
 
 struct ScopedDrawFormHint {
     const DrawFormHint *prev;
+
     explicit ScopedDrawFormHint(const DrawFormHint &hint) : prev(gDrawFormHint)
     {
         gDrawFormHint = &hint;
     }
+
     ~ScopedDrawFormHint()
     {
         gDrawFormHint = prev;
@@ -83,6 +85,14 @@ void RenderEncoder::reserve()
         dev_->push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - dev_->push_.bo.cpu);
     uint64_t va;
     const uint32_t room = 1 << 14;
+    if (!bodyStart_ && !inlinePrologueBase_ && bodies_.empty()) {
+        uint32_t *base =
+            reinterpret_cast<uint32_t *>(dev_->alloc(dev_->push_, (room + kInlinePrologueWords) * 4, 256, va));
+        inlinePrologueBase_ = base;
+        bodyStart_ = base + kInlinePrologueWords;
+        p_ = Push{bodyStart_, bodyStart_ + room};
+        return;
+    }
     bodyStart_ = reinterpret_cast<uint32_t *>(dev_->alloc(dev_->push_, room * 4, 256, va));
     p_ = Push{bodyStart_, bodyStart_ + room};
 }
@@ -144,7 +154,7 @@ void RenderEncoder::barrier()
     kit(p_, switch_gm20b_pass_barrier, tiledCache(dev_->k_.info()));
     attachmentWrites_ = {};
     written_.clear();
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_PROBES
     anyWritten_ = false;
     ropWritten_ = storageWritten_ = 0;
 #endif
@@ -167,8 +177,8 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
         hint.hasRopBox = true;
         const bool wantDisjoint = pipeline_->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
                                   count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
-        const bool wantTightBox = pipeline_->caTransform &&
-                                  __atomic_load_n(&pipeline_->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
+        const bool wantTightBox =
+            pipeline_->caTransform && __atomic_load_n(&pipeline_->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
         if (wantDisjoint || wantTightBox) {
             const DrawGeometry g = geometry(*pipeline_, primitive, first, count, limit);
             if (g.bounded) {
@@ -296,9 +306,8 @@ StorageFallback RenderEncoder::storageFallback(const Pipeline &pl, const Pipelin
 {
     if (!pl.storageBits)
         return StorageFallback::None;
-    if (barrierTwin &&
-        fetchesOnlyUnwritten(pl.fetchBits, pl.writeBits, pl.storageWriteBits, barrierTwin->fetchBits,
-                             barrierTwin->writeBits))
+    if (barrierTwin && fetchesOnlyUnwritten(pl.fetchBits, pl.writeBits, pl.storageWriteBits, barrierTwin->fetchBits,
+                                            barrierTwin->writeBits))
         return StorageFallback::ReadOnly;
     StorageFallback reason = StorageFallback::None;
     for (uint32_t slot = 0; slot < 8 && reason == StorageFallback::None; slot++)
@@ -399,11 +408,10 @@ Pipeline *RenderEncoder::formFor(Pipeline *pl, const FetchDraw &shape)
         const bool disjointQuads = gDrawFormHint && gDrawFormHint->disjointQuads;
         const uint64_t areaPixels = uint64_t(areaW_) * areaH_;
         const bool preferTwin =
-            twin &&
-            (twinTaken({shape, twin->primitiveId, areaPixels, amplifications_ > 1, disjointQuads}) ||
-             (__atomic_load_n(&pl->genericState, __ATOMIC_RELAXED) &&
-              caCatchAllPreferTwin({shape, twin->primitiveId, amplifications_ > 1, disjointQuads,
-                                    caHasBoundColorCube3d(textures_[1], fx::kTexThreeD), areaPixels})));
+            twin && (twinTaken({shape, twin->primitiveId, areaPixels, amplifications_ > 1, disjointQuads}) ||
+                     (__atomic_load_n(&pl->genericState, __ATOMIC_RELAXED) &&
+                      caCatchAllPreferTwin({shape, twin->primitiveId, amplifications_ > 1, disjointQuads,
+                                            caHasBoundColorCube3d(textures_[1], fx::kTexThreeD), areaPixels})));
         if (forced || !preferTwin) {
 #if SWITCH_METAL_STATS
             route.key = pl->rec ? pl->rec->keyHash : 0;
@@ -516,8 +524,8 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
         hint.hasRopBox = true;
         const bool wantDisjoint = pipeline_->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
                                   count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
-        const bool wantTightBox = pipeline_->caTransform &&
-                                  __atomic_load_n(&pipeline_->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
+        const bool wantTightBox =
+            pipeline_->caTransform && __atomic_load_n(&pipeline_->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
         if (wantDisjoint || wantTightBox) {
             const DrawGeometry g = geometry(*pipeline_, primitive, baseVertex, count, limit);
             if (g.bounded) {
@@ -822,9 +830,9 @@ bool RenderEncoder::executeSlots(const IcbExecute &x, const char **why)
     if (patches)
         icbPatchesDone();
     // the commands set the polygon offset of their own kinds (icb::polygonOffset)
-    p_.m(NVB197_SET_POLY_OFFSET_POINT, rasterHeld_.bias);
-    p_.m(NVB197_SET_POLY_OFFSET_LINE, rasterHeld_.bias);
-    p_.m(NVB197_SET_POLY_OFFSET_FILL, rasterHeld_.bias);
+    p_.m(NVB197_SET_POLY_OFFSET_POINT, cb_->rasterHeld_.bias);
+    p_.m(NVB197_SET_POLY_OFFSET_LINE, cb_->rasterHeld_.bias);
+    p_.m(NVB197_SET_POLY_OFFSET_FILL, cb_->rasterHeld_.bias);
     topology_ = restart_ = ~0u;
     cb_->alphaHeld_ = kAlphaControlUnknown;
     cb_->sampleMaskHeld_ = kSampleMaskUnknown;

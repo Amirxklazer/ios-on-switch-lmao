@@ -34,6 +34,8 @@ struct SwitchMetalPlanBegin {
 
 struct SwitchMetalPlanRasterGroup {
     uint32_t state = 0, draws = 0;
+    uint32_t maxScissorPixels = 0;
+    bool scissorBounded = false;
 };
 
 struct SwitchMetalPlanDraw {
@@ -158,6 +160,8 @@ class SwitchMetalCommandPlan {
     uint64_t resourceRevision_[2]{}, savedResources_[2]{UINT64_MAX, UINT64_MAX};
     uint32_t resourceUses_[2]{};
     uint32_t currentRender_ = gm20b::kNoSnapshot, currentKernel_ = gm20b::kNoSnapshot;
+    std::array<uint16_t, 4> currentScissor_{};
+    uint8_t currentScissorMode_ = 0;
     Op encoder_ = OpEnd;
     SwitchMetalPlanError recordingError_ = SwitchMetalPlanError::None;
     size_t encoderBegin_ = 0;
@@ -309,6 +313,8 @@ public:
             state.resetCurrent();
         raster.resetCurrent();
         kernel.resetCurrent();
+        currentScissor_ = {};
+        currentScissorMode_ = 0;
         ++renderGeneration_;
         ++kernelGeneration_;
         const uint32_t payload = static_cast<uint32_t>(begins_.size());
@@ -329,6 +335,26 @@ public:
 
     void bindScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
     {
+        if ((x | y | w | h) <= 0xFFFFu) {
+            const std::array<uint16_t, 4> value{uint16_t(x), uint16_t(y), uint16_t(w), uint16_t(h)};
+            if (currentScissorMode_ == 1 && currentScissor_ == value)
+                return;
+            if (currentScissorMode_ == 2) {
+                raster.update([&](gm20b::RasterState &state) {
+                    if (!(state.set & gm20b::RasterState::Scissor))
+                        return false;
+                    state.set &= ~gm20b::RasterState::Scissor;
+                    state.scissor = {};
+                    state.scissors = 1;
+                    state.scissorsAt = 0;
+                    return true;
+                });
+            }
+            currentScissor_ = value;
+            currentScissorMode_ = 1;
+            ++renderGeneration_;
+            return;
+        }
         const bool changed = raster.update([&](gm20b::RasterState &state) {
             const std::array<uint32_t, 4> value{x, y, w, h};
             bool diff = !(state.set & gm20b::RasterState::Scissor);
@@ -338,6 +364,7 @@ public:
             state.set |= gm20b::RasterState::Scissor;
             return diff;
         });
+        currentScissorMode_ = 2;
         if (changed)
             ++renderGeneration_;
     }
@@ -482,6 +509,19 @@ public:
         for (uint32_t i = 0; i < pass.rasterCount; ++i) {
             const auto &group = groups[pass.rasterBegin + i];
             visit(states[group.state], group.draws);
+        }
+    }
+
+    template <typename F> void forEachRasterGroupArea(size_t begin, F visit, bool own = false) const
+    {
+        const auto &pass = own ? begins_.own(operations_.own(begin).payload) : begins_[operations_[begin].payload];
+        if (!pass.rasterCount)
+            return;
+        const SwitchMetalPlanRasterGroup *groups = own ? rasterGroups_.ownData() : rasterGroups_.data();
+        const gm20b::RasterState *states = raster.valuesData(own);
+        for (uint32_t i = 0; i < pass.rasterCount; ++i) {
+            const auto &group = groups[pass.rasterBegin + i];
+            visit(states[group.state], group.draws, group.scissorBounded, group.maxScissorPixels);
         }
     }
 

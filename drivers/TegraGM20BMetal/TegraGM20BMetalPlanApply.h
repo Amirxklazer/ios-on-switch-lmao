@@ -2,8 +2,15 @@
 #pragma once
 #include "TegraGM20BMetalPlan.h"
 #include "stats.h"
+#include <type_traits>
 
 namespace gm20b {
+
+template <typename Sink, typename = void> struct HasInlineScissor : std::false_type {};
+
+template <typename Sink>
+struct HasInlineScissor<Sink, std::void_t<decltype(std::declval<Sink &>().inlineScissor(
+                                  uint32_t{}, uint32_t{}, uint32_t{}, uint32_t{}, bool{}))>> : std::true_type {};
 
 // Of a table's `count` slots, those worth comparing: the ones edited since the applied snapshot `from`, every one where
 // none was applied (kNoSnapshot)
@@ -95,6 +102,14 @@ void applyRenderState(const SwitchMetalCommandPlan &plan, uint32_t index, StateC
     if (!previous || previous->raster != next.raster) {
         const auto *rasters = plan.raster.valuesData(own);
         sink.raster(rasters[next.raster], previous ? &rasters[previous->raster] : nullptr);
+    }
+    if constexpr (HasInlineScissor<Sink>::value) {
+        if (next.scissorMode == 1) {
+            if (!previous || previous->scissorMode != 1 || next.scissor != previous->scissor)
+                sink.inlineScissor(next.scissor[0], next.scissor[1], next.scissor[2], next.scissor[3], true);
+        } else if (next.scissorMode == 0 && previous && previous->scissorMode == 1) {
+            sink.inlineScissor(0, 0, 0, 0, false);
+        }
     }
     cursor.render = index;
 }

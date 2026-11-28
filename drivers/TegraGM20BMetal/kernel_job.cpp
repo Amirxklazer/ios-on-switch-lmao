@@ -127,7 +127,7 @@ bool Kernel::submitJob(const KernelJob &job, uint32_t &seqno, int *result)
         }
     }
     const TegraGM20BAbiSubmitAddress address = {uint64_t(reinterpret_cast<uintptr_t>(storage.data())), uint32_t(bytes),
-                                                0};
+                                                job.channel};
     TegraGM20BAbiExecReply reply = {};
     const uint32_t made = opened();
     const int kr = call(TegraGM20BMethodSubmitJob, &address, sizeof address, &reply, sizeof reply);

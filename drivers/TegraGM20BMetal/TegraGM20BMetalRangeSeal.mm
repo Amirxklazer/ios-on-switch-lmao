@@ -296,6 +296,7 @@ bool SwitchMetalRangeEncode::seal(size_t to)
          planesWritten_)  // a write the surface's seed does not show: converted again
         t->_imageCurrent = false;
     {
+        const bool needWrittenTargets = !fresh_.empty() || !standInFresh_.empty();
         std::vector<std::pair<void *, SwitchMetalTexture *>> writtenTargets;
         cb->_plan.forEachResource(
             from_, to, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
@@ -308,8 +309,11 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                 owner->_shadowCurrent = false;
                 t->_standInCurrent = false;
                 owner->_standInCurrent = false;
-                void *key = owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;
-                writtenTargets.emplace_back(key, t);
+                if (needWrittenTargets) {
+                    void *key =
+                        owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;
+                    writtenTargets.emplace_back(key, t);
+                }
             });
         const auto aliasedWrite = [&](SwitchMetalTexture *owner, SwitchMetalTexture *self) {
             void *key = owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;

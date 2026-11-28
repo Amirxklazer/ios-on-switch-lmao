@@ -148,7 +148,6 @@ void RenderEncoder::end()
     // against) goes back: the job's owner could never take it again
     if (zcull_.slot >= 0 && !cb_->zcullPlanes_.holdsSlot(zcull_.slot) && !d.zcullCarry_.hasPersistentSlot(zcull_.slot))
         d.zcullSlots_.release(zcull_.slot);
-    writeRaster(p_, Raster());
     if (rot_.turned()) {
         emitSwizzle(p_, kSwizzleIdentity);
         for (uint32_t turned = views_.swizzled & ~1u; turned; turned &= turned - 1)
@@ -225,8 +224,15 @@ void RenderEncoder::end()
                           (separate_.stencil ? 64 + 128 * layers : 0) + (zetaShadowOf_ ? zetaShadowWords(layers) : 0) +
                           (rasterSamples_ > samples_ ? 3 * kSampleWords + kTirWords + 16 : 0) + kTimedPassWords;
     const uint32_t totalRoom = room + (uint32_t(cl.size()) + 3) * kTiledCacheSizeWords + 4 * kTiledCacheFlushWords + 4;
-    uint64_t va;
-    uint32_t *start = reinterpret_cast<uint32_t *>(d.alloc(d.push_, totalRoom * 4, 256, va));
+    constexpr uint32_t kScratchWords = 768;
+    const bool canInline = !bodies_.empty() && inlinePrologueBase_ &&
+                           bodies_[0].first == inlinePrologueBase_ + kInlinePrologueWords && !bodies_[0].va &&
+                           totalRoom <= kScratchWords;
+    if (bodies_.empty() && inlinePrologueBase_)
+        d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(inlinePrologueBase_) - d.push_.bo.cpu);
+    uint32_t scratch[kScratchWords];
+    uint64_t va = 0;
+    uint32_t *start = canInline ? scratch : reinterpret_cast<uint32_t *>(d.alloc(d.push_, totalRoom * 4, 256, va));
     Push p{start, start + totalRoom};
     SWITCH_METAL_DIAGNOSTIC(if (cb_->drawTimes_) d.emitDrawTime(p, betweenTime_));
     if (restoreCount)
@@ -239,8 +245,9 @@ void RenderEncoder::end()
     cb_->passBufferWrites_ = false;
     cb_->inRender_ = false;
     const PassForm pass = forms.pass != PassForm::Rule ? forms.pass : passRule(before, uses);
-    const bool willDrain = before != BarrierEngine::None &&
-                           !(before == BarrierEngine::ThreeD && (pass == PassForm::PixelOrdered || pass == PassForm::None));
+    const bool willDrain =
+        before != BarrierEngine::None &&
+        !(before == BarrierEngine::ThreeD && (pass == PassForm::PixelOrdered || pass == PassForm::None));
     const bool needPixelFlush = before == BarrierEngine::ThreeD && pass == PassForm::PixelOrdered;
     if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && (willDrain || needPixelFlush)) {
         tiledCacheDrain(p, d.k_.info());
@@ -248,9 +255,9 @@ void RenderEncoder::end()
     }
     const bool alreadyIdle = forms.pass == PassForm::Rule && cb_->passShaderFlushed_;
     const bool flushPriorShader = cb_->pendingShaderFlush_;
-    const Opened opened = passOpening(p, pass, switchFormFor(forms.switchForm, before, BarrierEngine::ThreeD),
-                                      entryFormFor(forms.entry), before, cb_->prevBufferWrites_, alreadyIdle,
-                                      flushPriorShader);
+    const Opened opened =
+        passOpening(p, pass, switchFormFor(forms.switchForm, before, BarrierEngine::ThreeD), entryFormFor(forms.entry),
+                    before, cb_->prevBufferWrites_, alreadyIdle, flushPriorShader);
     if (cb_->takeKindSwitch())
         kit(p, switch_gm20b_kind_switch);
     advanceChain(cb_->chain_, uses, opened != Opened::Pass);
@@ -510,13 +517,28 @@ void RenderEncoder::end()
     SWITCH_METAL_PROFD(markSpan(p, prologueMark_, SpanKind::Prologue));
     SWITCH_METAL_DIAGNOSTIC(if (cb_->drawTimes_) d.emitDrawTime(p, prologueTime_));
     checkRoom(p, "a pass prologue");
-    cb_->segment(start, p.at);
-    d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(p.at) - d.push_.bo.cpu);
+    uint64_t prologueWords = uint64_t(p.at - start);
+    if (canInline) {
+        if (prologueWords <= kInlinePrologueWords) {
+            uint32_t *proStart = bodies_[0].first - prologueWords;
+            memcpy(proStart, scratch, prologueWords * 4);
+            bodies_[0].first = proStart;
+            prologueWords = 0;
+        } else {
+            uint32_t *out = reinterpret_cast<uint32_t *>(d.alloc(d.push_, uint32_t(prologueWords) * 4, 256, va));
+            memcpy(out, scratch, prologueWords * 4);
+            cb_->segment(out, out + prologueWords);
+            d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(out + prologueWords) - d.push_.bo.cpu);
+        }
+    } else {
+        cb_->segment(start, p.at);
+        d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(p.at) - d.push_.bo.cpu);
+    }
     SWITCH_METAL_ENCODE_END(prologueSpan);
     [[maybe_unused]] const uint64_t bodyWords = appendBodies(cb_->segments_, bodies_, [&d](const uint32_t *word) {
         return d.pushVa(word);
     });
-    SWITCH_METAL_DIAGNOSTIC(d.stats.pushBytes += (bodyWords + uint64_t(p.at - start)) * 4);
+    SWITCH_METAL_DIAGNOSTIC(d.stats.pushBytes += (bodyWords + prologueWords) * 4);
     bodies_.clear();
     // shadow targets the pass stores: their pool images back over what it rendered (the render area; a Clear's reach past it),
     // after the 3D engine is done with them

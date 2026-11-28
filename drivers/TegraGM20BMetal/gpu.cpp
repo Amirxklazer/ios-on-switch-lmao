@@ -55,7 +55,7 @@ constexpr uint64_t kHeapCopiesWindow = 512ull << 20;
 // The integer formats' are NIL's rows (nil_formats.csv: the class's RU*/RS* target, UINT or SINT components, alpha ONE_INT).
 // A row commented with NIL's format ("Name: PIPE") is that row by NIL's rules (test/tic_words_test.py), its target the
 // class's.
-const FormatInfo kFormats[] = {
+constexpr const FormatInfo kFormats[] = {
     {1, 0xf7, 0x2002491d, 1, false},     // A8Unorm
     {10, 0xf3, 0x7012491d, 1, false},    // R8Unorm
     {11, 0, 0x7012491d, 1, true},        // R8Unorm_sRGB
@@ -189,6 +189,15 @@ const FormatInfo kFormats[] = {
     {555, 0, 0x6014920f, 4, false},     // BGR10_XR_sRGB (its codes; a pass renders it through its stand-in)
 };
 
+constexpr size_t kFormatLutSize = 560;
+static_assert(std::size(kFormats) < 255, "format LUT index fits in uint8_t");
+constexpr std::array<uint8_t, kFormatLutSize> kFormatLut = [] {
+    std::array<uint8_t, kFormatLutSize> lut{};
+    for (size_t i = 0; i < std::size(kFormats); ++i)
+        lut[kFormats[i].mtl] = uint8_t(i + 1);
+    return lut;
+}();
+
 const PackProgram kNoPixelProgram = {};
 const uint8_t kNoPixelHeader[0x50] = {};
 
@@ -239,10 +248,10 @@ const Device::Sizes Device::kSizes[2] = {
 
 const FormatInfo *formatInfo(uint32_t mtl)
 {
-    for (const FormatInfo &f : kFormats)
-        if (f.mtl == mtl)
-            return &f;
-    return nullptr;
+    if (mtl >= kFormatLut.size())
+        return nullptr;
+    const uint8_t index = kFormatLut[mtl];
+    return index ? &kFormats[index - 1] : nullptr;
 }
 
 // ---- device: rings ----
@@ -435,6 +444,7 @@ void Device::emitContext(Push &p)
     }
     heldSegment_.lose();
     clampRangeHeld_ = false;
+    rasterHeld_ = {};
     // root table selected for LOAD_CONSTANT_BUFFER from here on (draws reselect it after binding set 0 as a cbuf); NVK's init
     // above zeroed it, so one sample's layout goes in now, as every pass but a multisampled one leaves it
     sampleWords(p, 1, root_.va);

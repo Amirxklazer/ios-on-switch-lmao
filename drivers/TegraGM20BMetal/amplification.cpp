@@ -35,6 +35,7 @@ void RenderEncoder::setAmplification(uint32_t count, const uint32_t (&viewports)
         return;
     amplificationScratchDirty_ = true;
     amplifications_ = clamped;
+    coldDirty_ |= kColdAmp;
     std::copy(viewports, viewports + used, amplificationViewports_);
     std::copy(layers, layers + used, amplificationLayers_);
     amplificationDirty_ = true;

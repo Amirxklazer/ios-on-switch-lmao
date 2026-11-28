@@ -134,7 +134,7 @@ void retireRawRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
 
 static std::vector<SwitchMetalDeferredPresent> takeScheduledPresents(SwitchMetalCommandBuffer *cb)
 {
-    if (!cb->_hasScheduledPresents.load(std::memory_order_seq_cst))
+    if (!cb->_hasScheduledPresents.load(std::memory_order_acquire))
         return {};
     std::lock_guard<gm20b::UnfairMutex> l(cb->_lock);
     cb->_hasScheduledPresents.store(false, std::memory_order_release);

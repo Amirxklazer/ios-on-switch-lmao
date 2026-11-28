@@ -31,7 +31,7 @@ bool RenderEncoder::bindState(Push &p, const Pipeline &pl)
         SWITCH_METAL_DIAGNOSTIC(cb_->counts_.segmentSkips++);
         return false;
     }
-    rasterHeld_.units = Raster::Units::Unknown;
+    cb_->rasterHeld_.units = Raster::Units::Unknown;
     const auto reselectRoot = [&] {
         if (!pl.reselectRoot)
             return;
@@ -60,45 +60,47 @@ bool RenderEncoder::bindState(Push &p, const Pipeline &pl)
 
 void RenderEncoder::writeRaster(Push &p, const Raster &want)
 {
-    if (want.bias != rasterHeld_.bias) {
+    Raster &held = cb_->rasterHeld_;
+    if (want.bias != held.bias) {
         p.m(NVB197_SET_POLY_OFFSET_POINT, want.bias);
         p.m(NVB197_SET_POLY_OFFSET_LINE, want.bias);
         p.m(NVB197_SET_POLY_OFFSET_FILL, want.bias);
-        rasterHeld_.bias = want.bias;
+        held.bias = want.bias;
     }
-    if (want.biasConstant != rasterHeld_.biasConstant || want.biasSlope != rasterHeld_.biasSlope ||
-        want.biasClamp != rasterHeld_.biasClamp) {
+    if (want.biasConstant != held.biasConstant || want.biasSlope != held.biasSlope ||
+        want.biasClamp != held.biasClamp) {
         p.m(NVB197_SET_DEPTH_BIAS, want.biasConstant);
         p.m(NVB197_SET_SLOPE_SCALE_DEPTH_BIAS, want.biasSlope);
         p.m(NVB197_SET_DEPTH_BIAS_CLAMP, want.biasClamp);
-        rasterHeld_.biasConstant = want.biasConstant;
-        rasterHeld_.biasSlope = want.biasSlope;
-        rasterHeld_.biasClamp = want.biasClamp;
+        held.biasConstant = want.biasConstant;
+        held.biasSlope = want.biasSlope;
+        held.biasClamp = want.biasClamp;
     }
-    if (want.cull != rasterHeld_.cull) {
+    if (want.cull != held.cull) {
         p.m(NVB197_OGL_SET_CULL, want.cull != 0);
         if (want.cull)
             p.m(NVB197_OGL_SET_CULL_FACE, want.cull == 1 ? 0x404 : 0x405);  // FRONT, BACK
-        rasterHeld_.cull = want.cull;
+        held.cull = want.cull;
     }
-    if (want.winding != rasterHeld_.winding) {
+    if (want.winding != held.winding) {
         p.m(NVB197_OGL_SET_FRONT_FACE, want.winding ? 0x901 : 0x900);  // CCW, CW
-        rasterHeld_.winding = want.winding;
+        held.winding = want.winding;
     }
-    if (want.fill != rasterHeld_.fill) {
+    if (want.fill != held.fill) {
         const uint32_t mode = want.fill ? 0x1b01 : 0x1b02;  // LINE, FILL
         p.m(NVB197_SET_FRONT_POLYGON_MODE, mode);
         p.m(NVB197_SET_BACK_POLYGON_MODE, mode);
-        rasterHeld_.fill = want.fill;
+        held.fill = want.fill;
     }
 }
 
 void RenderEncoder::writeBiasUnits(Push &p, const Raster &want)
 {
-    if (!want.biasConstant || want.units == Raster::Units::Unknown || want.units == rasterHeld_.units)
+    Raster &held = cb_->rasterHeld_;
+    if (!want.biasConstant || want.units == Raster::Units::Unknown || want.units == held.units)
         return;
     p.m(NVB197_SET_DEPTH_BIAS_CONTROL, want.units == Raster::Units::Format);
-    rasterHeld_.units = want.units;
+    held.units = want.units;
 }
 
 // NVK's clip control for depth clamp without depth clip (nvk_cmd_draw.c nvk_flush_rs_state): the pixel's depth clamped, no

@@ -221,7 +221,7 @@ struct DeviceHarness {
     // Where the encoder's last upload of stage `k`'s argument table lies (spill_table.h), 0: none
     static uint64_t spillTable(const RenderEncoder &e, uint32_t k)
     {
-        return e.spillUploads_[k].va();
+        return e.spillUploads_ ? (*e.spillUploads_)[k].va() : 0;
     }
 
     // The set-0 words a compute encoder made for its last dispatch, null: none

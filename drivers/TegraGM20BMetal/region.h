@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -35,8 +36,10 @@ public:
         overflowLimit_ = {};
         boxCount_ = 0;
         if (uint64_t rows = dirtyTileRows_) {
-            for (; rows; rows &= rows - 1)
-                tiles_[uint32_t(__builtin_ctzll(rows))] = 0;
+            if (grid_) {
+                for (; rows; rows &= rows - 1)
+                    grid_->tiles[uint32_t(__builtin_ctzll(rows))] = 0;
+            }
             dirtyTileRows_ = 0;
         }
         tileOnly_ = false;
@@ -70,7 +73,9 @@ public:
 
     void clearRopLayers()
     {
-        for (RopTargetLayers &t : ropLayers_) {
+        if (!ropLayers_)
+            return;
+        for (RopTargetLayers &t : ropLayers_->targets) {
             t.count = 0;
             t.overflow = 0;
         }
@@ -78,9 +83,9 @@ public:
 
     uint8_t ropLayersAt(uint32_t colour, const PixelBox &box) const
     {
-        if (colour >= ropLayers_.size())
+        if (!ropLayers_ || colour >= ropLayers_->targets.size())
             return 0;
-        const RopTargetLayers &t = ropLayers_[colour];
+        const RopTargetLayers &t = ropLayers_->targets[colour];
         uint8_t best = t.overflow;
         if (box.empty())
             return best;
@@ -92,9 +97,11 @@ public:
 
     void addRopLayer(uint32_t colour, const PixelBox &box)
     {
-        if (colour >= ropLayers_.size() || box.empty())
+        if (colour >= 8 || box.empty())
             return;
-        RopTargetLayers &t = ropLayers_[colour];
+        if (!ropLayers_)
+            ropLayers_ = std::make_unique<RopLayers>();
+        RopTargetLayers &t = ropLayers_->targets[colour];
         const uint8_t cur = ropLayersAt(colour, box);
         const uint8_t next = cur < 255 ? uint8_t(cur + 1) : uint8_t(255);
         if (t.count < kMaxRopBoxes) {
@@ -161,8 +168,10 @@ public:
             return false;
         if (tileOnly_)
             return true;
+        if (!grid_)
+            return false;
         for (uint32_t i = boxCount_; i-- > 0;)
-            if (boxes_[i].overlaps(box))
+            if (grid_->boxes[i].overlaps(box))
                 return true;
         return false;
     }
@@ -194,8 +203,11 @@ public:
             return false;
         if (tileOnly_)
             return boxesShareTile(outOfGridBox_, box);
+        if (!grid_)
+            return false;
         for (uint32_t i = boxCount_; i-- > 0;)
-            if ((boxes_[i].x1 > kGridMax || boxes_[i].y1 > kGridMax) && boxesShareTile(boxes_[i], box))
+            if ((grid_->boxes[i].x1 > kGridMax || grid_->boxes[i].y1 > kGridMax) &&
+                boxesShareTile(grid_->boxes[i], box))
                 return true;
         return false;
     }
@@ -234,9 +246,11 @@ public:
             bound = 2.0 * s * (std::fabs(dx) + std::fabs(dy) + std::fabs(ex) + std::fabs(ey)) + 8.0 * s * s;
             return dx * ey - dy * ex;
         };
+
         struct SlackBox {
             double x0, y0, x1, y1;
         };
+
         const auto boxOf = [](const WindowPoint *pts, uint32_t n) -> SlackBox {
             double x0 = pts[0].x - pts[0].slack, x1 = pts[0].x + pts[0].slack;
             double y0 = pts[0].y - pts[0].slack, y1 = pts[0].y + pts[0].slack;
@@ -392,6 +406,8 @@ private:
     {
         if (box.empty())
             return;
+        if (!grid_)
+            grid_ = std::make_unique<Grid>();
         if (box.x0 < kGridMax && box.y0 < kGridMax) {
             const uint32_t tx0 = box.x0 >> kTileShift;
             const uint32_t tx1 = std::min(box.x1 - 1, kGridMax - 1) >> kTileShift;
@@ -400,7 +416,7 @@ private:
             const uint64_t mask = rowMask(tx0, tx1);
             dirtyTileRows_ |= rowMask(ty0, ty1);
             for (uint32_t ty = ty0; ty <= ty1; ++ty)
-                tiles_[ty] |= mask;
+                grid_->tiles[ty] |= mask;
         }
         if (box.x1 > kGridMax || box.y1 > kGridMax) {
             if (!outOfGrid_) {
@@ -415,7 +431,7 @@ private:
         }
         if (!tileOnly_) {
             if (boxCount_ < kMaxDraws)
-                boxes_[boxCount_++] = box;
+                grid_->boxes[boxCount_++] = box;
             else
                 tileOnly_ = true;
         }
@@ -423,7 +439,7 @@ private:
 
     bool tilesOverlap(const PixelBox &box) const
     {
-        if (box.x0 >= kGridMax || box.y0 >= kGridMax)
+        if (!grid_ || box.x0 >= kGridMax || box.y0 >= kGridMax)
             return false;
         const uint32_t tx0 = box.x0 >> kTileShift;
         const uint32_t tx1 = std::min(box.x1 - 1, kGridMax - 1) >> kTileShift;
@@ -431,7 +447,7 @@ private:
         const uint32_t ty1 = std::min(box.y1 - 1, kGridMax - 1) >> kTileShift;
         const uint64_t mask = rowMask(tx0, tx1);
         for (uint32_t ty = ty0; ty <= ty1; ++ty)
-            if (tiles_[ty] & mask)
+            if (grid_->tiles[ty] & mask)
                 return true;
         return false;
     }
@@ -464,17 +480,25 @@ private:
         uint8_t overflow = 0;
     };
 
+    struct Grid {
+        std::array<PixelBox, kMaxDraws> boxes = {};
+        std::array<uint64_t, kTileGrid> tiles = {};
+    };
+
+    struct RopLayers {
+        std::array<RopTargetLayers, 8> targets = {};
+    };
+
     std::vector<Analysis> pending_;
     PixelBox overflowLimit_ = {};
-    std::array<PixelBox, kMaxDraws> boxes_ = {};
-    std::array<uint64_t, kTileGrid> tiles_ = {};
+    std::unique_ptr<Grid> grid_;
     uint64_t dirtyTileRows_ = 0;
     PixelBox outOfGridBox_ = {};
     uint32_t boxCount_ = 0;
     bool tileOnly_ = false;
     bool outOfGrid_ = false;
     bool lastNonOverlappingQuad_ = false;
-    std::array<RopTargetLayers, 8> ropLayers_ = {};
+    std::unique_ptr<RopLayers> ropLayers_;
 };
 
 }  // namespace gm20b

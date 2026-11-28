@@ -23,7 +23,7 @@ struct SwitchMetalPassEntry {
     uint32_t count, zeta, samples;
     uint8_t turn;
     uint8_t colorMask;
-    bool hasZeta, hasResolve, hasXr;
+    bool occupied, hasZeta, hasResolve, hasXr, visibilityAccumulate;
     std::vector<uint8_t> key;
 };
 
@@ -32,6 +32,9 @@ struct SwitchMetalPassEntry {
 // texture or buffer of this device
 bool gm20bPassKey(__unsafe_unretained MTLRenderPassDescriptor *d, std::vector<uint8_t> &key, uint64_t &hash,
                   bool *hasCounters = nullptr);
+// Direct POD read of a keyed Metal descriptor without copying or messaging it; false falls back to the descriptor copy path.
+bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsafe_unretained MTLRenderPassDescriptor *d,
+                       __unsafe_unretained SwitchMetalRenderEncoder *e, SwitchMetalPass &facts);
 // A command buffer owns its bank from gm20bTakeRecording to gm20bRecordingDone: no trim touches an entry it found.
 SwitchMetalPassEntry *gm20bPassFind(__unsafe_unretained SwitchMetalCommandBuffer *cb, const std::vector<uint8_t> &key,
                                     uint64_t hash);

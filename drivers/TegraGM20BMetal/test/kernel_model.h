@@ -544,6 +544,8 @@ struct Model {
     int submitJob(const TegraGM20BAbiSubmitAddress &address, TegraGM20BAbiExecReply &reply)
     {
         const auto *head = reinterpret_cast<const TegraGM20BAbiJob *>(uintptr_t(address.address));
+        if (address.reserved && address.reserved != head->channel)
+            return kIOReturnBadArgument;
         Slot *s = live(head->channel);
         if (!s || head->set > TegraGM20BMaxResourceSets || !head->set != !head->set_generation)
             return kIOReturnBadArgument;

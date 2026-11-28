@@ -215,6 +215,7 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
     if (b->_recordingReturned)
         return;
     b->_recordingReturned = true;
+    b->_recycledRenderEncoder = nil;
     gm20bPassCacheUnbind(b->_passCache.get());
     constexpr size_t kKeptBytes = 1 << 20;  // (a command buffer of a few megabytes of setBytes: its own, freed)
     uint64_t bytes = 0;

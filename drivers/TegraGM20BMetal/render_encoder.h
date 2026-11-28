@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 #include "alpha_control.h"
@@ -50,15 +51,26 @@ namespace gm20b {
 
 class CommandBuffer;
 
+struct RasterHeld {
+    uint8_t cull = 0, winding = 0, fill = 0;
+    bool bias = true;                                         // polygon offset on: a triangle topology's
+    uint32_t biasConstant = 0, biasSlope = 0, biasClamp = 0;  // float bits
+    enum class Units : uint8_t {
+        Unknown,
+        Format,
+        Unorm24
+    } units = Units::Unknown;
+};
+
 // Persistent tables and heap-backed containers kept across passes by RenderEncoder::remake().
 struct RenderEncoderKept {
     struct Bound {
         uint64_t va = 0;
-        uint32_t size = 0;  // bytes from va (setBytes: its length)
         const Buffer *buffer = nullptr;
         uint64_t offset = 0;
         const uint8_t *cpu = nullptr;  // the bytes at va, where the CPU maps them
         uint64_t resourceVa = 0;
+        uint32_t size = 0;  // bytes from va (setBytes: its length)
         // setBytes: the memory holding it was named, read, for the command buffer's jobs when it was bound (its
         // allocation, or the upload ring commit names), so no draw that only reads it names it again
         bool named = false;
@@ -79,13 +91,13 @@ struct RenderEncoderKept {
     };
 
     struct Touched {
-        uint32_t buffers[3] = {};
+        uint32_t buffers[2] = {};
         StageTextureMask textures[2] = {};
         uint16_t samplers[2] = {};
         uint32_t strides = 0;
     };
 
-    Bound bufs_[3][31]{};
+    Bound bufs_[2][31]{};
     const Texture *textures_[2][kStageTextures]{};  // vertex, fragment (handleStage)
     const Sampler *samplers_[2][kStageSamplers]{};
     Touched touched_;
@@ -95,11 +107,11 @@ struct RenderEncoderKept {
                                    UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
                                    UINT32_MAX, UINT32_MAX, UINT32_MAX};
     PreparedDescriptors descriptors_;
-    SpillUpload spillUploads_[2];  // each stage's argument table as the encoder uploaded it last (spill_table.h)
-    WideDescriptors wideDescriptors_;
+    std::unique_ptr<std::array<SpillUpload, 2>> spillUploads_;
+    std::unique_ptr<WideDescriptors> wideDescriptors_;
     DescriptorBinding descriptorBinding_;
     ViewportArray views_;
-    VisibilityQueries visibility_;
+    std::unique_ptr<VisibilityQueries> visibility_;
     WrittenRegion written_;
     GeometryCache geometryCache_;
     PassUses planned_;
@@ -112,8 +124,8 @@ struct RenderEncoderKept {
     std::vector<bool> tiles_;
 };
 
-// Trivially-destructible per-pass state reset in one placement-new by RenderEncoder::remake().
-struct RenderEncoderPass {
+// Cold per-pass arrays reset selectively by RenderEncoder::remake() via dirty masks.
+struct RenderEncoderCold {
     static constexpr uint32_t kAmplificationMaps = SWITCH_GM20B_AMP_MAX;
 
     struct Tessellation {
@@ -122,43 +134,56 @@ struct RenderEncoderPass {
         bool scaleValid = true;
     };
 
+    PassDesc pass_;
+    Tessellation tess_;
+    uint32_t amplificationViewports_[kAmplificationMaps] = {}, amplificationLayers_[kAmplificationMaps] = {};
+    uint32_t reachScissor_[4] = {};  // a reach draw's Metal scissor and viewport, each bounding the other
+    double reachViewport_[4] = {};
+    uint64_t streamVa_[kPackVertexStreams] = {}, streamLimit_[kPackVertexStreams] = {};
+    uint32_t streamFormat_[kPackVertexStreams] = {};
+    const Texture *shadowOf_[8] = {};
+    bool memoryless_[8] = {};
+};
+
+// Trivially-destructible per-pass hot state reset in one placement-new by RenderEncoder::remake().
+struct RenderEncoderPass {
+    static constexpr uint32_t kInlinePrologueWords = 192;
+
+    enum : uint32_t {
+        kColdTess = 1u << 0,
+        kColdAmp = 1u << 1,
+        kColdReach = 1u << 2,
+    };
+
     struct MovedBindings {
-        uint32_t buffers[3] = {};
+        uint32_t buffers[2] = {};
         StageTextureMask textures[2] = {};  // vertex, fragment (handleStage)
         uint16_t samplers[2] = {};
         bool all = true;
     };
 
-    struct Raster {
-        uint8_t cull = 0, winding = 0, fill = 0;
-        bool bias = true;                                         // polygon offset on: a triangle topology's
-        uint32_t biasConstant = 0, biasSlope = 0, biasClamp = 0;  // float bits
-        enum class Units : uint8_t {
-            Unknown,
-            Format,
-            Unorm24
-        } units = Units::Unknown;
-    };
+    using Raster = RasterHeld;
 
     CommandBuffer *cb_ = nullptr;
     Device *dev_ = nullptr;
-    PassDesc pass_;
     Push p_;
+    uint32_t *inlinePrologueBase_ = nullptr;
+    uint32_t *bodyStart_ = nullptr;
+    uint32_t coldDirty_ = 0;
+    uint16_t streamsBound_ = 0;
+    uint8_t shadowMask_ = 0;
+    uint8_t memorylessMask_ = 0;
+    uint8_t clearableMask_ = 0;
+    uint8_t startStampCount_ = 0;
     uint32_t reachStep_ = 0, reachW_ = 0, reachH_ = 0;
-    uint32_t reachScissor_[4] = {};  // a reach draw's Metal scissor and viewport, each bounding the other
-    double reachViewport_[4] = {};
     const char *reachWhy_ = nullptr;
     const Pipeline *reachTwin_ = nullptr;  // the twin takeReachTwin set
     bool reachCover_ = false;
     const Pipeline *extrasAtBegin_ = nullptr;  // set back by the pass's prologue, before its clears
-    uint32_t *bodyStart_ = nullptr;
-    uint8_t startStampCount_ = 0;
     bool indirectGeometry_ = false;
     mme::DrawParams params_;  // what the channel holds: the context's zeros at a pass's start, put back at its end
-    Tessellation tess_;
     bool tessWordsDirty_ = true;
     uint32_t amplifications_ = 1, amplification_ = 0;
-    uint32_t amplificationViewports_[kAmplificationMaps] = {}, amplificationLayers_[kAmplificationMaps] = {};
     bool amplifying_ = false, amplificationDirty_ = true;
     bool amplificationScratchDirty_ = true;
     mme::AmplificationWords heldAmplification_ = {~0u};
@@ -174,8 +199,6 @@ struct RenderEncoderPass {
     bool spillDirty_ = true;
     uint64_t bindingRevision_ = 0;
     MovedBindings moved_;
-    uint64_t streamVa_[kPackVertexStreams] = {}, streamLimit_[kPackVertexStreams] = {};
-    uint32_t streamFormat_[kPackVertexStreams] = {};
     uint32_t streamFormatKnown_ = 0;
     uint64_t ibVa_ = 0, ibEnd_ = 0;
     uint32_t ibSize_ = 0;
@@ -206,7 +229,7 @@ struct RenderEncoderPass {
     bool zetaShadowCompressed_ = false;  // Device::probeZetaShadow's: zetaShadowOf_ is copied without its decompress
 #endif
     DepthBiasFactors depthBias_;
-    Raster raster_, rasterHeld_;
+    Raster raster_;
     bool depthClamp_ = false;
     bool clipDirty_ = true;
     uint32_t clipHeld_ = 0;        // the channel's SET_VIEWPORT_CLIP_CONTROL since the encoder's first bind
@@ -219,10 +242,7 @@ struct RenderEncoderPass {
     AttachmentWrites attachmentWrites_;
     bool passShaderWrites_ = false;
     bool passWritesMemory_ = false;
-    bool memoryless_[8] = {};
     bool hiddenZeta_ = false;  // pass_.depthStencil.texture is PassDesc::hiddenZeta's backing: the pass declares none
-    const Texture *shadowOf_[8] =
-        {};  // a shadow target's texture, where pass_ holds its pool image (CommandBuffer::render)
     bool called_ = false, drew_ = false, whole_ = false;
     bool mayFetch_ = true;
     bool trackRects_ = false;
@@ -258,7 +278,7 @@ struct RenderEncoderPass {
     const uint8_t *drawIndices_ = nullptr;
     bool drawIndexCpuSafe_ = false;
     uint32_t drawIndexSize_ = 0, drawIndexCount_ = 0;
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_PROBES
     bool anyWritten_ = false;
     uint8_t ropWritten_ = 0, storageWritten_ = 0;
 #endif
@@ -268,7 +288,7 @@ struct RenderEncoderPass {
         rot_;  // the pass's turned plane (rotation.h): its frame is what areaW_, areaH_ and the rectangles count in
 };
 
-class RenderEncoder : private RenderEncoderKept, private RenderEncoderPass {
+class RenderEncoder : private RenderEncoderKept, private RenderEncoderCold, private RenderEncoderPass {
 public:
     RenderEncoder() = default;
     // Made again where it is for a new pass: resets only RenderEncoderPass and touched/active slots in RenderEncoderKept.
@@ -292,10 +312,10 @@ public:
     {
         if (slot >= 31 || stage < 1 || stage > 2)
             return;
-        Bound &old = bufs_[stage][slot];
+        Bound &old = bufs_[stage - 1][slot];
         if (old.va == va && old.size == length && !old.buffer && old.cpu == cpu && old.resourceVa == resourceVa)
             return;
-        old = {va, length, nullptr, 0, cpu, resourceVa, true};
+        old = {va, nullptr, 0, cpu, resourceVa, length, true};
         bufferMoved(stage, slot);
     }
 
@@ -314,7 +334,7 @@ public:
 
     // setVertexAmplificationCount:viewMappings: (amplification.cpp): each draw after draws `count` amplifications, one
     // after another, amplification a through its mapping's viewport and render target offsets (0 past the mappings)
-    using RenderEncoderPass::kAmplificationMaps;
+    using RenderEncoderCold::kAmplificationMaps;
     void setAmplification(uint32_t count, const uint32_t (&viewports)[kAmplificationMaps],
                           const uint32_t (&layers)[kAmplificationMaps]);
 
@@ -651,16 +671,18 @@ private:
     }
 
     // `pl`'s argument tables whose entries moved (`moved`, bit k entry k; every one where `all`)
-    void fillSpills(const Pipeline &pl, uint32_t moved, bool all, SetResiduals &prepared, uint32_t *set);
-    bool writeSetEntry(Pipeline *pl, const PackEntry &e, uint32_t *set, SetResiduals &prepared, const char **why);
+    void fillSpills(const Pipeline &pl, uint32_t moved, bool all, SetResiduals &prepared, uint32_t *set,
+                    bool *memoryChanged = nullptr);
+    bool writeSetEntry(Pipeline *pl, const PackEntry &e, uint32_t *set, SetResiduals &prepared, const char **why,
+                       bool *memoryChanged = nullptr);
     bool anyEntryMoved(const SetEntries &entries) const;
     bool entryMoved(const PackEntry &e) const;
 
     void bufferMoved(int stage, uint32_t slot)
     {
         ++bindingRevision_;
-        moved_.buffers[stage] |= 1u << slot;
-        touched_.buffers[stage] |= 1u << slot;
+        moved_.buffers[stage - 1] |= 1u << slot;
+        touched_.buffers[stage - 1] |= 1u << slot;
         if (stage == 1 || stage == 2)
             rootBufDirty_[stage - 1] |= 1u << slot;
     }
@@ -742,7 +764,7 @@ private:
     void refuseFetch(const Pipeline &pl, FetchRefusal refusal, uint32_t primitive, uint32_t count, uint32_t instances,
                      const char **why);
     DrawGeometry geometry(const Pipeline &pl, uint32_t primitive, int32_t first, uint32_t count, const PixelBox &limit);
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_PROBES
     void countRules(const Pipeline &pl);
 #endif
     void fetchBarrier(Push &p);

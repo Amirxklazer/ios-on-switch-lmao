@@ -313,7 +313,7 @@ uint32_t RenderEncoder::bindingFacts(const Pipeline &pl, const VariantTable *var
         if (u.entry >= entries.size())
             continue;
         const PackEntry &e = entries[u.entry];
-        if (!(bufs_[e.stage][e.slot].va & (kUniformAlignment - 1)))
+        if (!(bufs_[e.stage - 1][e.slot].va & (kUniformAlignment - 1)))
             facts |= AssumeUniformAligned << k;
     }
     for (uint32_t i = 0, k = 0; i < entries.size() && k < kTextureFacts; i++) {

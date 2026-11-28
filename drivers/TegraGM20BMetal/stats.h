@@ -39,3 +39,21 @@
     do {                        \
     } while (false)
 #endif
+
+#ifndef SWITCH_METAL_PROBES
+#define SWITCH_METAL_PROBES 0
+#endif
+#if !SWITCH_METAL_DIAGNOSTICS && SWITCH_METAL_PROBES
+#undef SWITCH_METAL_PROBES
+#define SWITCH_METAL_PROBES 0
+#endif
+#if SWITCH_METAL_PROBES
+#define SWITCH_METAL_PROBE(...) \
+    do {                        \
+        __VA_ARGS__;            \
+    } while (false)
+#else
+#define SWITCH_METAL_PROBE(...) \
+    do {                        \
+    } while (false)
+#endif

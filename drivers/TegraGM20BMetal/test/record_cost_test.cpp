@@ -794,10 +794,12 @@ TEST(GM20BRecordCost, HomeScreenFrameCost)
     struct Shape {
         int passes, draws, binds;
     };
+
     struct Cost {
         double recordUs = 0, workerUs = 0, recordInstr = 0;
         record_count counts{};
     };
+
     const uint8_t zeros[256] = {};
     const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     const auto encode = [&](id<MTLCommandBuffer> cb, Shape shape) {
@@ -814,8 +816,8 @@ TEST(GM20BRecordCost, HomeScreenFrameCost)
             const int mine = shape.draws / shape.passes + (pass < shape.draws % shape.passes ? 1 : 0);
             for (int draw = 0; draw < mine; ++draw) {
                 const float x = float(draw % 8) / 4.0f - 1.0f, y = float(pass % 6) / 3.0f - 1.0f;
-                const float vertices[16] = {x, y, 0, 1, x + 0.25f, y, 0, 1, x, y + 0.3f, 0, 1, x + 0.25f, y + 0.3f, 0,
-                                            1};
+                const float vertices[16] = {x, y,        0, 1, x + 0.25f, y,        0, 1,
+                                            x, y + 0.3f, 0, 1, x + 0.25f, y + 0.3f, 0, 1};
                 for (int k = 0; k < shape.binds; ++k) {
                     [e setVertexBytes:vertices length:sizeof vertices atIndex:1];
                     [e setVertexBytes:identity length:sizeof identity atIndex:2];
@@ -889,6 +891,63 @@ TEST(GM20BRecordCost, HomeScreenFrameCost)
            (moreBinds.recordUs - base.recordUs) / (kHomeDraws * 8.0),
            (moreBinds.recordInstr - base.recordInstr) / (kHomeDraws * 8.0),
            (moreBinds.workerUs - base.workerUs) / (kHomeDraws * 8.0));
+}
+
+TEST(GM20BRecordCost, TypicalPassUsesSingleGpfifoSegment)
+{
+    Bench &b = bench();
+    ASSERT_TRUE(b.device != nil && b.state != nil);
+    const std::vector<MTLRenderPassDescriptor *> into = passes(b, 4);
+    const auto runPasses = [&](int count) -> size_t {
+        size_t beforeJobs = 0;
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            beforeJobs = kernel_model::model.jobs.size();
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [b.queue commandBuffer];
+            for (int p = 0; p < count; ++p) {
+                id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:into[size_t(p)]];
+                [e setRenderPipelineState:b.state];
+                compositorDraw(e, b, p * 2, 0);
+                compositorDraw(e, b, p * 2 + 1, 0);
+                [e endEncoding];
+            }
+            [cb commit];
+            [cb waitUntilCompleted];
+            EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        }
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        size_t pushes = 0;
+        for (size_t i = beforeJobs; i < kernel_model::model.jobs.size(); ++i)
+            pushes += kernel_model::model.jobs[i].pushes.size();
+        return pushes;
+    };
+    (void)runPasses(1);
+    const size_t onePassPushes = runPasses(1);
+    const size_t fourPassPushes = runPasses(4);
+    EXPECT_EQ(fourPassPushes - onePassPushes, 3u);
+}
+
+TEST(GM20BRecordCost, FormatInfoLookupMatchesAllBounds)
+{
+    const uint32_t known[] = {
+        uint32_t(MTLPixelFormatA8Unorm),     uint32_t(MTLPixelFormatR8Unorm),
+        uint32_t(MTLPixelFormatRGBA8Unorm),  uint32_t(MTLPixelFormatBGRA8Unorm),
+        uint32_t(MTLPixelFormatRGBA16Float), uint32_t(MTLPixelFormatBC7_RGBAUnorm),
+        uint32_t(MTLPixelFormatBGR10_XR),    uint32_t(MTLPixelFormatBGRA10_XR_sRGB),
+    };
+    for (uint32_t mtl : known) {
+        const gm20b::FormatInfo *info = gm20b::formatInfo(mtl);
+        ASSERT_NE(info, nullptr) << mtl;
+        EXPECT_EQ(info->mtl, mtl);
+        EXPECT_GT(info->bpp, 0u);
+    }
+    EXPECT_EQ(gm20b::formatInfo(0u), nullptr);
+    EXPECT_EQ(gm20b::formatInfo(559u), nullptr);
+    EXPECT_EQ(gm20b::formatInfo(560u), nullptr);
+    EXPECT_EQ(gm20b::formatInfo(99999u), nullptr);
+    EXPECT_EQ(gm20b::formatInfo(UINT32_MAX), nullptr);
 }
 
 }  // namespace

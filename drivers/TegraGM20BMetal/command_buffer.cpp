@@ -183,6 +183,7 @@ CommandBuffer *Device::begin()
     memcpy(cb.clampRange_, clampRange_, sizeof clampRange_);
     cb.tiledCacheSize_ = tiledCacheSize_;
     cb.ds_ = ds_;
+    cb.rasterHeld_ = rasterHeld_;
     cb.extrasLive_ = extrasLive_;
     cb.heldSegment_ = heldSegment_;
     cb.segmentBinds_ = 0;
@@ -223,9 +224,9 @@ CommandBuffer *Device::begin()
     const EntryForm askedEntry = cb.barrierForms().entry;
     if (const EntryForm entry = entryFormFor(askedEntry); relaxed(entry)) {
         const bool gateEntry = askedEntry == EntryForm::Rule;
-        cb.shaderInvalidate_ = entryOpening(p, entry, gateEntry ? &cb.samplerInvalidate_ : nullptr,
-                                            gateEntry ? &cb.headerInvalidate_ : nullptr,
-                                            gateEntry ? &cb.texDataInvalidate_ : nullptr);
+        cb.shaderInvalidate_ =
+            entryOpening(p, entry, gateEntry ? &cb.samplerInvalidate_ : nullptr,
+                         gateEntry ? &cb.headerInvalidate_ : nullptr, gateEntry ? &cb.texDataInvalidate_ : nullptr);
         SWITCH_METAL_DIAGNOSTIC(cb.taken_.entries++);
     } else {
         p.m(INVALIDATE_SAMPLER_CACHE_NO_WFI, 0);
@@ -484,7 +485,8 @@ bool CommandBuffer::commit(uint32_t &seqno)
             uint32_t(NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE) |
                      NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE));
         const bool newChannel = d.channelGeneration() != entryChannelGen_;
-        const bool tablesDirty = d.k_.exactJobs() && d.tablesWritten_.load(std::memory_order_acquire) != d.tablesInvalidated_;
+        const bool tablesDirty =
+            d.k_.exactJobs() && d.tablesWritten_.load(std::memory_order_acquire) != d.tablesInvalidated_;
         const bool hostDirty = invalidates || memberHostWritten_ || tablesDirty || arenaKindInvalidate_ ||
                                !dirty_.merged().empty() || !heaps_.empty();
         const bool externalSurface = !surfaces_.uses().empty();
@@ -724,6 +726,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
     memcpy(d.clampRange_, clampRange_, sizeof clampRange_);
     d.tiledCacheSize_ = tiledCacheSize_;
     d.ds_ = ds_;
+    d.rasterHeld_ = rasterHeld_;
     d.extrasLive_ = extrasLive_;
     d.heldSegment_ = heldSegment_;
     const uint64_t now = backings_.empty() ? 0 : compClock();

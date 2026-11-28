@@ -250,6 +250,8 @@ struct RenderStateRef {
     uint32_t samplers[2]{};
     uint32_t raster = 0;
     uint32_t uses = 0;
+    std::array<uint16_t, 4> scissor{};
+    uint8_t scissorMode = 0;
     bool usesFinal = false;
 };
 

@@ -1906,6 +1906,7 @@ private:
     bool clampRangeHeld_ = false;
     uint32_t clampRange_[2] = {};
     DepthStencilRegs ds_;  // and its depth/stencil registers
+    RasterHeld rasterHeld_;
     uint32_t tiledCacheSize_ = kTiledCacheDefaultSize;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, Import *> surfaces_;
     // The surfaces being imported with lock_ released (importSurface), each owned by its importing thread until it is

@@ -77,6 +77,8 @@ uint32_t SwitchMetalCommandPlan::captureRender(bool bindingUses)
         state.samplers[stage] = samplers[stage].capture();
     }
     state.raster = raster.capture();
+    state.scissor = currentScissor_;
+    state.scissorMode = currentScissorMode_;
     if (bindingUses && savedResources_[0] != resourceRevision_[0]) {
         mergeUses_.clear();
         for (uint32_t stage = 0; stage < 2; ++stage)
@@ -136,6 +138,8 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
             state.resetCurrent();
         raster.resetCurrent();
         kernel.resetCurrent();
+        currentScissor_ = {};
+        currentScissorMode_ = 0;
         ++renderGeneration_;
         ++kernelGeneration_;
         operation.payload = append(begins_, {c.obj, uint32_t(c.x), c.a});
@@ -202,12 +206,25 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
             if (!renderStates.own(draw.state).usesFinal)
                 ++enc.unfinalDraws;
             if (draw.count && draw.instances) {
-                const uint32_t state = renderStates.own(draw.state).raster;
+                const auto &ref = renderStates.own(draw.state);
+                const uint32_t state = ref.raster;
+                const bool bounded = ref.scissorMode == 1;
+                const uint32_t pixels = bounded ? uint32_t(ref.scissor[2]) * uint32_t(ref.scissor[3]) : 0u;
                 // a raster snapshot is captured after every one before it: a state other than the last group's is new
                 if (lastRasterGroup_ == gm20b::kNoSnapshot || rasterGroups_.own(lastRasterGroup_).state != state) {
                     lastRasterGroup_ = uint32_t(rasterGroups_.size());
-                    rasterGroups_.push_back({state, 0});
+                    rasterGroups_.push_back({state, 0, pixels, bounded});
                     ++enc.rasterCount;
+                } else {
+                    auto &group = rasterGroups_.own(lastRasterGroup_);
+                    if (group.scissorBounded) {
+                        if (bounded) {
+                            if (pixels > group.maxScissorPixels)
+                                group.maxScissorPixels = pixels;
+                        } else {
+                            group.scissorBounded = false;
+                        }
+                    }
                 }
                 ++rasterGroups_.own(lastRasterGroup_).draws;
             }
@@ -347,6 +364,7 @@ void SwitchMetalCommandPlan::setRenderUses(uint32_t state, const std::vector<gm2
 void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint32_t count, uint32_t instances,
                                         uint32_t baseInstance, bool resolvesUses)
 {
+    const bool captured = savedRender_ != renderGeneration_;
     const uint32_t stateIndex = captureRender(!resolvesUses);
     const auto &stateRef = renderStates.own(stateIndex);
     SwitchMetalPlanOperation operation;
@@ -357,13 +375,30 @@ void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint3
         if (!stateRef.usesFinal)
             ++enc.unfinalDraws;
         if (count && instances) {
-            const uint32_t rasterIndex = stateRef.raster;
-            if (lastRasterGroup_ == gm20b::kNoSnapshot || rasterGroups_.own(lastRasterGroup_).state != rasterIndex) {
-                lastRasterGroup_ = uint32_t(rasterGroups_.size());
-                rasterGroups_.push_back({rasterIndex, 0});
-                ++enc.rasterCount;
+            if (!captured && lastRasterGroup_ != gm20b::kNoSnapshot) {
+                ++rasterGroups_.own(lastRasterGroup_).draws;
+            } else {
+                const uint32_t rasterIndex = stateRef.raster;
+                const bool bounded = stateRef.scissorMode == 1;
+                const uint32_t pixels = bounded ? uint32_t(stateRef.scissor[2]) * uint32_t(stateRef.scissor[3]) : 0u;
+                if (lastRasterGroup_ == gm20b::kNoSnapshot ||
+                    rasterGroups_.own(lastRasterGroup_).state != rasterIndex) {
+                    lastRasterGroup_ = uint32_t(rasterGroups_.size());
+                    rasterGroups_.push_back({rasterIndex, 0, pixels, bounded});
+                    ++enc.rasterCount;
+                } else {
+                    auto &group = rasterGroups_.own(lastRasterGroup_);
+                    if (group.scissorBounded) {
+                        if (bounded) {
+                            if (pixels > group.maxScissorPixels)
+                                group.maxScissorPixels = pixels;
+                        } else {
+                            group.scissorBounded = false;
+                        }
+                    }
+                }
+                ++rasterGroups_.own(lastRasterGroup_).draws;
             }
-            ++rasterGroups_.own(lastRasterGroup_).draws;
         }
     } else if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None) {
         recordingError_ = SwitchMetalPlanError::CommandAfterOtherWork;
@@ -536,6 +571,8 @@ void SwitchMetalCommandPlan::clear()
     resourceUses_[0] = resourceUses_[1] = 0;
     forgetRecentRenderUses();
     currentRender_ = currentKernel_ = gm20b::kNoSnapshot;
+    currentScissor_ = {};
+    currentScissorMode_ = 0;
     encoder_ = OpEnd;
     recordingError_ = SwitchMetalPlanError::None;
     encoderBegin_ = 0;

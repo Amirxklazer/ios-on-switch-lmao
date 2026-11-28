@@ -129,9 +129,13 @@ void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         gRM->schedule.push({SwitchMetalScheduleChange::Encoded, cb});
         return;
     }
+    if (cb->_pipelineDeclined.load(std::memory_order_relaxed)) {
+        cb->_published.store(published, std::memory_order_release);
+        return;
+    }
     // Dekker pair with submitLoop's submitAsleep.store(seq_cst) -> _published.load(seq_cst)
     cb->_published.store(published, std::memory_order_seq_cst);
-    if (!cb->_pipelineDeclined.load(std::memory_order_relaxed) && gRM->submitAsleep.load(std::memory_order_seq_cst)) {
+    if (gRM->submitAsleep.load(std::memory_order_seq_cst)) {
         SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffWakes++);
         gRM->schedule.wake();
     }

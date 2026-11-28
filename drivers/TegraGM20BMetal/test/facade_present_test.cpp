@@ -272,16 +272,22 @@ void refusedCommandBufferPresentsNothing()
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusError);
     EXPECT_EQ(refused.presents, 0);
-    ASSERT_EQ(m.promiseCalls.size(), 1u);
-    EXPECT_EQ(m.promiseCalls[0].op, uint32_t(TegraGM20BPromiseWithdraw));
-    ASSERT_EQ(m.promiseCalls[0].handles.size(), 1u);
-    EXPECT_EQ(m.imports.count(m.promiseCalls[0].handles[0]), 1u) << "the surface's import";
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        ASSERT_EQ(m.promiseCalls.size(), 1u);
+        EXPECT_EQ(m.promiseCalls[0].op, uint32_t(TegraGM20BPromiseWithdraw));
+        ASSERT_EQ(m.promiseCalls[0].handles.size(), 1u);
+        EXPECT_EQ(m.imports.count(m.promiseCalls[0].handles[0]), 1u) << "the surface's import";
+    }
     jobsOfDrawn(queue, frame, o.state, nil);  // what the refusal left to write is written first
     const size_t plain = jobsOfDrawn(queue, frame, o.state, nil);
     CountingDrawable *shown = [CountingDrawable new];
     EXPECT_EQ(jobsOfDrawn(queue, frame, o.state, shown), plain);
     EXPECT_EQ(shown.presents, 1);
-    EXPECT_EQ(m.promiseCalls.size(), 1u);
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        EXPECT_EQ(m.promiseCalls.size(), 1u);
+    }
 }
 
 // Held on a shared event nothing signalled, a command buffer promises the IOSurface it writes and arms its bound;
@@ -329,11 +335,14 @@ void heldCommandBufferWithdrawsItsPromise()
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusError);
     EXPECT_EQ(drawable.presents, 0);
-    ASSERT_EQ(m.promiseCalls.size(), 3u);
-    EXPECT_EQ(m.promiseCalls[1].op, uint32_t(TegraGM20BPromiseArm)) << "its bound handed to the kernel";
-    EXPECT_EQ(m.promiseCalls[2].op, uint32_t(TegraGM20BPromiseWithdraw));
-    EXPECT_EQ(m.promiseCalls[2].promise, promise);
-    EXPECT_TRUE(m.promiseCalls[2].handles.empty());
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        ASSERT_EQ(m.promiseCalls.size(), 3u);
+        EXPECT_EQ(m.promiseCalls[1].op, uint32_t(TegraGM20BPromiseArm)) << "its bound handed to the kernel";
+        EXPECT_EQ(m.promiseCalls[2].op, uint32_t(TegraGM20BPromiseWithdraw));
+        EXPECT_EQ(m.promiseCalls[2].promise, promise);
+        EXPECT_TRUE(m.promiseCalls[2].handles.empty());
+    }
 }
 
 // A command buffer that failed as it was recorded, committed behind one whose job the kernel is still taking: its
@@ -399,9 +408,12 @@ void failedWaitReturnsOnceItsWriteIsWithdrawn()
     [failed waitUntilCompleted];
     [ahead waitUntilCompleted];
     EXPECT_EQ(failed.status, MTLCommandBufferStatusError);
-    ASSERT_EQ(m.promiseCalls.size(), 1u);
-    EXPECT_EQ(m.promiseCalls[0].op, uint32_t(TegraGM20BPromiseWithdraw));
-    EXPECT_EQ(m.promiseCalls[0].handles.size(), 1u);
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        ASSERT_EQ(m.promiseCalls.size(), 1u);
+        EXPECT_EQ(m.promiseCalls[0].op, uint32_t(TegraGM20BPromiseWithdraw));
+        EXPECT_EQ(m.promiseCalls[0].handles.size(), 1u);
+    }
 }
 
 // A presenting command buffer that fails as it is recorded (a pass with no visibility buffer, which Metal's validation
@@ -816,7 +828,11 @@ void compositorEarlyScheduledPresentsOnPromiseBeforeLastRangeSubmits()
     dispatch_semaphore_t inJob = dispatch_semaphore_create(0);
     dispatch_semaphore_t releaseJob = dispatch_semaphore_create(0);
     std::atomic<int> jobNo{0};
-    const size_t jobsBefore = m.jobs.size();
+    size_t jobsBefore = 0;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        jobsBefore = m.jobs.size();
+    }
     const kernel_model::HooksCleared cleared;
     std::atomic<size_t> makes{0};
     SemGuard blockGuard{releaseBlock};

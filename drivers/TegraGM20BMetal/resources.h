@@ -199,6 +199,25 @@ struct TextureAsk {
     uint32_t compressKind = 0;
 };
 
+struct UseStamp {
+    mutable uint64_t epoch = 0;
+    mutable uint64_t va = 0;
+    mutable uint64_t bytes = 0;
+    mutable const void *import = nullptr;
+    mutable uint8_t access = 0;
+
+    UseStamp() = default;
+
+    UseStamp(const UseStamp &) noexcept
+    {}
+
+    UseStamp &operator=(const UseStamp &) noexcept
+    {
+        epoch = 0;
+        return *this;
+    }
+};
+
 struct Texture {
     struct StorageRange {
         uint64_t va = 0, bytes = 0;
@@ -384,6 +403,7 @@ struct Texture {
     uint8_t rotation = 0;
     uint64_t dirtyId = 0;
     mutable uint64_t cpuDirtyGen = 1;
+    mutable UseStamp useStamp;
     bool volatileState = false;
     bool purged = false;
     uint64_t volatileEpoch = 0;
@@ -451,6 +471,11 @@ struct Buffer {
     // Bumped on CPU access/uploads; cleared per job once L2_SYSMEM_INVALIDATE covers it.
     mutable uint64_t cpuDirtyGen = 1;
     mutable uint64_t cpuSeenGen = 0;
+    mutable uint64_t useEpoch = 0;
+    mutable uint64_t useVa = 0;
+    mutable uint64_t useBytes = 0;
+    mutable const void *useImport = nullptr;
+    mutable uint8_t useAccess = 0;
     bool volatileState = false;
     bool purged = false;
     uint64_t volatileEpoch = 0;

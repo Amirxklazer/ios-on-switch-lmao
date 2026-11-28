@@ -20,10 +20,7 @@ void RenderEncoder::setBytes(int stage, uint32_t slot, const void *bytes, uint32
     uint8_t *m = dev_->alloc(dev_->upload_, chunk ? chunk : kUboChunk, kUboChunk, va);
     memcpy(m, bytes, length);
     memset(m + length, 0, (chunk ? chunk : kUboChunk) - length);
-    bufs_[stage][slot] = {va, length, nullptr, 0,
-                          m};  // m2v binds the Metal length (its upload chunks are 256-byte aligned)
-    bufs_[stage][slot].resourceVa = dev_->upload_.bo.va;
-    bufs_[stage][slot].named = true;
+    bufs_[stage - 1][slot] = {va, nullptr, 0, m, dev_->upload_.bo.va, length, true};
     bufferMoved(stage, slot);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.uploadBytes += chunk);
 }
@@ -33,11 +30,11 @@ void RenderEncoder::setBytesAt(int stage, uint32_t slot, uint64_t va, uint32_t l
 {
     if (slot >= 31 || stage < 1 || stage > 2)
         return;
-    const Bound &old = bufs_[stage][slot];
+    const Bound &old = bufs_[stage - 1][slot];
     const uint64_t resourceVa = allocation ? allocation->va : va;
     if (old.va == va && old.size == length && !old.buffer && old.cpu == cpu && old.resourceVa == resourceVa)
         return;
-    bufs_[stage][slot] = {va, length, nullptr, 0, cpu, resourceVa, allocation != nullptr};
+    bufs_[stage - 1][slot] = {va, nullptr, 0, cpu, resourceVa, length, allocation != nullptr};
     if (allocation) {
         cb_->use(*allocation, false);
         if (allocation->hostVisible && !allocation->wc)
@@ -50,23 +47,27 @@ void RenderEncoder::setBuffer(int stage, uint32_t slot, const Buffer *b, uint64_
 {
     if (slot >= 31 || stage < 1 || stage > 2)
         return;
-    const Bound next =
-        b ? Bound{b->va + offset, uint32_t(std::min<uint64_t>(b->length - std::min(offset, b->length), 0xffffffffu)), b,
-                  offset, b->cpu && offset < b->length ? b->cpu + offset : nullptr}
-          : Bound{};
-    const Bound &old = bufs_[stage][slot];
+    const Bound next = b ? Bound{b->va + offset,
+                                 b,
+                                 offset,
+                                 b->cpu && offset < b->length ? b->cpu + offset : nullptr,
+                                 0,
+                                 uint32_t(std::min<uint64_t>(b->length - std::min(offset, b->length), 0xffffffffu)),
+                                 false}
+                         : Bound{};
+    const Bound &old = bufs_[stage - 1][slot];
     if (old.va == next.va && old.size == next.size && old.buffer == next.buffer && old.offset == next.offset &&
         old.cpu == next.cpu)
         return;
-    bufs_[stage][slot] = next;
+    bufs_[stage - 1][slot] = next;
     bufferMoved(stage, slot);
 }
 
 void RenderEncoder::setBufferOffset(int stage, uint32_t slot, uint64_t offset)
 {
-    if (slot >= 31 || stage < 1 || stage > 2 || !bufs_[stage][slot].buffer)
+    if (slot >= 31 || stage < 1 || stage > 2 || !bufs_[stage - 1][slot].buffer)
         return;
-    setBuffer(stage, slot, bufs_[stage][slot].buffer, offset);
+    setBuffer(stage, slot, bufs_[stage - 1][slot].buffer, offset);
 }
 
 void RenderEncoder::setScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
@@ -137,9 +138,12 @@ void RenderEncoder::setViewports(const double (*viewports)[6], uint32_t count)
 {
     count = std::clamp(count, 1u, kMaxViewports);
     setViewport(viewports[0][0], viewports[0][1], viewports[0][2], viewports[0][3], viewports[0][4], viewports[0][5]);
-    for (uint32_t j = 1; j < count; j++) {
-        viewportWords(viewports[j], views_.viewport[j]);
-        std::copy_n(viewports[j], 4, views_.vp[j]);
+    if (count > 1) {
+        ViewportArray::Extra &extra = views_.ensure();
+        for (uint32_t j = 1; j < count; j++) {
+            viewportWords(viewports[j], extra.viewport[j]);
+            std::copy_n(viewports[j], 4, extra.vp[j]);
+        }
     }
     views_.dirtyViewports |= ((1u << count) - 1) & ~1u;
     views_.viewports = count;
@@ -149,8 +153,11 @@ void RenderEncoder::setScissors(const uint32_t (*rects)[4], uint32_t count)
 {
     count = std::clamp(count, 1u, kMaxViewports);
     setScissor(rects[0][0], rects[0][1], rects[0][2], rects[0][3]);
-    for (uint32_t j = 1; j < count; j++)
-        views_.scissor[j] = scissorBox(rects[j], areaW_, areaH_);
+    if (count > 1) {
+        ViewportArray::Extra &extra = views_.ensure();
+        for (uint32_t j = 1; j < count; j++)
+            extra.scissor[j] = scissorBox(rects[j], areaW_, areaH_);
+    }
     views_.dirtyScissors |= ((1u << count) - 1) & ~1u;
     views_.scissors = count;
 }

@@ -21,9 +21,11 @@ static id<MTLRenderCommandEncoder> openKeptPass(__unsafe_unretained SwitchMetalC
                                                 const SwitchMetalPassEntry &kept)
 {
     __unsafe_unretained MTLRenderPassDescriptor *pass = kept.pass;
-    gm20bRetain(cb, pass);
+    if (pass)
+        gm20bRetain(cb, pass);
     e->_pass = pass;
-    e->_passShared = true;
+    e->_passShared = pass != nil;
+    e->_visibilityAccumulate = kept.visibilityAccumulate;
     e->_passAt = uint32_t(cb->_passes.size());
     SwitchMetalPass &facts = cb->_passes.emplace_back(kept.facts);
     facts.compressed = 0;
@@ -104,21 +106,94 @@ void gm20bOwnPass(SwitchMetalRenderEncoder *e)
     _encFailed = false;
 }
 
+static NSUInteger (*gRetainCountIMP)(id, SEL) = nullptr;
+static SEL gRetainCountSel = nullptr;
+
+static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
+{
+    e->_ended = false;
+    e->_pipe = nil;
+    e->_bufBound[0] = e->_bufBound[1] = 0;
+    e->_cubicMask[0] = e->_cubicMask[1] = 0;
+    e->_sampRecorded[0] = e->_sampRecorded[1] = 0;
+    e->_sampEpoch = 0;
+    e->_formVariant = e->_sampledVariant = nullptr;
+    e->_formSamplers[0] = e->_formSamplers[1] = 0;
+    e->_cubicTextures[0] = {};
+    e->_cubicTextures[1] = {};
+    e->_sampledSlots = {};
+    e->_eligibility = e->_checkedEligibility = 0;
+    e->_checkedEpoch = 0;
+    e->_checkedPipeline = nullptr;
+    e->_drawn = nullptr;
+    e->_drawnVariant = nullptr;
+    memset(e->_formats, 0, sizeof(e->_formats));
+    e->_count = 0;
+    e->_zeta = 0;
+    e->_samples = 0;
+    e->_turn = 0;
+    e->_passAt = 0;
+    e->_ds = gm20b::DepthStencilDesc{};
+    e->_pass = nil;
+    e->_passShared = false;
+    e->_hasForms = false;
+    e->_renderAt = 0;
+    e->_visibility = nil;
+    e->_visibilityAccumulate = false;
+    e->_drew = false;
+    e->_tessFactors = nil;
+    e->_tessFactorOffset = e->_tessFactorStride = 0;
+    e->_tessScale = 0;
+    e->_tessScaleSet = NO;
+}
+
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(__unsafe_unretained MTLRenderPassDescriptor *)d
 {
     SWITCH_API(ApiEncoder);
-    SwitchMetalRenderEncoder *e =
-        (__bridge_transfer SwitchMetalRenderEncoder *)gm20bPoolNew([SwitchMetalRenderEncoder class]);
+    __unsafe_unretained SwitchMetalRenderEncoder *recycled = !_commandLog ? _recycledRenderEncoder : nil;
+    SwitchMetalRenderEncoder *e = nil;
+    if (recycled && recycled->_ended && !recycled->_label && !recycled->_traceId && recycled->_counterPending.empty()) {
+        if (!gRetainCountIMP) {
+            gRetainCountSel = sel_registerName("retainCount");
+            gRetainCountIMP = (NSUInteger (*)(id, SEL))class_getMethodImplementation([NSObject class], gRetainCountSel);
+        }
+        if (gRetainCountIMP(recycled, gRetainCountSel) == 1) {
+            resetRenderEncoder(recycled);
+            e = recycled;
+        }
+    }
+    if (!e) {
+        e = (__bridge_transfer SwitchMetalRenderEncoder *)gm20bPoolNew([SwitchMetalRenderEncoder class]);
+        if (!_commandLog)
+            _recycledRenderEncoder = e;
+    }
     [self begin:e];
     std::vector<uint8_t> &key = _passKey;
     uint64_t hash = 0;
     bool counters = false;
     const bool keyed = gm20bPassKey(d, key, hash, &counters);
-    if (keyed)
+    if (keyed) {
         if (const SwitchMetalPassEntry *kept = gm20bPassFind(self, key, hash)) {
-            SWITCH_METAL_STAT(gm20b::countPass(gm20b::PassOpen::Hit));
-            return openKeptPass(self, e, *kept);
+            if (!_commandLog || kept->pass) {
+                SWITCH_METAL_STAT(gm20b::countPass(gm20b::PassOpen::Hit));
+                return openKeptPass(self, e, *kept);
+            }
         }
+        if (!_commandLog) {
+            SwitchMetalPass fastFacts;
+            if (gm20bPassReadFast(self, d, e, fastFacts)) {
+                e->_pass = nil;
+                e->_passShared = false;
+                e->_passAt = uint32_t(_passes.size());
+                _passes.emplace_back(fastFacts);
+                e->_renderAt = _plan.size();
+                gm20bBeginKeptRender(self, nil, e->_passAt);
+                SWITCH_METAL_STAT(gm20b::countPass(gm20b::PassOpen::Kept));
+                gm20bPassKeep(self, key, hash, nil, fastFacts, e);
+                return (id<MTLRenderCommandEncoder>)e;
+            }
+        }
+    }
     const uint8_t zetaAspects = (d.depthAttachment.texture ? 1u : 0u) | (d.stencilAttachment.texture ? 2u : 0u);
     MTLRenderPassDescriptor *pass = [d copy];
     bool skipped = gm20bPassAsApple(self, pass);

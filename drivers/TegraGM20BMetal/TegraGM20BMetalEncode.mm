@@ -243,69 +243,6 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
         if (__unsafe_unretained SwitchMetalBuffer *buffer = (__bridge SwitchMetalBuffer *)use.facts.cpuBuffer)
             rc->requirePitch(buffer->_raw.import, use.access & gm20b::ResourceUse::Write);
     };
-    buffers(pitchBuffer);
-    bool hasNativePlaneWrite = false;
-    textures([&](const SwitchMetalRangeResource &use) {
-        pitchBuffer(use);
-        __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
-        const bool writes = use.access & gm20b::ResourceUse::Write;
-        const bool eligibleNativeWrite =
-            writes && !(use.access & gm20b::ResourceUse::Explicit) && !(use.access & gm20b::ResourceUse::Sample) &&
-            texture->_raw.nativePlane != ~0u && texture->_raw.import && !texture->_raw.planar && !texture->_raw.ycbcr &&
-            !texture->_raw.standIn && !texture->_raw.rotation && !texture->_raw.luma && !texture->_raw.chroma &&
-            texture->_raw.type == gm20b::fx::kTexTwoD;
-        if (eligibleNativeWrite) {
-            hasNativePlaneWrite = true;
-            return;
-        }
-        if (writes || (use.access & gm20b::ResourceUse::Explicit) || !(use.access & gm20b::ResourceUse::Sample)) {
-            rc->requirePitch(texture->_raw.import, writes);
-            for (const gm20b::Texture *plane : {texture->_raw.luma, texture->_raw.chroma})
-                if (plane)
-                    rc->requirePitch(plane->import, writes);
-        }
-    });
-    if (hasNativePlaneWrite) {
-        for (size_t at = from; at < to; ++at) {
-            const Cmd c = cb_->_plan.legacy(at);
-            if (c.op == OpBlit || c.op == OpCompute) {
-                const size_t end = std::min(cb_->_plan.encoderEnd(at), to);
-                cb_->_plan.forEachResource(
-                    at, end, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
-                        __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
-                        if (texture->_raw.nativePlane != ~0u)
-                            rc->requirePitch(texture->_raw.import, use.access & gm20b::ResourceUse::Write);
-                    });
-            } else if (c.op == OpRender) {
-                const SwitchMetalPass &pass = cb_->_passes[c.x];
-                for (const SwitchMetalPass::Color &a : pass.color) {
-                    if (__unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)a.texture;
-                        t && t->_raw.nativePlane != ~0u &&
-                        (a.level || a.slice || pass.layers > 1 || a.resolve || t->_raw.planarStandIn ||
-                         t->_raw.planar || t->_raw.ycbcr || t->_raw.standIn || t->_raw.rotation))
-                        rc->requirePitch(t->_raw.import, true);
-                    if (__unsafe_unretained SwitchMetalTexture *r = (SwitchMetalTexture *)a.resolve;
-                        r && r->_raw.nativePlane != ~0u)
-                        rc->requirePitch(r->_raw.import, true);
-                }
-            }
-        }
-        textures([&](const SwitchMetalRangeResource &use) {
-            if (!(use.access & gm20b::ResourceUse::Write))
-                return;
-            __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
-            if (texture->_raw.nativePlane != ~0u && rc->writeTexture(&texture->_raw) == &texture->_raw)
-                rc->requirePitch(texture->_raw.import, true);
-        });
-    }
-    textures([&](const SwitchMetalRangeResource &use) {
-        if (!(use.access & gm20b::ResourceUse::Sample))
-            return;
-        __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
-        for (const gm20b::Texture *plane : {&texture->_raw, texture->_raw.luma, texture->_raw.chroma})
-            if (plane && plane->nativePlane != ~0u && rc->readTexture(plane) == plane)
-                rc->requirePitch(plane->import, false);
-    });
     const auto cleanBuffer = [&](const SwitchMetalRangeResource &use) {
         const bool write = use.access & gm20b::ResourceUse::Write;
         if (__unsafe_unretained SwitchMetalBuffer *buffer = (__bridge SwitchMetalBuffer *)use.facts.cpuBuffer;
@@ -314,13 +251,94 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
             rc->clean(buffer->_raw.cpu, buffer->_raw.length, write);
     };
     buffers([&](const SwitchMetalRangeResource &use) {
+        pitchBuffer(use);
         cleanBuffer(use);
         useBuffer(rc, (__bridge SwitchMetalBuffer *)use.object, use.access & gm20b::ResourceUse::Write);
     });
+    const auto isNativePlane = [](const gm20b::Texture &t) {
+        return t.nativePlane != ~0u || (t.luma && t.luma->nativePlane != ~0u) ||
+               (t.chroma && t.chroma->nativePlane != ~0u);
+    };
+    bool hasNativePlaneWrite = false;
+    bool hasNativePlane = false;
     textures([&](const SwitchMetalRangeResource &use) {
-        cleanBuffer(use);
-        useTexture(rc, (__bridge SwitchMetalTexture *)use.object, use.access & gm20b::ResourceUse::Write);
+        pitchBuffer(use);
+        __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
+        const bool writes = use.access & gm20b::ResourceUse::Write;
+        const bool nativePlane = isNativePlane(texture->_raw);
+        if (nativePlane) {
+            hasNativePlane = true;
+            const bool eligibleNativeWrite =
+                writes && !(use.access & gm20b::ResourceUse::Explicit) && !(use.access & gm20b::ResourceUse::Sample) &&
+                texture->_raw.nativePlane != ~0u && texture->_raw.import && !texture->_raw.planar &&
+                !texture->_raw.ycbcr && !texture->_raw.standIn && !texture->_raw.rotation && !texture->_raw.luma &&
+                !texture->_raw.chroma && texture->_raw.type == gm20b::fx::kTexTwoD;
+            if (eligibleNativeWrite) {
+                hasNativePlaneWrite = true;
+                return;
+            }
+        }
+        if (writes || (use.access & gm20b::ResourceUse::Explicit) || !(use.access & gm20b::ResourceUse::Sample)) {
+            rc->requirePitch(texture->_raw.import, writes);
+            for (const gm20b::Texture *plane : {texture->_raw.luma, texture->_raw.chroma})
+                if (plane)
+                    rc->requirePitch(plane->import, writes);
+        }
+        if (!nativePlane) {
+            cleanBuffer(use);
+            useTexture(rc, texture, writes);
+        }
     });
+    if (hasNativePlane) {
+        if (hasNativePlaneWrite) {
+            for (size_t at = from; at < to; ++at) {
+                const Cmd c = cb_->_plan.legacy(at);
+                if (c.op == OpBlit || c.op == OpCompute) {
+                    const size_t end = std::min(cb_->_plan.encoderEnd(at), to);
+                    cb_->_plan.forEachResource(
+                        at, end, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
+                            __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
+                            if (texture->_raw.nativePlane != ~0u)
+                                rc->requirePitch(texture->_raw.import, use.access & gm20b::ResourceUse::Write);
+                        });
+                } else if (c.op == OpRender) {
+                    const SwitchMetalPass &pass = cb_->_passes[c.x];
+                    for (const SwitchMetalPass::Color &a : pass.color) {
+                        if (__unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)a.texture;
+                            t && t->_raw.nativePlane != ~0u &&
+                            (a.level || a.slice || pass.layers > 1 || a.resolve || t->_raw.planarStandIn ||
+                             t->_raw.planar || t->_raw.ycbcr || t->_raw.standIn || t->_raw.rotation))
+                            rc->requirePitch(t->_raw.import, true);
+                        if (__unsafe_unretained SwitchMetalTexture *r = (SwitchMetalTexture *)a.resolve;
+                            r && r->_raw.nativePlane != ~0u)
+                            rc->requirePitch(r->_raw.import, true);
+                    }
+                }
+            }
+            textures([&](const SwitchMetalRangeResource &use) {
+                if (!(use.access & gm20b::ResourceUse::Write))
+                    return;
+                __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
+                if (texture->_raw.nativePlane != ~0u && rc->writeTexture(&texture->_raw) == &texture->_raw)
+                    rc->requirePitch(texture->_raw.import, true);
+            });
+        }
+        textures([&](const SwitchMetalRangeResource &use) {
+            if (!(use.access & gm20b::ResourceUse::Sample))
+                return;
+            __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
+            for (const gm20b::Texture *plane : {&texture->_raw, texture->_raw.luma, texture->_raw.chroma})
+                if (plane && plane->nativePlane != ~0u && rc->readTexture(plane) == plane)
+                    rc->requirePitch(plane->import, false);
+        });
+        textures([&](const SwitchMetalRangeResource &use) {
+            __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
+            if (!isNativePlane(texture->_raw))
+                return;
+            cleanBuffer(use);
+            useTexture(rc, texture, use.access & gm20b::ResourceUse::Write);
+        });
+    }
     cb_->_plan.forEachResource(from, to, SwitchMetalResourceKind::Heap, [&](const SwitchMetalRangeResource &use) {
         if (__unsafe_unretained SwitchMetalHeap *heap = (__bridge SwitchMetalHeap *)use.object; heap->_members)
             rc->useHeap(*heap->_members);

@@ -98,9 +98,34 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
                 return true;
             });
         break;
+    case OpScissor: {
+        const uint16_t count = std::max<uint16_t>(c.index, 1);
+        const uint32_t sx = c.a, sy = c.b, sw = uint32_t(c.c >> 32), sh = uint32_t(c.c);
+        if (count == 1 && (sx | sy | sw | sh) <= 0xFFFFu) {
+            const std::array<uint16_t, 4> value{uint16_t(sx), uint16_t(sy), uint16_t(sw), uint16_t(sh)};
+            if (currentScissorMode_ == 1 && currentScissor_ == value)
+                break;
+            if (currentScissorMode_ == 2) {
+                raster.update([&](gm20b::RasterState &state) {
+                    if (!(state.set & gm20b::RasterState::Scissor))
+                        return false;
+                    state.set &= ~gm20b::RasterState::Scissor;
+                    state.scissor = {};
+                    state.scissors = 1;
+                    state.scissorsAt = 0;
+                    return true;
+                });
+            }
+            currentScissor_ = value;
+            currentScissorMode_ = 1;
+            changed = true;
+            break;
+        }
+        currentScissorMode_ = 2;
+        [[fallthrough]];
+    }
     case OpPipeline:
     case OpDepthStencil:
-    case OpScissor:
     case OpViewport:
     case OpCull:
     case OpWinding:

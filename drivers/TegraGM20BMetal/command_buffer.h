@@ -416,8 +416,61 @@ private:
         noteArenaKindSlow(arena);
     }
 
+    class UseStampTracker {
+    public:
+        UseStampTracker()
+        {
+            clear();
+        }
+
+        void clear()
+        {
+            static std::atomic<uint64_t> next{1};
+            epoch_ = next.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        bool named(const Buffer *buffer, uint64_t va, uint64_t bytes, const void *import, bool write) const
+        {
+            const uint8_t bit = write ? 2u : 1u;
+            if (buffer->useEpoch == epoch_ && buffer->useVa == va && buffer->useBytes == bytes &&
+                buffer->useImport == import) {
+                if (buffer->useAccess & bit)
+                    return true;
+                buffer->useAccess |= bit;
+                return false;
+            }
+            buffer->useEpoch = epoch_;
+            buffer->useVa = va;
+            buffer->useBytes = bytes;
+            buffer->useImport = import;
+            buffer->useAccess = bit;
+            return false;
+        }
+
+        bool named(const Texture *texture, uint64_t va, uint64_t bytes, const void *import, bool write) const
+        {
+            const uint8_t bit = write ? 2u : 1u;
+            const UseStamp &s = texture->useStamp;
+            if (s.epoch == epoch_ && s.va == va && s.bytes == bytes && s.import == import) {
+                if (s.access & bit)
+                    return true;
+                s.access |= bit;
+                return false;
+            }
+            s.epoch = epoch_;
+            s.va = va;
+            s.bytes = bytes;
+            s.import = import;
+            s.access = bit;
+            return false;
+        }
+
+    private:
+        uint64_t epoch_ = 0;
+    };
+
     void noteArenaKindSlow(const ArenaStorage *arena);
-    UseMemo named_;  // (use_memo.h)
+    UseStampTracker named_;
     JobVisibility visibility_ = JobVisibility::Legacy;
     bool externalWrites_ = false;
     bool volatileWrites_ = false;
@@ -485,7 +538,8 @@ private:
     uint32_t sampleMaskHeld_ = ~0u;  // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
     bool clampRangeHeld_ = false;
     uint32_t clampRange_[2] = {};
-    DepthStencilRegs ds_;                   // and its depth/stencil registers
+    DepthStencilRegs ds_;  // and its depth/stencil registers
+    RasterHeld rasterHeld_;
     const Pipeline *extrasLive_ = nullptr;  // and the state whose extras it holds (Pipeline::restore)
     HeldSegment heldSegment_;               // and the state segment its registers hold
     uint32_t segmentBinds_ = 0;             // its own (segmentBindBudget)

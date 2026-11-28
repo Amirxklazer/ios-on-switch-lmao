@@ -48,8 +48,8 @@ uint64_t CommandBuffer::zcullSlot(uint64_t zetaVa, uint64_t bytes, int &slot)
     const auto takeSlot = [&]() -> int {
         const ZcullCarry &carry = d.zcullCarry_;
         const uint64_t reserved = carry.live(d.channelGeneration(), d.lastSubmitted()) ? carry.owner
-                                  : !carry.persistent.empty()                        ? ZcullCarry::kPersistentOwner
-                                                                                     : 0;
+                                  : !carry.persistent.empty()                          ? ZcullCarry::kPersistentOwner
+                                                                                       : 0;
         return d.zcullSlots_.take(zcullOwner_, reserved, slotBytes, [&d](Bo &bo, uint64_t n) {
             return d.makeZcullSlot(bo, n);
         });
@@ -67,7 +67,7 @@ uint64_t CommandBuffer::zcullSlot(uint64_t zetaVa, uint64_t bytes, int &slot)
 
 void RenderEncoder::clearTouchedBindings()
 {
-    for (uint32_t stage = 0; stage < 3; stage++)
+    for (uint32_t stage = 0; stage < 2; stage++)
         for (uint32_t slots = touched_.buffers[stage]; slots; slots &= slots - 1)
             bufs_[stage][__builtin_ctz(slots)] = Bound{};
     using Words = SlotMaskWords<StageTextureMask>;
@@ -88,16 +88,47 @@ void RenderEncoder::remake()
     static_assert(std::is_trivially_destructible_v<RenderEncoderPass>,
                   "RenderEncoderPass must be trivially destructible");
     const bool clearGeometry = !cb_ || cb_->geometryRevision_ == 0;
+    const uint32_t cold = coldDirty_;
+    const uint16_t streams = streamsBound_;
+    const uint8_t shadows = shadowMask_;
+    const uint8_t memless = memorylessMask_;
+    pass_.count = 0;
+    pass_.depthStencil.texture = nullptr;
+    if (cold) {
+        if (cold & kColdTess)
+            tess_ = Tessellation{};
+        if (cold & kColdAmp) {
+            memset(amplificationViewports_, 0, sizeof(amplificationViewports_));
+            memset(amplificationLayers_, 0, sizeof(amplificationLayers_));
+        }
+        if (cold & kColdReach) {
+            memset(reachScissor_, 0, sizeof(reachScissor_));
+            memset(reachViewport_, 0, sizeof(reachViewport_));
+        }
+    }
+    for (uint16_t s = streams; s; s &= uint16_t(s - 1)) {
+        const uint32_t idx = uint32_t(__builtin_ctz(s));
+        streamVa_[idx] = 0;
+        streamLimit_[idx] = 0;
+    }
+    for (uint8_t m = shadows; m; m &= uint8_t(m - 1))
+        shadowOf_[__builtin_ctz(m)] = nullptr;
+    for (uint8_t m = memless; m; m &= uint8_t(m - 1))
+        memoryless_[__builtin_ctz(m)] = false;
     auto *const pass = static_cast<RenderEncoderPass *>(this);
     new (pass) RenderEncoderPass();
     clearTouchedBindings();
     descriptors_.resetLight();
-    spillUploads_[0].forget();
-    spillUploads_[1].forget();
-    wideDescriptors_.forget();
+    if (spillUploads_) {
+        (*spillUploads_)[0].forget();
+        (*spillUploads_)[1].forget();
+    }
+    if (wideDescriptors_)
+        wideDescriptors_->forget();
     descriptorBinding_.reset();
     views_.reset();
-    visibility_.clear();
+    if (visibility_)
+        visibility_->clear();
     written_.clear();
     written_.clearRopLayers();
     planned_.reset();
@@ -260,6 +291,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
                 return refused(kNoMemory);
             e.pass_.color[j].texture = b;
             e.shadowOf_[j] = t;
+            e.shadowMask_ |= uint8_t(1u << j);
             backings_.push_back(b);
             continue;
         }
@@ -270,6 +302,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
                 return refused(kNoMemory);
             e.pass_.color[j].texture = b;
             e.memoryless_[j] = true;
+            e.memorylessMask_ |= uint8_t(1u << j);
             backings_.push_back(b);
         }
     }
@@ -382,8 +415,10 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         const ColorAttachment &a = e.pass_.color[j];
         if (!a.texture)
             continue;
-        if (a.load != ColorAttachment::Load)
+        if (a.load != ColorAttachment::Load) {
             e.attachmentWrites_.rop |= uint8_t(1u << j);
+            e.clearableMask_ |= uint8_t(1u << j);
+        }
         if (!e.shadowOf_[j] && a.texture->storageRange().gpuVolatile)
             volatileColor = true;
         const bool mem = e.memoryless_[j];

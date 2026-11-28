@@ -24,8 +24,10 @@
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index
 {
     if (index < 8) {
-        gm20bOwnPass(self);
-        _pass.colorAttachments[index].storeAction = action;
+        if (_pass) {
+            gm20bOwnPass(self);
+            _pass.colorAttachments[index].storeAction = action;
+        }
         _cb->_passes[_passAt].color[index].store = action;
     }
 }
@@ -62,14 +64,20 @@ static MTLStoreAction decideZetaStore(SwitchMetalRenderEncoder *e, uint32_t aspe
 
 - (void)setDepthStoreAction:(MTLStoreAction)action
 {
-    gm20bOwnPass(self);
-    _pass.depthAttachment.storeAction = decideZetaStore(self, 0, action);
+    const MTLStoreAction decided = decideZetaStore(self, 0, action);
+    if (_pass) {
+        gm20bOwnPass(self);
+        _pass.depthAttachment.storeAction = decided;
+    }
 }
 
 - (void)setStencilStoreAction:(MTLStoreAction)action
 {
-    gm20bOwnPass(self);
-    _pass.stencilAttachment.storeAction = decideZetaStore(self, 1, action);
+    const MTLStoreAction decided = decideZetaStore(self, 1, action);
+    if (_pass) {
+        gm20bOwnPass(self);
+        _pass.stencilAttachment.storeAction = decided;
+    }
 }
 
 void visibilityError(SwitchMetalCommandBuffer *cb, uint64_t mode, uint64_t offset, const char *why)
@@ -130,8 +138,9 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
         ask.offset = offset;
         ask.gm20bBuffer = gm20bAsBuffer(results) != nil;
         ask.bufferLength = ask.gm20bBuffer ? ((SwitchMetalBuffer *)results)->_raw.length : 0;
-        accumulate = [_pass respondsToSelector:@selector(visibilityResultType)] &&
-                     [[(id)_pass valueForKey:@"visibilityResultType"] integerValue] != 0;
+        accumulate = _pass ? ([_pass respondsToSelector:@selector(visibilityResultType)] &&
+                              [[(id)_pass valueForKey:@"visibilityResultType"] integerValue] != 0)
+                           : _visibilityAccumulate;
         if (const char *why = gm20b::visibilityRefusal(ask)) {
             visibilityError(_cb, mode, offset, why);
             return failCommandBuffer(_cb,
@@ -152,7 +161,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
                    indexCount:(NSUInteger)count
                     indexType:(MTLIndexType)indexType
-                  indexBuffer:(id<MTLBuffer>)buffer
+                  indexBuffer:(__unsafe_unretained id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex
@@ -166,7 +175,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
         return skip(_cb, PredEncIndexedRange, offset, indexType, "an index type Metal has none of: the draw skipped");
     if (![self checkDraw])
         return;
-    [_cb retain:buffer];
+    gm20bRetain(_cb, buffer);
     Cmd m = cmd(OpDrawIndexed, uint8_t(type));
     m.a = uint32_t(count);
     m.b = uint32_t(indexType);
@@ -182,7 +191,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
                    indexCount:(NSUInteger)count
                     indexType:(MTLIndexType)indexType
-                  indexBuffer:(id<MTLBuffer>)buffer
+                  indexBuffer:(__unsafe_unretained id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances
 {
@@ -200,7 +209,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
                    indexCount:(NSUInteger)count
                     indexType:(MTLIndexType)indexType
-                  indexBuffer:(id<MTLBuffer>)buffer
+                  indexBuffer:(__unsafe_unretained id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset
 {
     SWITCH_API(ApiDraw);
@@ -325,7 +334,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     [_cb record:m];
 }
 
-- (void)setDepthStencilState:(id<MTLDepthStencilState>)s
+- (void)setDepthStencilState:(__unsafe_unretained id<MTLDepthStencilState>)s
 {
     __unsafe_unretained SwitchMetalDepthStencil *ds = gm20bAsDepthStencil(s);
     if (s && !ds)
@@ -340,9 +349,9 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     setBinding(_cb, OpDepthStencil, 0, 0, s, 0);
     const uint32_t zeta = _zeta ? _zeta : pass.testsHiddenZeta ? gm20b::kZetaFormat : 0;
     if (const gm20b::Pipeline *pl = _pipe ? _pipe->_raw : nullptr;
-        pl && _cb->_renderSlots.forms.fragmentTests !=
-                  gm20b::drawnTests(pl->fetchBits && pl->depthFormat && !pl->storageBits, pl->rec->shaderTests, _ds,
-                                    gm20b::testedZeta(zeta)))
+        pl &&
+        _cb->_renderSlots.forms.fragmentTests != gm20b::drawnTests(pl->fetchBits && pl->depthFormat && !pl->storageBits,
+                                                                   pl->rec->shaderTests, _ds, gm20b::testedZeta(zeta)))
         [self prepareDrawnRecord];
 }
 
@@ -543,7 +552,9 @@ static void recordDraw(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimi
     [_cb record:m];
 }
 
-- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
+- (void)useResource:(__unsafe_unretained id<MTLResource>)resource
+              usage:(MTLResourceUsage)usage
+             stages:(MTLRenderStages)stages
 {
     if (!resource)
         return;
@@ -551,7 +562,7 @@ static void recordDraw(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimi
         return gm20bCallInvalid(
             _cb, [(id)resource conformsToProtocol:@protocol(MTLTexture)] ? PredTexForeign : PredCallBufForeign, usage,
             stages, "a resource used (useResource:) not made by this device");
-    [_cb retain:resource];
+    gm20bRetain(_cb, resource);
     Cmd m = cmd(OpUse);
     m.obj = (__bridge void *)resource;
     m.a = uint32_t(usage);
@@ -559,7 +570,7 @@ static void recordDraw(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimi
     [_cb record:m];
 }
 
-- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+- (void)useResource:(__unsafe_unretained id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
     [self useResource:resource usage:usage stages:MTLRenderStageVertex | MTLRenderStageFragment];
 }

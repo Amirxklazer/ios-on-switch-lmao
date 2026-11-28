@@ -114,6 +114,7 @@ static void commandBufferDropped(void *object)
     if (SwitchMetalEncoder *__unsafe_unretained e = (SwitchMetalEncoder *)b->_active)
         e->_cb = nil;
     b->_active = nil;
+    b->_recycledRenderEncoder = nil;
     if (!completed) {
         b->_deferredPresents.clear();
         b->_scheduledPresents.clear();
@@ -672,6 +673,7 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
 #endif
     if (_active)
         [(SwitchMetalEncoder *)_active endEncoding];
+    _recycledRenderEncoder = nil;
     gm20bSnapshotResidencySets(self);
     [(SwitchMetalDevice *)_device gm20bCommit:self];
 #if SWITCH_FRAME_TIMELINE

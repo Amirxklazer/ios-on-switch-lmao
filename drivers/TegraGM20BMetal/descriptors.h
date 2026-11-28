@@ -69,10 +69,10 @@ struct PreparedDescriptorWords : SetResiduals {
 class PreparedDescriptors {
 public:
     template <typename Build, typename Upload>
-    const PreparedDescriptorWords *resolve(const void *pipeline, uint32_t moved, uint32_t memory, Build build,
-                                           Upload upload, uint32_t bytes = 256)
+    const PreparedDescriptorWords *resolveTracked(const void *pipeline, uint32_t moved, uint32_t memory, Build build,
+                                                  Upload upload, uint32_t bytes = 256)
     {
-        const bool same = value_.address && pipeline_ == pipeline;
+        const bool same = value_.address && pipeline_ == pipeline && bytes_ == bytes;
         if (same && !moved)
             return &value_;
         if (!same) {
@@ -83,16 +83,35 @@ public:
             value_.address = 0;
         }
         pipeline_ = nullptr;  // until this build succeeds
-        if (!build(value_, same ? moved : ~0u))
+        bool memoryChanged = !same;
+        if (!build(value_, same ? moved : ~0u, memoryChanged)) {
+            value_.address = 0;
             return nullptr;
-        if (!same || (moved & memory)) {
-            const uint64_t address = snapshot_.resolve(value_.words, upload, bytes);
-            if (!address)
+        }
+        if (!same || ((moved & memory) && memoryChanged)) {
+            const uint64_t address = upload(value_.words);
+            if (!address) {
+                value_.address = 0;
                 return nullptr;
+            }
             value_.address = address;
+            bytes_ = bytes;
         }
         pipeline_ = pipeline;
         return &value_;
+    }
+
+    template <typename Build, typename Upload>
+    const PreparedDescriptorWords *resolve(const void *pipeline, uint32_t moved, uint32_t memory, Build build,
+                                           Upload upload, uint32_t bytes = 256)
+    {
+        return resolveTracked(
+            pipeline, moved, memory,
+            [&](PreparedDescriptorWords &val, uint32_t m, bool &changed) {
+                changed = true;
+                return build(val, m);
+            },
+            upload, bytes);
     }
 
     const PreparedDescriptorWords &last() const
@@ -112,20 +131,20 @@ public:
     {
         value_ = {};
         pipeline_ = nullptr;
-        snapshot_.forget();
+        bytes_ = 0;
     }
 
     void resetLight()
     {
         pipeline_ = nullptr;
         value_.address = 0;
-        snapshot_.forget();
+        bytes_ = 0;
     }
 
 private:
-    DescriptorSnapshot snapshot_;
     PreparedDescriptorWords value_;
     const void *pipeline_ = nullptr;
+    uint32_t bytes_ = 0;
 };
 
 struct WideDescriptorWords : SetResiduals {
@@ -172,6 +191,11 @@ private:
 class DescriptorBinding {
 public:
     static constexpr uint32_t kUbos = 32;
+
+    bool samePipeline(const void *pipeline) const
+    {
+        return pipeline_ == pipeline;
+    }
 
     bool changed(const void *pipeline, uint64_t address)
     {
