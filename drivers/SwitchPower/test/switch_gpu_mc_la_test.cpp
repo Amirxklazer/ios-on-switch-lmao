@@ -114,14 +114,17 @@ TEST(SwitchGpuMcLa, InitClientPtsaAndRateScaledClientLaPreserveDisplayRates)
 {
     MockMcRegs regs;
     regs.values[switch_mc::kMcMllMpcorerPtsaRate / 4] = 0x100u;
+    regs.values[switch_mc::kMcSmmuPtsaRate / 4] = 0x20u;
     regs.values[switch_mc::kMcFtopPtsaRate / 4] = 0x10u;
     regs.values[switch_mc::kMcPtsaGrantDecrement / 4] = 0x1555u;
 
     switch_mc::initClientMcPtsa(regs);
     EXPECT_EQ(regs.values[switch_mc::kMcRing2PtsaMin / 4], 0x3eu);
     EXPECT_EQ(regs.values[switch_mc::kMcRing2PtsaMax / 4], 0u);
-    EXPECT_EQ(regs.values[switch_mc::kMcMllMpcorerPtsaMin / 4], 0x3eu);
-    EXPECT_EQ(regs.values[switch_mc::kMcMllMpcorerPtsaMax / 4], 0u);
+    EXPECT_EQ(regs.values[switch_mc::kMcMllMpcorerPtsaMin / 4], 0x3cu);
+    EXPECT_EQ(regs.values[switch_mc::kMcMllMpcorerPtsaMax / 4], 0x04u);
+    EXPECT_EQ(regs.values[switch_mc::kMcSmmuPtsaMin / 4], 0x01u);
+    EXPECT_EQ(regs.values[switch_mc::kMcSmmuPtsaMax / 4], 0x01u);
     EXPECT_EQ(regs.values[switch_mc::kMcMsePtsaMin / 4], 0x3eu);
     EXPECT_EQ(regs.values[switch_mc::kMcSdPtsaMin / 4], 0x3eu);
     EXPECT_EQ(regs.values[switch_mc::kMcVicpcPtsaMin / 4], 0x3eu);
@@ -129,6 +132,7 @@ TEST(SwitchGpuMcLa, InitClientPtsaAndRateScaledClientLaPreserveDisplayRates)
     EXPECT_EQ(regs.values[switch_mc::kMcGkPtsaMin / 4], 0x3eu);
     EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMin / 4], 0x3eu);
     EXPECT_EQ(regs.values[switch_mc::kMcMllMpcorerPtsaRate / 4], 0x100u);
+    EXPECT_EQ(regs.values[switch_mc::kMcSmmuPtsaRate / 4], 0x20u);
     EXPECT_EQ(regs.values[switch_mc::kMcFtopPtsaRate / 4], 0x10u);
     EXPECT_EQ(regs.values[switch_mc::kMcPtsaGrantDecrement / 4], 0x1555u);
 

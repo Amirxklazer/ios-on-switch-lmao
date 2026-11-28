@@ -23,6 +23,9 @@ constexpr uint32_t kMcRing2PtsaMax = 0x448;
 constexpr uint32_t kMcMllMpcorerPtsaRate = 0x44c;
 constexpr uint32_t kMcMllMpcorerPtsaMin = 0x450;
 constexpr uint32_t kMcMllMpcorerPtsaMax = 0x454;
+constexpr uint32_t kMcSmmuPtsaRate = 0x458;
+constexpr uint32_t kMcSmmuPtsaMin = 0x45c;
+constexpr uint32_t kMcSmmuPtsaMax = 0x460;
 constexpr uint32_t kMcMsePtsaMin = 0x4c8;
 constexpr uint32_t kMcMsePtsaMax = 0x4cc;
 constexpr uint32_t kMcSdPtsaMin = 0x4d4;
@@ -63,6 +66,10 @@ constexpr uint32_t kGpuWriteShift = 16u;
 constexpr uint32_t kGpuWriteMask = 0x00ff0000u;
 constexpr uint32_t kGkPtsaMin = 0x3eu;  // (-2) & 0x3f in tegra21x_la.c t21x_init_ptsa
 constexpr uint32_t kGkPtsaMax = 0x00u;
+constexpr uint32_t kMllMpcorerPtsaMin = 0x3cu;  // (-4) & 0x3f in tegra21x_la.c t21x_init_ptsa
+constexpr uint32_t kMllMpcorerPtsaMax = 0x04u;
+constexpr uint32_t kSmmuPtsaMin = 0x01u;
+constexpr uint32_t kSmmuPtsaMax = 0x01u;
 
 struct GpuMcPlan {
     uint32_t gpusrd;
@@ -111,10 +118,11 @@ struct ClientPtsaSpec {
     uint32_t maxVal;
 };
 
-// L4T tegra21x_la.c t21x_init_ptsa() baseline min/max; preserves MLL_MPCORER/FTOP rates read by DisplayMemoryRegisters.
+// L4T tegra21x_la.c t21x_init_ptsa() baseline min/max; preserves MLL_MPCORER/FTOP/SMMU rates.
 constexpr ClientPtsaSpec kInitClientPtsa[] = {
     {kMcRing2PtsaMin, kMcRing2PtsaMax, kGkPtsaMin, kGkPtsaMax},
-    {kMcMllMpcorerPtsaMin, kMcMllMpcorerPtsaMax, kGkPtsaMin, kGkPtsaMax},
+    {kMcMllMpcorerPtsaMin, kMcMllMpcorerPtsaMax, kMllMpcorerPtsaMin, kMllMpcorerPtsaMax},
+    {kMcSmmuPtsaMin, kMcSmmuPtsaMax, kSmmuPtsaMin, kSmmuPtsaMax},
     {kMcMsePtsaMin, kMcMsePtsaMax, kGkPtsaMin, kGkPtsaMax},
     {kMcSdPtsaMin, kMcSdPtsaMax, kGkPtsaMin, kGkPtsaMax},
     {kMcVicpcPtsaMin, kMcVicpcPtsaMax, kGkPtsaMin, kGkPtsaMax},
