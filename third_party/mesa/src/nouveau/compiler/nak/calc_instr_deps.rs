@@ -938,6 +938,7 @@ fn maxwell_pipe(op: &Op) -> MaxwellPipe {
         | Op::HAdd2(_)
         | Op::HMul2(_)
         | Op::HFma2(_)
+        | Op::HSet2(_)
         | Op::HSetP2(_)
         | Op::IAdd2(_)
         | Op::IAdd3(_)
@@ -1041,28 +1042,15 @@ fn has_gpr_bank_conflict(reads_a: &[RegRef], reads_b: &[RegRef]) -> bool {
     false
 }
 
-fn can_dual_issue_maxwell(
+pub(crate) fn can_dual_issue_shape(
     sm: &ShaderModelInfo,
     a: &Instr,
     b: &Instr,
-    slot: usize,
 ) -> bool {
-    // A dual-issue pair cannot cross Maxwell's 3-instruction control-word boundary.
-    if slot == 2 {
-        return false;
-    }
-    if a.deps.delay != 1 || a.needs_yield() || b.needs_yield() {
+    if a.needs_yield() || b.needs_yield() {
         return false;
     }
     if sm.exec_latency(&a.op) != 1 || sm.exec_latency(&b.op) != 1 {
-        return false;
-    }
-    if b.deps.wt_bar_mask != 0 {
-        return false;
-    }
-    if (a.deps.rd_bar().is_some() && b.deps.rd_bar().is_some())
-        || (a.deps.wr_bar().is_some() && b.deps.wr_bar().is_some())
-    {
         return false;
     }
 
@@ -1097,6 +1085,27 @@ fn can_dual_issue_maxwell(
         return false;
     }
     true
+}
+
+fn can_dual_issue_maxwell(
+    sm: &ShaderModelInfo,
+    a: &Instr,
+    b: &Instr,
+    slot: usize,
+) -> bool {
+    // A dual-issue pair cannot cross Maxwell's 3-instruction control-word boundary.
+    if slot == 2 {
+        return false;
+    }
+    if a.deps.delay != 1 || b.deps.wt_bar_mask != 0 {
+        return false;
+    }
+    if (a.deps.rd_bar().is_some() && b.deps.rd_bar().is_some())
+        || (a.deps.wr_bar().is_some() && b.deps.wr_bar().is_some())
+    {
+        return false;
+    }
+    can_dual_issue_shape(sm, a, b)
 }
 
 fn solve_instr_cycles(

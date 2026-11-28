@@ -190,6 +190,10 @@ pub struct GraphicsTemplate {
     /// whose pipeline is not the variant its amplification asks for sets `other_layer_variant`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) amplifications: Vec<[u32; 2]>,
+    /// True when the amplification variant folds all amplifications into one instanced hardware
+    /// draw (`AmplificationDraws::instanced`), scaling `instance_count` by `amplifications.len()`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) instanced_amplification: bool,
     /// A tessellation pipeline's control stage: its draws draw patches.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) tessellation: Option<FactorTemplate>,

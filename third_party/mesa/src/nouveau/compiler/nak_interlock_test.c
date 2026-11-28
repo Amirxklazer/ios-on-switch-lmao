@@ -627,6 +627,7 @@ test_half_vec2_min_max(void)
    struct nv_device_info dev = {.sm = 53, .max_warps_per_mp = 64};
    struct nak_compiler *nak = nak_compiler_create(&dev);
    for (unsigned max = 0; max < 2; max++) {
+      /* General f16vec2 min/max: 2 packed HSET2 + LOP + LOP3 (4 insns, 0 HSETP2/PRMT) */
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, nak_nir_options(nak), "vec2_min_max");
       b.shader->info.io_lowered = true;
@@ -641,10 +642,13 @@ test_half_vec2_min_max(void)
          nak_compile_shader(b.shader, true, nak, 0, &fs_key, false);
       require(bin != NULL, "vec2 min/max compile failed");
       const uint32_t *code = bin->code;
-      unsigned n = (bin->code_size / 32) * 3, nan_tests = 0, compares = 0;
+      unsigned n = (bin->code_size / 32) * 3, nan_tests = 0, compares = 0, hsetp2s = 0;
       for (unsigned i = 0; i < n; i++) {
          uint64_t w = sm50_word(code, i);
-         if (((uint16_t)(w >> 48) & 0xfff8) != 0x5d20)
+         uint16_t hi = (uint16_t)(w >> 48);
+         if ((hi & 0xfff8) == 0x5d20)
+            hsetp2s++;
+         if ((hi & 0xfff8) != 0x5d18)
             continue;
          unsigned cmp = (w >> 35) & 0xf;
          if (cmp == 8)
@@ -652,8 +656,35 @@ test_half_vec2_min_max(void)
          else if (cmp == (max ? 4 : 1))
             compares++;
       }
-      require(nan_tests == 1 && compares == 1,
-              "f16vec2 min/max should use one packed NaN HSETP2 and one packed compare HSETP2");
+      require(hsetp2s == 0 && nan_tests == 1 && compares == 1,
+              "f16vec2 min/max should use packed HSET2 (1 NaN + 1 cmp) and 0 HSETP2");
+      nak_shader_bin_destroy(bin);
+      ralloc_free(b.shader);
+
+      /* Constant non-NaN bound (e.g. fmax(x, 0.0h)): single HSET2 + LOP3 (2 insns) */
+      b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, nak_nir_options(nak), "vec2_min_max_const");
+      b.shader->info.io_lowered = true;
+      addr = nir_ldc_nv(&b, 1, 64, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                        .align_mul = 8, .align_offset = 0);
+      x = nir_load_global(&b, 2, 16, addr, .align_mul = 4);
+      nir_def *c = nir_vec2(&b, nir_imm_intN_t(&b, 0x3c00, 16),
+                            nir_imm_intN_t(&b, 0x3c00, 16));
+      r = max ? nir_fmax(&b, x, c) : nir_fmin(&b, x, c);
+      nir_store_global(&b, r, addr, .align_mul = 4);
+      bin = nak_compile_shader(b.shader, true, nak, 0, &fs_key, false);
+      require(bin != NULL, "vec2 const min/max compile failed");
+      code = bin->code;
+      n = (bin->code_size / 32) * 3;
+      unsigned hset2s = 0;
+      for (unsigned i = 0; i < n; i++) {
+         uint64_t w = sm50_word(code, i);
+         uint16_t hi = (uint16_t)(w >> 48);
+         if ((hi & 0xfff8) == 0x5d18 || (hi & 0xfe80) == 0x7c00)
+            hset2s++;
+      }
+      require(hset2s == 1,
+              "f16vec2 min/max against non-NaN constant should emit a single HSET2");
       nak_shader_bin_destroy(bin);
       ralloc_free(b.shader);
    }

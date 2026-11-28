@@ -466,6 +466,18 @@ py_test(
 )
 
 py_test(
+    name = "prepass_sched_test",
+    size = "small",
+    srcs = ["run_host_test.py"],
+    args = [
+        "$(rootpath :nak_sm53_half_test_bin)",
+        "opt_instr_sched_prepass::prepass_sched_tests",
+    ],
+    data = [":nak_sm53_half_test_bin"],
+    main = "run_host_test.py",
+)
+
+py_test(
     name = "postpass_sched_test",
     size = "small",
     srcs = ["run_host_test.py"],

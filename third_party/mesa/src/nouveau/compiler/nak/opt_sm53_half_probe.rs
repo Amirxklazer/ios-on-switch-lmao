@@ -209,6 +209,119 @@ fn record(defs: &mut FxHashMap<SSAValue, Def>, op: &Op) {
     }
 }
 
+fn is_non_subnormal_half(bits: u16) -> bool {
+    (bits & 0x7c00) != 0 || (bits & 0x03ff) == 0
+}
+
+fn half_producer_is_subnormal_free(op: &Op, swizzle: SrcSwizzle) -> bool {
+    match op {
+        Op::HAdd2(h) if !h.f32 => h.ftz,
+        Op::HMul2(h) => h.ftz || h.dnz,
+        Op::HFma2(h) if !h.f32 => h.ftz || h.dnz,
+        Op::F2F(f) if f.dst_type == FloatType::F16 => f.ftz,
+        Op::Copy(c) => match c.src.src_ref {
+            SrcRef::Zero => true,
+            SrcRef::Imm32(v) => {
+                let h = if swizzle == SrcSwizzle::Yy {
+                    (v >> 16) as u16
+                } else {
+                    (v & 0xffff) as u16
+                };
+                is_non_subnormal_half(h)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn consumer_flushes_half_subnormals(op: &Op, val: SSAValue) -> bool {
+    match op {
+        Op::F2F(f)
+            if f.src_type == FloatType::F32
+                && f.dst_type == FloatType::F16
+                && f.ftz
+                && ssa(&f.src) == Some(val) =>
+        {
+            true
+        }
+        Op::F2I(f)
+            if f.src_type == FloatType::F32
+                && matches!(
+                    f.rnd_mode,
+                    FRndMode::Zero | FRndMode::NearestEven
+                )
+                && ssa(&f.src) == Some(val) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_hadd2_f32_widen_of_low(op: &OpHAdd2) -> Option<SSAValue> {
+    if op.f32
+        && !op.a_f32
+        && !op.saturate
+        && op.srcs[0].src_mod.is_none()
+        && matches!(op.srcs[0].src_swizzle, SrcSwizzle::None | SrcSwizzle::Xx)
+        && op.srcs[1].src_ref == SrcRef::Zero
+        && op.srcs[1].src_mod == SrcMod::FNeg
+    {
+        ssa(&op.srcs[0])
+    } else {
+        None
+    }
+}
+
+fn fuse_half_producer_to_f32(dst: Dst, prod: &Op) -> Option<Op> {
+    match prod {
+        Op::HAdd2(h) if !h.f32 && !h.a_f32 => Some(
+            OpHAdd2 {
+                dst,
+                srcs: h.srcs.clone(),
+                saturate: h.saturate,
+                ftz: h.ftz,
+                f32: true,
+                a_f32: false,
+            }
+            .into(),
+        ),
+        Op::HMul2(h)
+            if !h.srcs[0].src_mod.has_fabs()
+                && !h.srcs[1].src_mod.has_fabs() =>
+        {
+            Some(
+                OpHFma2 {
+                    dst,
+                    srcs: [
+                        h.srcs[0].clone(),
+                        h.srcs[1].clone(),
+                        Src::ZERO.fneg(),
+                    ],
+                    saturate: h.saturate,
+                    ftz: h.ftz,
+                    dnz: h.dnz,
+                    f32: true,
+                }
+                .into(),
+            )
+        }
+        Op::HFma2(h) if !h.f32 => Some(
+            OpHFma2 {
+                dst,
+                srcs: h.srcs.clone(),
+                saturate: h.saturate,
+                ftz: h.ftz,
+                dnz: h.dnz,
+                f32: true,
+            }
+            .into(),
+        ),
+        _ => None,
+    }
+}
+
 impl Shader<'_> {
     pub fn carries_sm53_probe_marker(&self) -> bool {
         self.functions
@@ -236,30 +349,92 @@ impl Shader<'_> {
         rewritten
     }
 
+    /// Sound SM53 half-to-f32 widening on the full-rate half ALU:
+    /// 1) Rewrites `F2F.F32.F16` to `HADD2.F32(x, -0)` whenever subnormal
+    ///    flushing is proven invisible (`.ftz`, subnormal-free producer, or
+    ///    every consumer ignores values below 2^-14).
+    /// 2) Fuses single-use `HADD2.F32(h, -0)` (including from `opt_unorm_outputs`)
+    ///    directly into a producing `HAdd2`/`HMul2`/`HFma2` as `.F32`.
     pub fn opt_sm53_half_ftz(&mut self) -> usize {
         if self.sm.sm() < 53 || self.sm.sm() >= 70 {
             return 0;
         }
         let mut rewritten = 0;
         for f in &mut self.functions {
-            for b in &mut f.blocks {
-                for instr in &mut b.instrs {
-                    let Op::F2F(op) = &instr.op else {
-                        continue;
-                    };
-                    if op.src_type == FloatType::F16
-                        && op.dst_type == FloatType::F32
-                        && op.ftz
-                        && !op.integer_rnd
-                        && matches!(&op.src.src_ref, SrcRef::SSA(ssa) if ssa.comps() == 1)
-                        && matches!(&op.dst, Dst::SSA(dst) if dst.comps() == 1)
-                    {
+            let mut use_counts: FxHashMap<SSAValue, u32> = FxHashMap::default();
+            let mut all_consumers_flush: FxHashMap<SSAValue, bool> =
+                FxHashMap::default();
+            let mut def_loc: FxHashMap<SSAValue, (usize, usize)> =
+                FxHashMap::default();
+
+            for (bi, b) in f.blocks.iter().enumerate() {
+                for (ii, instr) in b.instrs.iter().enumerate() {
+                    for dst in instr.dsts() {
+                        if let Dst::SSA(ssa_ref) = dst {
+                            if ssa_ref.comps() == 1 {
+                                def_loc.insert(ssa_ref[0], (bi, ii));
+                            }
+                        }
+                    }
+                    for src in instr.srcs() {
+                        for &v in src.iter_ssa() {
+                            *use_counts.entry(v).or_default() += 1;
+                            let ok =
+                                consumer_flushes_half_subnormals(&instr.op, v);
+                            all_consumers_flush
+                                .entry(v)
+                                .and_modify(|e| *e &= ok)
+                                .or_insert(ok);
+                        }
+                    }
+                }
+            }
+
+            for bi in 0..f.blocks.len() {
+                for ii in 0..f.blocks[bi].instrs.len() {
+                    let replace = {
+                        let Op::F2F(op) = &f.blocks[bi].instrs[ii].op else {
+                            continue;
+                        };
+                        if op.src_type != FloatType::F16
+                            || op.dst_type != FloatType::F32
+                            || op.integer_rnd
+                        {
+                            continue;
+                        }
+                        let (Some(src_val), Some(dst_ref)) =
+                            (ssa(&op.src), op.dst.as_ssa())
+                        else {
+                            continue;
+                        };
+                        if dst_ref.comps() != 1 {
+                            continue;
+                        }
+                        let dst_val = dst_ref[0];
                         let swizzle = if op.src.src_swizzle == SrcSwizzle::Yy {
                             SrcSwizzle::Yy
                         } else {
                             SrcSwizzle::Xx
                         };
-                        instr.op = OpHAdd2 {
+                        let producer_ok = def_loc.get(&src_val).is_some_and(
+                            |&(pbi, pii)| {
+                                half_producer_is_subnormal_free(
+                                    &f.blocks[pbi].instrs[pii].op,
+                                    swizzle,
+                                )
+                            },
+                        );
+                        let consumers_ok = use_counts.get(&dst_val).copied()
+                            .unwrap_or(0)
+                            > 0
+                            && all_consumers_flush
+                                .get(&dst_val)
+                                .copied()
+                                .unwrap_or(false);
+                        if !(op.ftz || producer_ok || consumers_ok) {
+                            continue;
+                        }
+                        OpHAdd2 {
                             dst: op.dst.clone(),
                             srcs: [
                                 op.src.clone().swizzle(swizzle),
@@ -270,7 +445,38 @@ impl Shader<'_> {
                             f32: true,
                             a_f32: false,
                         }
-                        .into();
+                        .into()
+                    };
+                    f.blocks[bi].instrs[ii].op = replace;
+                    rewritten += 1;
+                }
+            }
+
+            // Fuse single-use HADD2.F32(h.xx, -0) directly into its producing
+            // half ALU instruction (`HAdd2`/`HMul2`/`HFma2` -> `.F32`).
+            for bi in 0..f.blocks.len() {
+                for ii in 0..f.blocks[bi].instrs.len() {
+                    let fused = {
+                        let Op::HAdd2(op) = &f.blocks[bi].instrs[ii].op else {
+                            continue;
+                        };
+                        let Some(src_val) = is_hadd2_f32_widen_of_low(op)
+                        else {
+                            continue;
+                        };
+                        if use_counts.get(&src_val) != Some(&1) {
+                            continue;
+                        }
+                        let Some(&(pbi, pii)) = def_loc.get(&src_val) else {
+                            continue;
+                        };
+                        fuse_half_producer_to_f32(
+                            op.dst.clone(),
+                            &f.blocks[pbi].instrs[pii].op,
+                        )
+                    };
+                    if let Some(op) = fused {
+                        f.blocks[bi].instrs[ii].op = op;
                         rewritten += 1;
                     }
                 }
@@ -480,6 +686,77 @@ mod sm53_half_tests {
         ));
         assert!(matches!(&ops[2].op, Op::F2F(f) if !f.ftz));
         assert!(matches!(&ops[3].op, Op::F2F(f) if f.dst_type == FloatType::F16));
+    }
+
+    #[test]
+    fn sound_half_widening_and_producer_fusion_preserve_exact_denormals() {
+        let sm = ShaderModelInfo::new(53, 64);
+        let mut alloc = SSAValueAllocator::new();
+        let v: Vec<_> = (0..10).map(|_| alloc.alloc(RegFile::GPR)).collect();
+        let mut s = shader(
+            &sm,
+            vec![
+                // Subnormal-free producer (HAdd2.ftz) feeding non-ftz F2F ->
+                // widens to HADD2.F32 and fuses directly into HAdd2.F32.ftz!
+                Instr::new(OpHAdd2 {
+                    dst: v[2].into(),
+                    srcs: [v[0].into(), v[1].into()],
+                    saturate: false,
+                    ftz: true,
+                    f32: false,
+                    a_f32: false,
+                }),
+                convert(v[3], v[2], false),
+                // Exact HAdd2 (no ftz) feeding F2I.Zero -> consumer ignores
+                // < 2^-14, so F2F lowers and fuses into HAdd2.F32!
+                Instr::new(OpHAdd2 {
+                    dst: v[4].into(),
+                    srcs: [v[0].into(), v[1].into()],
+                    saturate: false,
+                    ftz: false,
+                    f32: false,
+                    a_f32: false,
+                }),
+                convert(v[5], v[4], false),
+                Instr::new(OpF2I {
+                    dst: v[6].into(),
+                    src: v[5].into(),
+                    src_type: FloatType::F32,
+                    dst_type: IntType::I32,
+                    rnd_mode: FRndMode::Zero,
+                    ftz: false,
+                }),
+                // Exact HAdd2 feeding F2F used by an FAdd (sensitive to
+                // half denormals) -> MUST stay F2F!
+                Instr::new(OpHAdd2 {
+                    dst: v[7].into(),
+                    srcs: [v[0].into(), v[1].into()],
+                    saturate: false,
+                    ftz: false,
+                    f32: false,
+                    a_f32: false,
+                }),
+                convert(v[8], v[7], false),
+                Instr::new(OpFAdd {
+                    dst: v[9].into(),
+                    srcs: [v[8].into(), v[3].into()],
+                    saturate: false,
+                    rnd_mode: FRndMode::NearestEven,
+                    ftz: false,
+                }),
+            ],
+        );
+        assert!(s.opt_sm53_half_ftz() >= 4);
+        let ops = &s.functions[0].blocks[0].instrs;
+        assert!(matches!(
+            &ops[1].op,
+            Op::HAdd2(h) if h.f32 && h.ftz && ssa(&h.srcs[0]) == Some(v[0])
+        ));
+        assert!(matches!(
+            &ops[3].op,
+            Op::HAdd2(h) if h.f32 && !h.ftz && ssa(&h.srcs[0]) == Some(v[0])
+        ));
+        assert!(matches!(&ops[6].op, Op::F2F(f) if !f.ftz));
     }
 }
 

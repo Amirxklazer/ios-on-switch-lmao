@@ -394,7 +394,11 @@ pub enum RuntimeFact {
     /// `layered` it writes `Layer` (the pass has at least two layers), and with `viewports` it
     /// writes `ViewportIndex` where it writes no viewport index of its own (a mapping offsets the
     /// viewport). Its plans state the variant the shape's amplification asks for.
-    AmplificationDraws { layered: bool, viewports: bool },
+    AmplificationDraws {
+        layered: bool,
+        viewports: bool,
+        instanced: bool,
+    },
     /// The vertex function was compiled under `VariantKey::viewport_compensation`
     /// (`LoweringInputs::viewport_compensation` of `depth`): it negates its position's `x` and,
     /// under `depth`, rewrites its depth and clips at Metal's planes by the draw's

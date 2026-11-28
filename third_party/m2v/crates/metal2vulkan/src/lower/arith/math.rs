@@ -16,7 +16,7 @@
 //! different function from Metal's, Metal's is emitted: `sinpi`, `cospi`, and `tanpi` are Metal's
 //! own forms (`libm`) and elsewhere reduce their argument exactly instead of scaling it by
 //! `float(π)`, `fast_tanh` on `float` is the MSL fast-math formula, and the sRGB conversions go
-//! through Metal's twelve-bit tables ([`srgb`]). Functions whose Vulkan precision is looser than
+//! through Metal's twelve-bit tables ([`super::srgb`]). Functions whose Vulkan precision is looser than
 //! correct rounding record a `PrecisionNote` at selection.
 
 use crate::air::intrinsics::PackFormat;
@@ -28,11 +28,11 @@ use crate::lower::arith::libm::{self, Lib};
 use crate::lower::arith::nan::{self, NanTest};
 use crate::lower::arith::narrow;
 use crate::lower::arith::ops::{fsplat, mask, ones, sext, splat, ty, CastKind};
-use crate::lower::arith::{srgb, srgb_conversions};
+use crate::lower::arith::srgb_conversions;
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::{BResult, BuildError, TypeRule};
-use crate::spirv::ids::{FuncId, GlobalId, Value};
-use crate::spirv::ir::{BinOp, Contraction, ConvOp, GlslOp, Type, UnOp};
+use crate::spirv::ids::{FuncId, GlobalId, TypeId, Value};
+use crate::spirv::ir::{BinOp, ConstBits, Constant, Contraction, ConvOp, GlslOp, Type, UnOp};
 
 /// Whether an integer function reads its operands as signed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1567,6 +1567,96 @@ fn half_zero_answer(
         HalfZero::Operand => x,
     };
     fb.select(at_zero, answer, r)
+}
+
+/// Native SM53 16-bit lowering for `half` abs/min/max/clamp/saturate: narrows operands to `f16`,
+/// emits native `GLSL.std.450` `FAbs`/`NMin`/`NMax`/`NClamp` (matching NAK SM53's exact Apple GPU
+/// tie and NaN lowering), and widens back so adjacent `f16` ops cancel their convert pairs.
+pub fn sm53_half_fn(
+    fb: &mut FunctionBuilder<'_>,
+    op: FloatFn,
+    lanes: u8,
+    args: &[Value],
+) -> BResult<Option<Value>> {
+    use FloatFn as F;
+    if !matches!(
+        op,
+        F::Abs
+            | F::Min
+            | F::Max
+            | F::MinNum
+            | F::MaxNum
+            | F::Min3
+            | F::Max3
+            | F::Clamp
+            | F::Saturate
+    ) {
+        return Ok(None);
+    }
+    let float_ty = |fb: &mut FunctionBuilder<'_>, width: u8| -> BResult<TypeId> {
+        let e = fb.module().ty(Type::Float { width })?;
+        match lanes {
+            1 => Ok(e),
+            len => fb.module().ty(Type::Vector { elem: e, len }),
+        }
+    };
+    let h = float_ty(fb, 16)?;
+    let w = float_ty(fb, 32)?;
+    let narrow_arg = |fb: &mut FunctionBuilder<'_>, i: usize| -> BResult<Value> {
+        let v = arg(args, i)?;
+        fb.convert(ConvOp::FConvert, v, h)
+    };
+    let half_splat = |fb: &mut FunctionBuilder<'_>, bits: u16| -> BResult<Value> {
+        let e = fb.module().ty(Type::Float { width: 16 })?;
+        let s = fb.module().constant(Constant::Scalar {
+            ty: e,
+            bits: ConstBits(u64::from(bits)),
+        })?;
+        let c = match lanes {
+            1 => s,
+            n => fb.module().constant(Constant::Composite {
+                ty: h,
+                parts: vec![s; usize::from(n)].into(),
+            })?,
+        };
+        fb.module().const_value(c)
+    };
+    let r = match op {
+        F::Abs => {
+            let a = narrow_arg(fb, 0)?;
+            fb.glsl(GlslOp::FAbs, &[a])?
+        }
+        F::Min | F::MinNum => {
+            let (a, b) = (narrow_arg(fb, 0)?, narrow_arg(fb, 1)?);
+            fb.glsl(GlslOp::NMin, &[a, b])?
+        }
+        F::Max | F::MaxNum => {
+            let (a, b) = (narrow_arg(fb, 0)?, narrow_arg(fb, 1)?);
+            fb.glsl(GlslOp::NMax, &[a, b])?
+        }
+        F::Min3 | F::Max3 => {
+            let o = if op == F::Min3 {
+                GlslOp::NMin
+            } else {
+                GlslOp::NMax
+            };
+            let (a, b, c) = (narrow_arg(fb, 0)?, narrow_arg(fb, 1)?, narrow_arg(fb, 2)?);
+            let ab = fb.glsl(o, &[a, b])?;
+            fb.glsl(o, &[ab, c])?
+        }
+        F::Clamp => {
+            let (x, lo, hi) = (narrow_arg(fb, 0)?, narrow_arg(fb, 1)?, narrow_arg(fb, 2)?);
+            fb.glsl(GlslOp::NClamp, &[x, lo, hi])?
+        }
+        F::Saturate => {
+            let x = narrow_arg(fb, 0)?;
+            let zero = half_splat(fb, 0x0000)?;
+            let one = half_splat(fb, 0x3c00)?;
+            fb.glsl(GlslOp::NClamp, &[x, zero, one])?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(fb.convert(ConvOp::FConvert, r, w)?))
 }
 
 /// [`float_fn`] before the final rounding to a narrow format.
@@ -3943,7 +4033,7 @@ fn unpackable() -> crate::spirv::error::BuildError {
 /// product with `2^N - 1` (`2^(N-1) - 1`) rounded to the nearest even integer: the **exact**
 /// product ([`round_exact_product_lanes`]), except for `rgb565` and the `snorm` `rgb10a2`, which
 /// round the `f32` product ([`pack_rounding`]). The sRGB format encodes the color channels through
-/// Metal's twelve-bit table (the byte [`srgb::search`] finds for the exact product with 4095, read
+/// Metal's twelve-bit table (the byte [`super::srgb::search`] finds for the exact product with 4095, read
 /// at once: [`srgb_conversions::encoded`]), which `srgb` (the module's table) holds.
 ///
 /// Every channel runs one lane of one vector sequence, its scale a per-lane constant: the
@@ -4152,7 +4242,7 @@ pub fn round_exact_product_lanes(
 /// normalized integer to a float: `c / (2^N - 1)` (snorm: `max(c / (2^(N-1) - 1), -1)`), the
 /// quotient correctly rounded ([`div_exact`]), except the `snorm` `rgb10a2`, which multiplies by
 /// the `f32` reciprocal ([`unpack_rounding`]); the sRGB format decodes the color channels through
-/// Metal's twelve-bit table (`k / 4095` of the step [`srgb::step`]) and alpha as `c / 255`, both
+/// Metal's twelve-bit table (`k / 4095` of the step [`super::srgb::step`]) and alpha as `c / 255`, both
 /// read as their bits from `srgb` (the module's table, [`srgb_conversions`]). A narrow form rounds each lane (so rounds twice, as Metal's `half` answers do).
 /// The packed float formats decode exactly (`unpack_float`).
 ///

@@ -8,7 +8,10 @@
 #include "nir_control_flow.h"
 #include "util/hash_table.h"
 
-#define PARTIAL_UNROLL_FACTOR 4u
+#define PARTIAL_UNROLL_FACTOR_MEDIUM 4u
+#define PARTIAL_UNROLL_FACTOR_SMALL 8u
+#define PARTIAL_UNROLL_SMALL_MAX_BODY_OPS 12u
+#define PARTIAL_UNROLL_SMALL_MAX_PHI_SCALARS 12u
 #define PARTIAL_UNROLL_MAX_BODY_OPS 24u
 #define PARTIAL_UNROLL_MAX_MEM_OPS 4u
 #define PARTIAL_UNROLL_MAX_PHIS 12u
@@ -169,7 +172,7 @@ match_unit_step(nir_def *step_def, nir_def *iv_def, int32_t *step_out)
 static bool
 match_continue_cond(nir_def *cond_def, bool break_on_true, nir_def *iv_def,
                     nir_block *preheader, nir_op *cont_op_out,
-                    nir_def **limit_out)
+                    bool *flipped_out, nir_def **limit_out)
 {
    bool want_true = !break_on_true;
    while (nir_def_instr(cond_def)->type == nir_instr_type_alu &&
@@ -213,36 +216,23 @@ match_continue_cond(nir_def *cond_def, bool break_on_true, nir_def *iv_def,
       return false;
    }
 
-   if (flipped) {
-      switch (op) {
-      case nir_op_ilt:
-      case nir_op_ult:
-      case nir_op_ige:
-      case nir_op_uge:
-         /* Canonicalize limit < iv to iv > limit via step=-1 handling below,
-          * represented as ige/uge flipped is not strict; only handle strict
-          * limit < iv -> continue while iv > limit. */
-         if (op == nir_op_ilt || op == nir_op_ult) {
-            *cont_op_out = op; /* marker: flipped ilt/ult means iv > limit */
-            *limit_out = limit;
-            return true;
-         }
-         return false;
-      case nir_op_ine:
-         *cont_op_out = nir_op_ine;
-         *limit_out = limit;
-         return true;
-      default:
-         return false;
-      }
-   }
-
-   if (op == nir_op_ilt || op == nir_op_ult || op == nir_op_ine) {
+   switch (op) {
+   case nir_op_ilt:
+   case nir_op_ult:
+   case nir_op_ige:
+   case nir_op_uge:
       *cont_op_out = op;
+      *flipped_out = flipped;
       *limit_out = limit;
       return true;
+   case nir_op_ine:
+      *cont_op_out = nir_op_ine;
+      *flipped_out = false;
+      *limit_out = limit;
+      return true;
+   default:
+      return false;
    }
-   return false;
 }
 
 static nir_def *
@@ -336,7 +326,7 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
    int32_t step = 0;
    nir_op cont_op = nir_op_mov;
    nir_def *limit = NULL;
-   bool flipped_gt = false;
+   bool cont_flipped = false;
    for (unsigned i = 0; i < num_phis; i++) {
       nir_def *iv_def = &phis[i]->def;
       if (iv_def->num_components != 1 || iv_def->bit_size != 32)
@@ -346,44 +336,30 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
       if (!match_unit_step(iv_next, iv_def, &cand_step))
          continue;
 
-      /* Re-check exact orientation: step == 1 requires iv < limit or iv != limit;
-       * step == -1 requires limit < iv (i.e. iv > limit) or iv != limit. */
+      /* Match continue orientation to step direction:
+       *   step == 1:  iv < limit (!flipped ilt/ult), iv <= limit (flipped ige/uge), iv != limit
+       *   step == -1: iv > limit (flipped ilt/ult), iv >= limit (!flipped ige/uge), iv != limit
+       */
       nir_op cand_op;
+      bool cand_flipped = false;
       nir_def *cand_limit = NULL;
       if (!match_continue_cond(exit_if->condition.ssa, break_on_true, iv_def,
-                               preheader, &cand_op, &cand_limit))
+                               preheader, &cand_op, &cand_flipped, &cand_limit))
          continue;
 
-      /* Verify whether the comparison had limit on LHS (flipped) for < ops. */
-      nir_def *c = exit_if->condition.ssa;
-      while (nir_def_instr(c)->type == nir_instr_type_alu &&
-             nir_def_as_alu(c)->op == nir_op_inot)
-         c = nir_def_as_alu(c)->src[0].src.ssa;
-      nir_alu_instr *cmp = nir_def_as_alu(c);
-      bool is_flipped = (cmp->src[1].src.ssa == iv_def);
-
-      if (cand_op == nir_op_ine) {
+      bool is_lt = cand_op == nir_op_ilt || cand_op == nir_op_ult;
+      bool is_ge = cand_op == nir_op_ige || cand_op == nir_op_uge;
+      bool direction_ok = cand_op == nir_op_ine ||
+                          (cand_step == 1 && ((is_lt && !cand_flipped) ||
+                                              (is_ge && cand_flipped))) ||
+                          (cand_step == -1 && ((is_lt && cand_flipped) ||
+                                               (is_ge && !cand_flipped)));
+      if (direction_ok) {
          iv_idx = i;
          step = cand_step;
          cont_op = cand_op;
+         cont_flipped = cand_flipped;
          limit = cand_limit;
-         flipped_gt = false;
-         break;
-      }
-      if (cand_step == 1 && !is_flipped) {
-         iv_idx = i;
-         step = 1;
-         cont_op = cand_op;
-         limit = cand_limit;
-         flipped_gt = false;
-         break;
-      }
-      if (cand_step == -1 && is_flipped) {
-         iv_idx = i;
-         step = -1;
-         cont_op = cand_op;
-         limit = cand_limit;
-         flipped_gt = true;
          break;
       }
    }
@@ -407,23 +383,43 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
        mem_ops > PARTIAL_UNROLL_MAX_MEM_OPS)
       return false;
 
-   /* Emit main_end in preheader and insert the 4x unrolled main loop ahead of
-    * the existing loop (which becomes the 0..3 trip remainder epilogue).
+   unsigned unroll_factor =
+      (mem_ops == 0 && body_ops <= PARTIAL_UNROLL_SMALL_MAX_BODY_OPS &&
+       phi_scalars <= PARTIAL_UNROLL_SMALL_MAX_PHI_SCALARS)
+         ? PARTIAL_UNROLL_FACTOR_SMALL
+         : PARTIAL_UNROLL_FACTOR_MEDIUM;
+
+   /* Emit main_end in preheader and insert the unrolled main loop ahead of the
+    * existing loop (remainder epilogue). For inclusive bounds (iv <= limit /
+    * iv >= limit), dist = |limit - iv_init| never overflows even at INT/UINT
+    * extrema; the epilogue handles the final 1..unroll_factor trips.
     */
    nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
+   nir_def *cmp_lhs = cont_flipped ? limit : iv_init;
+   nir_def *cmp_rhs = cont_flipped ? iv_init : limit;
    nir_def *cont_init;
-   if (cont_op == nir_op_ine) {
+   switch (cont_op) {
+   case nir_op_ine:
       cont_init = nir_ine(&b, iv_init, limit);
-   } else if (flipped_gt) {
-      cont_init = cont_op == nir_op_ilt ? nir_ilt(&b, limit, iv_init)
-                                        : nir_ult(&b, limit, iv_init);
-   } else {
-      cont_init = cont_op == nir_op_ilt ? nir_ilt(&b, iv_init, limit)
-                                        : nir_ult(&b, iv_init, limit);
+      break;
+   case nir_op_ilt:
+      cont_init = nir_ilt(&b, cmp_lhs, cmp_rhs);
+      break;
+   case nir_op_ult:
+      cont_init = nir_ult(&b, cmp_lhs, cmp_rhs);
+      break;
+   case nir_op_ige:
+      cont_init = nir_ige(&b, cmp_lhs, cmp_rhs);
+      break;
+   case nir_op_uge:
+      cont_init = nir_uge(&b, cmp_lhs, cmp_rhs);
+      break;
+   default:
+      UNREACHABLE("unexpected continue op");
    }
    nir_def *dist = step == 1 ? nir_isub(&b, limit, iv_init)
                              : nir_isub(&b, iv_init, limit);
-   nir_def *main_trips = nir_iand_imm(&b, dist, ~(PARTIAL_UNROLL_FACTOR - 1u));
+   nir_def *main_trips = nir_iand_imm(&b, dist, ~(unroll_factor - 1u));
    nir_def *end_val = step == 1 ? nir_iadd(&b, iv_init, main_trips)
                                 : nir_isub(&b, iv_init, main_trips);
    nir_def *main_end = nir_bcsel(&b, cont_init, end_val, iv_init);
@@ -451,7 +447,7 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
    nir_break_if(&b, nir_ieq(&b, cur[iv_idx], main_end));
 
    struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
-   for (unsigned u = 0; u < PARTIAL_UNROLL_FACTOR; u++) {
+   for (unsigned u = 0; u < unroll_factor; u++) {
       _mesa_hash_table_clear(remap, NULL);
       for (unsigned i = 0; i < num_phis; i++)
          _mesa_hash_table_insert(remap, &phis[i]->def, cur[i]);

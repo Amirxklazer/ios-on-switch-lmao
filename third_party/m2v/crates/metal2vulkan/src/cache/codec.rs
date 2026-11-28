@@ -835,6 +835,8 @@ codec_enum! {
         ColorWriteRule(f0),
         HalfBlendColor,
         AmplificationCount,
+        AmplificationLayerOffsets,
+        AmplificationViewportOffsets,
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }
@@ -1077,6 +1079,7 @@ codec_enum! {
     IoRole {
         Attribute { index }, Varying { user, interpolation }, Color { attachment, index },
         ViewportIndex, RenderTargetArrayIndex, PrimitiveVarying { user }, WindowDepth,
+        AmplificationId,
     }
     IoInterpolation { Flat, Smooth { sampling, perspective } }
     IoSampling { Center, Centroid, Sample }
@@ -1146,7 +1149,7 @@ codec_enum! {
         TileThreadgroupMemory { index },
         TextureSwizzle { slot },
         TileImageblock { data_size, alignment },
-        AmplificationDraws { layered, viewports },
+        AmplificationDraws { layered, viewports, instanced },
         ViewportCompensation { depth, point_guard, mirrors, vertex_clamp },
         FoldedGroups,
         AbsentArgumentRead { stage },

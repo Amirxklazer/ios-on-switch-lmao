@@ -548,6 +548,9 @@ fn compile_backend<'a>(
     let parcopy_moves = crate::reg_banks::weighted_parcopy_moves(&s);
     pass!(s, lower_par_copies);
     pass!(s, lower_copy_swap);
+    if nak.sm < 70 {
+        pass!(s, opt_sm50_ffma32i);
+    }
     if nak.sm >= 70 {
         pass!(s, opt_jump_thread);
     } else {

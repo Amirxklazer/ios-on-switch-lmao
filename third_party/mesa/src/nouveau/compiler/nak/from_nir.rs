@@ -1253,81 +1253,129 @@ impl<'a> ShaderFromNir<'a> {
                     && (53..70).contains(&self.sm.sm())
                 {
                     let (x, y) = (srcs(0), srcs(1));
-                    let cmp_op = if alu.op == nir_op_fmax {
+                    let is_max = alu.op == nir_op_fmax;
+                    let ord_cmp = if is_max {
                         FloatCmpOp::OrdGt
                     } else {
                         FloatCmpOp::OrdLt
                     };
+                    let unord_cmp = if is_max {
+                        FloatCmpOp::UnordGt
+                    } else {
+                        FloatCmpOp::UnordLt
+                    };
+                    let non_nan_f16 = |src_idx: usize| -> bool {
+                        let s = &alu.srcs_as_slice()[src_idx];
+                        let Some(lc) =
+                            s.src.as_def().parent_instr().as_load_const()
+                        else {
+                            return false;
+                        };
+                        let values = lc.values();
+                        (0..usize::from(alu.def.num_components)).all(|c| {
+                            let swz = usize::from(s.swizzle[c]);
+                            let bits = unsafe { values[swz].u16_ };
+                            (bits & 0x7fff) <= 0x7c00
+                        })
+                    };
                     if alu.def.num_components == 1 {
-                        let y_nan = b.alloc_ssa(RegFile::Pred);
-                        b.push_op(OpHSetP2 {
-                            dsts: [y_nan.into(), Dst::None],
-                            set_op: PredSetOp::And,
-                            cmp_op: FloatCmpOp::IsNan,
-                            srcs: [y.clone(), y.clone()],
-                            accum: SrcRef::True.into(),
-                            ftz: false,
-                            horizontal: false,
-                        });
                         let keep_x = b.alloc_ssa(RegFile::Pred);
-                        b.push_op(OpHSetP2 {
-                            dsts: [keep_x.into(), Dst::None],
-                            set_op: PredSetOp::Or,
-                            cmp_op,
-                            srcs: [x.clone(), y.clone()],
-                            accum: y_nan.into(),
-                            ftz: self.float_ctl.fp16.ftz,
-                            horizontal: false,
-                        });
+                        if non_nan_f16(1) {
+                            b.push_op(OpHSetP2 {
+                                dsts: [keep_x.into(), Dst::None],
+                                set_op: PredSetOp::And,
+                                cmp_op: ord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                                horizontal: false,
+                            });
+                        } else if non_nan_f16(0) {
+                            b.push_op(OpHSetP2 {
+                                dsts: [keep_x.into(), Dst::None],
+                                set_op: PredSetOp::And,
+                                cmp_op: unord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                                horizontal: false,
+                            });
+                        } else {
+                            let y_nan = b.alloc_ssa(RegFile::Pred);
+                            b.push_op(OpHSetP2 {
+                                dsts: [y_nan.into(), Dst::None],
+                                set_op: PredSetOp::And,
+                                cmp_op: FloatCmpOp::IsNan,
+                                srcs: [y.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: false,
+                                horizontal: false,
+                            });
+                            b.push_op(OpHSetP2 {
+                                dsts: [keep_x.into(), Dst::None],
+                                set_op: PredSetOp::Or,
+                                cmp_op: ord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: y_nan.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                                horizontal: false,
+                            });
+                        }
                         dst = b.sel(keep_x.into(), x, y).into();
                     } else {
                         assert!(alu.def.num_components == 2);
                         let (x, y) = (restrict_f16v2_src(x), restrict_f16v2_src(y));
-                        let y_nan0 = b.alloc_ssa(RegFile::Pred);
-                        let y_nan1 = b.alloc_ssa(RegFile::Pred);
-                        b.push_op(OpHSetP2 {
-                            dsts: [y_nan0.into(), y_nan1.into()],
-                            set_op: PredSetOp::And,
-                            cmp_op: FloatCmpOp::IsNan,
-                            srcs: [y.clone(), y.clone()],
-                            accum: SrcRef::True.into(),
-                            ftz: false,
-                            horizontal: false,
+                        let mask = b.alloc_ssa(RegFile::GPR);
+                        if non_nan_f16(1) {
+                            b.push_op(OpHSet2 {
+                                dst: mask.into(),
+                                set_op: PredSetOp::And,
+                                cmp_op: ord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                            });
+                        } else if non_nan_f16(0) {
+                            b.push_op(OpHSet2 {
+                                dst: mask.into(),
+                                set_op: PredSetOp::And,
+                                cmp_op: unord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                            });
+                        } else {
+                            let cmp_mask = b.alloc_ssa(RegFile::GPR);
+                            b.push_op(OpHSet2 {
+                                dst: cmp_mask.into(),
+                                set_op: PredSetOp::And,
+                                cmp_op: ord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                            });
+                            let y_nan_mask = b.alloc_ssa(RegFile::GPR);
+                            b.push_op(OpHSet2 {
+                                dst: y_nan_mask.into(),
+                                set_op: PredSetOp::And,
+                                cmp_op: FloatCmpOp::IsNan,
+                                srcs: [y.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: false,
+                            });
+                            b.push_op(OpLop2 {
+                                dst: mask.into(),
+                                srcs: [cmp_mask.into(), y_nan_mask.into()],
+                                op: LogicOp2::Or,
+                            });
+                        }
+                        let res = b.alloc_ssa(RegFile::GPR);
+                        b.push_op(OpLop3 {
+                            dst: res.into(),
+                            srcs: [mask.into(), x, y],
+                            op: LogicOp3::new_lut(&|m, a, c| (m & a) | (!m & c)),
                         });
-                        let cmp0 = b.alloc_ssa(RegFile::Pred);
-                        let cmp1 = b.alloc_ssa(RegFile::Pred);
-                        b.push_op(OpHSetP2 {
-                            dsts: [cmp0.into(), cmp1.into()],
-                            set_op: PredSetOp::And,
-                            cmp_op,
-                            srcs: [x.clone(), y.clone()],
-                            accum: SrcRef::True.into(),
-                            ftz: self.float_ctl.fp16.ftz,
-                            horizontal: false,
-                        });
-                        let keep0 = b.alloc_ssa(RegFile::Pred);
-                        b.push_op(OpPSetP {
-                            dsts: [keep0.into(), Dst::None],
-                            ops: [PredSetOp::Or, PredSetOp::And],
-                            srcs: [
-                                cmp0.into(),
-                                y_nan0.into(),
-                                SrcRef::True.into(),
-                            ],
-                        });
-                        let keep1 = b.alloc_ssa(RegFile::Pred);
-                        b.push_op(OpPSetP {
-                            dsts: [keep1.into(), Dst::None],
-                            ops: [PredSetOp::Or, PredSetOp::And],
-                            srcs: [
-                                cmp1.into(),
-                                y_nan1.into(),
-                                SrcRef::True.into(),
-                            ],
-                        });
-                        let sel0 = b.sel(keep0.into(), x.clone(), y.clone());
-                        let sel1 = b.sel(keep1.into(), x, y);
-                        dst = b.prmt(sel0.into(), sel1.into(), [0, 1, 6, 7]).into();
+                        dst = res.into();
                     }
                 } else if alu.def.bit_size() == 16 {
                     dst = b.alloc_ssa_vec(RegFile::GPR, 1);

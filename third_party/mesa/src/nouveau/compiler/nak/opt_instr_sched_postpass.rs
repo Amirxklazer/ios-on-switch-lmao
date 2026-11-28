@@ -1,6 +1,7 @@
 // Copyright © 2024 Valve Corporation
 // SPDX-License-Identifier: MIT
 
+use crate::calc_instr_deps::can_dual_issue_shape;
 use crate::ir::*;
 use crate::opt_instr_sched_common::*;
 use crate::reg_tracker::RegRefIterable;
@@ -152,6 +153,8 @@ fn new_future_ready_instr<E>(
 }
 
 fn generate_order(
+    sm: &ShaderModelInfo,
+    instrs: &[Instr],
     g: &mut DepGraph,
     init_ready_list: Vec<usize>,
 ) -> (Vec<usize>, u64) {
@@ -161,6 +164,9 @@ fn generate_order(
         .map(|i| new_future_ready_instr(g, i))
         .collect();
 
+    let dual_issue = sm.sm() >= 50 && sm.sm() < 70;
+    let mut prev_idx: Option<usize> = None;
+    let mut just_paired = false;
     let mut current_cycle = 0u32;
     let mut instr_order = Vec::with_capacity(g.nodes.len());
     loop {
@@ -176,9 +182,10 @@ fn generate_order(
             future_ready_instrs.pop();
         }
 
-        // Pick a ready instruction
-        let next_idx = match ready_instrs.pop() {
-            None => match future_ready_instrs.peek() {
+        // Pick a ready instruction, preferring a Maxwell dual-issue partner
+        // for the immediately following instruction when within criticality slack.
+        let next_idx = if ready_instrs.is_empty() {
+            match future_ready_instrs.peek() {
                 None => break, // Both lists are empty. We're done!
                 Some(&FutureReadyInstr {
                     ready_cycle: Reverse(ready_cycle),
@@ -187,15 +194,64 @@ fn generate_order(
                     // Fast-forward time to when the next instr is ready
                     assert!(ready_cycle > current_cycle);
                     current_cycle = ready_cycle;
+                    just_paired = false;
                     continue;
                 }
-            },
-            Some(ReadyInstr { index, .. }) => index,
+            }
+        } else if dual_issue && !just_paired && prev_idx.is_some() {
+            let succ = prev_idx.unwrap();
+            let top = ready_instrs.pop().unwrap();
+            if can_dual_issue_shape(sm, &instrs[top.index], &instrs[succ]) {
+                just_paired = true;
+                top.index
+            } else {
+                const DUAL_ISSUE_SLACK: u32 = 4;
+                let mut stash = vec![top];
+                let mut chosen: Option<ReadyInstr> = None;
+                let top_crit = stash[0].cycles_to_end;
+                while let Some(cand) = ready_instrs.pop() {
+                    if top_crit.saturating_sub(cand.cycles_to_end)
+                        > DUAL_ISSUE_SLACK
+                    {
+                        stash.push(cand);
+                        break;
+                    }
+                    if can_dual_issue_shape(
+                        sm,
+                        &instrs[cand.index],
+                        &instrs[succ],
+                    ) {
+                        chosen = Some(cand);
+                        break;
+                    }
+                    stash.push(cand);
+                }
+                if let Some(cand) = chosen {
+                    for item in stash {
+                        ready_instrs.push(item);
+                    }
+                    just_paired = true;
+                    cand.index
+                } else {
+                    let first = stash.swap_remove(0);
+                    for item in stash {
+                        ready_instrs.push(item);
+                    }
+                    just_paired = false;
+                    first.index
+                }
+            }
+        } else {
+            just_paired = false;
+            ready_instrs.pop().unwrap().index
         };
 
-        // Schedule the instuction
+        // Schedule the instruction; a dual-issue partner shares its cycle.
         instr_order.push(next_idx);
-        current_cycle += g.nodes[next_idx].label.exec_latency;
+        prev_idx = Some(next_idx);
+        if !just_paired {
+            current_cycle += g.nodes[next_idx].label.exec_latency;
+        }
 
         let outgoing_edges =
             std::mem::take(&mut g.nodes[next_idx].outgoing_edges);
@@ -270,7 +326,8 @@ fn sched_buffer(
     boost_branch_induction_priority(&mut g, &instrs);
     // save_graphviz(&instrs, &g).unwrap();
     g.reverse();
-    let (new_order, cycle_count) = generate_order(&mut g, init_ready_list);
+    let (new_order, cycle_count) =
+        generate_order(sm, &instrs, &mut g, init_ready_list);
 
     // Apply the new instruction order
     let mut instrs: Vec<Option<Instr>> = instrs.into_iter().map(Some).collect();
@@ -405,6 +462,42 @@ mod postpass_sched_tests {
         assert!(
             bra_pos - isetp_pos >= 5,
             "ISetP must hoist ahead of independent FFMAs (got iadd={iadd_pos}, isetp={isetp_pos}, bra={bra_pos})"
+        );
+    }
+
+    #[test]
+    fn postpass_pairs_independent_alu_and_sfu_for_maxwell_dual_issue() {
+        let sm = ShaderModelInfo::new(53, 64);
+        // 4 independent FFMAs followed by 4 independent RROs (both 6-cycle
+        // fixed latency, Alu vs SfuCvt pipes) using disjoint GPR banks so each
+        // (FFMA, RRO) pair can dual-issue on SM53.
+        let rro = |dst, src| {
+            Instr::new(OpRro {
+                dst: Dst::Reg(gpr(dst)),
+                op: RroOp::SinCos,
+                src: Src::from(gpr(src)),
+            })
+        };
+        let instrs = vec![
+            ffma(10, 0, 1, 2),
+            ffma(11, 0, 1, 2),
+            ffma(12, 0, 1, 2),
+            ffma(13, 0, 1, 2),
+            rro(14, 3),
+            rro(15, 3),
+            rro(16, 3),
+            rro(17, 3),
+        ];
+
+        let (scheduled, _cycles) = sched_buffer(&sm, instrs);
+        let out: Vec<Instr> = scheduled.collect();
+        let pairs = out
+            .windows(2)
+            .filter(|w| can_dual_issue_shape(&sm, &w[0], &w[1]))
+            .count();
+        assert!(
+            pairs >= 3,
+            "expected postpass scheduler to interleave ALU and SFU ops for dual-issue (got {pairs} adjacent pairs)"
         );
     }
 }

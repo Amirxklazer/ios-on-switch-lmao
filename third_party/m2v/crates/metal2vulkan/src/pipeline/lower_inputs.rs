@@ -903,13 +903,32 @@ pub struct AmplificationDraws {
     /// its own writes `ViewportIndex` as the amplification's offset, 0 at or past the draw's
     /// viewport count. One that writes its own adds the offset whatever this says.
     pub viewports: bool,
+    /// Single-instanced-draw amplification lowering: derives `amp_id` and real `instance_id` from
+    /// `InstanceIndex` and `BaseInstance`, reads layer/viewport offsets from compact 2-entry push
+    /// tables (`PushField::AmplificationLayerOffsets` / `AmplificationViewportOffsets`), and
+    /// forwards `amp_id` to the fragment stage through a flat varying.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub instanced: bool,
 }
 
 impl AmplificationDraws {
     /// The draws of a pass of more than one layer (`layered`) under mappings that offset the
     /// viewport (`viewports`).
     pub fn new(layered: bool, viewports: bool) -> AmplificationDraws {
-        AmplificationDraws { layered, viewports }
+        AmplificationDraws {
+            layered,
+            viewports,
+            instanced: false,
+        }
+    }
+
+    /// Single-instanced-draw variant for up to 2 amplifications without framebuffer fetch.
+    pub fn instanced(layered: bool, viewports: bool) -> AmplificationDraws {
+        AmplificationDraws {
+            layered,
+            viewports,
+            instanced: true,
+        }
     }
 }
 

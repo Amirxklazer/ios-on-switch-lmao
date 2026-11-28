@@ -24,73 +24,112 @@ fn reads_register_banks(op: &Op, sm: u8) -> bool {
     !op.is_virtual() && (op.has_fixed_latency(sm) || matches!(op, Op::Xmad(_)))
 }
 
-/// For each GPR SSA component of a block, the instructions that read it
-/// beside other GPR SSA components, and those co-read partners.
-pub struct BankPartners {
-    uses: FxHashMap<SSAValue, Vec<(usize, Vec<SSAValue>)>>,
+struct BankUse {
+    block: usize,
+    ip: usize,
     weight: u64,
+    partners: Vec<SSAValue>,
+}
+
+/// For each GPR SSA component of a function, every instruction across all
+/// blocks that co-reads it beside other GPR SSA components, weighted by
+/// `1 << use_block.loop_depth`.
+pub struct BankPartners {
+    uses: FxHashMap<SSAValue, Vec<BankUse>>,
 }
 
 impl BankPartners {
-    pub fn for_block(
-        b: &BasicBlock,
-        sm: u8,
-        loop_depth: usize,
-    ) -> Option<BankPartners> {
+    pub fn for_function(f: &Function, sm: u8) -> Option<BankPartners> {
         if sm >= 70 {
             return None;
         }
-        let mut uses: FxHashMap<SSAValue, Vec<(usize, Vec<SSAValue>)>> =
-            Default::default();
-        for (ip, instr) in b.instrs.iter().enumerate() {
-            if !reads_register_banks(&instr.op, sm) {
-                continue;
-            }
-            let mut read: Vec<SSAValue> = Vec::new();
-            for src in instr.srcs() {
-                if let SrcRef::SSA(ssa) = &src.src_ref {
-                    for &comp in ssa.iter() {
-                        if comp.file() == RegFile::GPR && !read.contains(&comp)
-                        {
-                            read.push(comp);
+        let mut uses: FxHashMap<SSAValue, Vec<BankUse>> = Default::default();
+        for (b_idx, b) in f.blocks.iter().enumerate() {
+            let weight = loop_depth_weight(f.blocks.loop_depth(b_idx));
+            for (ip, instr) in b.instrs.iter().enumerate() {
+                if !reads_register_banks(&instr.op, sm) {
+                    continue;
+                }
+                let mut read: Vec<SSAValue> = Vec::new();
+                for src in instr.srcs() {
+                    if let SrcRef::SSA(ssa) = &src.src_ref {
+                        for &comp in ssa.iter() {
+                            if comp.file() == RegFile::GPR
+                                && !read.contains(&comp)
+                            {
+                                read.push(comp);
+                            }
                         }
                     }
                 }
-            }
-            if read.len() < 2 {
-                continue;
-            }
-            for &ssa in &read {
-                let others = read.iter().copied().filter(|&o| o != ssa);
-                uses.entry(ssa).or_default().push((ip, others.collect()));
+                if read.len() < 2 {
+                    continue;
+                }
+                for &ssa in &read {
+                    let partners =
+                        read.iter().copied().filter(|&o| o != ssa).collect();
+                    uses.entry(ssa).or_default().push(BankUse {
+                        block: b_idx,
+                        ip,
+                        weight,
+                        partners,
+                    });
+                }
             }
         }
-        Some(BankPartners {
-            uses,
-            weight: loop_depth_weight(loop_depth),
-        })
+        Some(BankPartners { uses })
+    }
+
+    fn accumulate_costs(
+        &self,
+        ssa: SSAValue,
+        cur_block: usize,
+        cur_ip: usize,
+        reg_of: &impl Fn(SSAValue) -> Option<u32>,
+        costs: &mut [u64; NUM_BANKS as usize],
+    ) {
+        let Some(uses) = self.uses.get(&ssa) else {
+            return;
+        };
+        for u in uses {
+            if u.block == cur_block && u.ip <= cur_ip {
+                continue;
+            }
+            for &p in &u.partners {
+                if let Some(reg) = reg_of(p) {
+                    costs[bank(reg) as usize] =
+                        costs[bank(reg) as usize].saturating_add(u.weight);
+                }
+            }
+        }
     }
 
     /// Loop-weighted conflict cost per register bank for `ssa` across all of
-    /// its uses after `ip`.
+    /// its uses in other blocks and after `cur_ip` in `cur_block`.
     pub fn bank_costs(
         &self,
         ssa: SSAValue,
-        ip: usize,
+        cur_block: usize,
+        cur_ip: usize,
         reg_of: impl Fn(SSAValue) -> Option<u32>,
     ) -> [u64; NUM_BANKS as usize] {
         let mut costs = [0_u64; NUM_BANKS as usize];
-        let Some(uses) = self.uses.get(&ssa) else {
-            return costs;
-        };
-        let first = uses.partition_point(|(uip, _)| *uip <= ip);
-        for (_, partners) in &uses[first..] {
-            for &p in partners {
-                if let Some(reg) = reg_of(p) {
-                    costs[bank(reg) as usize] =
-                        costs[bank(reg) as usize].saturating_add(self.weight);
-                }
-            }
+        self.accumulate_costs(ssa, cur_block, cur_ip, &reg_of, &mut costs);
+        costs
+    }
+
+    /// Loop-weighted conflict cost per register bank aggregated over every
+    /// SSA member of a phi web (including `live_out` cross-block uses).
+    pub fn web_bank_costs(
+        &self,
+        members: &[SSAValue],
+        cur_block: usize,
+        cur_ip: usize,
+        reg_of: impl Fn(SSAValue) -> Option<u32>,
+    ) -> [u64; NUM_BANKS as usize] {
+        let mut costs = [0_u64; NUM_BANKS as usize];
+        for &m in members {
+            self.accumulate_costs(m, cur_block, cur_ip, &reg_of, &mut costs);
         }
         costs
     }
@@ -172,6 +211,7 @@ pub fn should_keep_bank_alloc(
 mod reg_bank_tests {
     use super::*;
     use crate::ssa_value::SSAValueAllocator;
+    use rustc_hash::FxBuildHasher;
 
     fn ffma_instr(a: SSAValue, b: SSAValue, c: SSAValue, d: SSAValue) -> Instr {
         Instr::new(OpFFma {
@@ -208,13 +248,26 @@ mod reg_bank_tests {
             ftz: false,
         }));
 
-        let block = BasicBlock {
+        let mut cfg = compiler::cfg::CFGBuilder::<_, BasicBlock, FxBuildHasher>::new();
+        cfg.add_node(0, BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![],
+        });
+        cfg.add_node(1, BasicBlock {
             label: labels.alloc(),
             uniform: true,
             instrs,
+        });
+        cfg.add_edge(0, 1);
+        cfg.add_edge(1, 1);
+        let f = Function {
+            ssa_alloc: alloc,
+            phi_alloc: PhiAllocator::new(),
+            blocks: cfg.as_cfg(true),
         };
-        let partners = BankPartners::for_block(&block, 53, 2).unwrap();
-        let costs = partners.bank_costs(a, 0, |ssa| {
+        let partners = BankPartners::for_function(&f, 53).unwrap();
+        let reg_of = |ssa| {
             if ssa == b {
                 Some(4) // bank 0
             } else if ssa == c {
@@ -226,10 +279,27 @@ mod reg_bank_tests {
             } else {
                 None
             }
-        });
-        // ip = 0 excludes instr 0, so 4 FFMA uses * weight(4) = 16 for b and c,
-        // and 1 multi-component use * weight(4) = 4 for vec_src[0] and vec_src[1].
-        assert_eq!(costs, [16, 16, 4, 4]);
+        };
+        // In block 1 (loop_depth = 1, weight = 2), ip = 0 excludes instr 0, so
+        // 4 FFMA uses * 2 = 8 for b and c, and 1 vec use * 2 = 2 for vec_src.
+        assert_eq!(partners.bank_costs(a, 1, 0, reg_of), [8, 8, 2, 2]);
+        // Cross-block from preheader (block 0): includes ALL 5 FFMA uses in
+        // loop body (block 1, weight = 2) + 1 vec use = [10, 10, 2, 2].
+        assert_eq!(partners.bank_costs(a, 0, 0, reg_of), [10, 10, 2, 2]);
+        // Phi-web aggregation across an outer def and inner phi member.
+        let outer = f.blocks[0].label;
+        let _ = outer;
+        let phi_member = b;
+        assert_eq!(
+            partners.web_bank_costs(&[a, phi_member], 0, 0, |ssa| {
+                if ssa == c {
+                    Some(5) // bank 1
+                } else {
+                    None
+                }
+            }),
+            [0, 20, 0, 0]
+        );
     }
 
     #[test]
@@ -239,5 +309,163 @@ mod reg_bank_tests {
         assert!(should_keep_bank_alloc(2, 2, 0, 0));
         assert!(should_keep_bank_alloc(1, 10, 2, 0));
         assert!(!should_keep_bank_alloc(3, 10, 2, 0));
+    }
+
+    #[test]
+    fn assign_regs_eliminates_cross_block_preheader_and_phi_bank_conflicts() {
+        let sm = ShaderModelInfo::new(53, 64);
+        let mut alloc = SSAValueAllocator::new();
+        let mut phis = PhiAllocator::new();
+        let mut labels = LabelAllocator::new();
+        let b0_lbl = labels.alloc();
+        let b1_lbl = labels.alloc();
+        let b2_lbl = labels.alloc();
+
+        // Preheader defines 3 loop-invariant values (a, b, c) that are co-read
+        // inside a hot loop with a phi accumulator (acc). Cross-block weighted
+        // scoring must place a, b, c and the phi web on distinct GPR banks.
+        let a = alloc.alloc(RegFile::GPR);
+        let b = alloc.alloc(RegFile::GPR);
+        let c = alloc.alloc(RegFile::GPR);
+        let acc_init = alloc.alloc(RegFile::GPR);
+        let acc_phi = alloc.alloc(RegFile::GPR);
+        let acc_mid = alloc.alloc(RegFile::GPR);
+        let acc_next = alloc.alloc(RegFile::GPR);
+        let cond = alloc.alloc(RegFile::Pred);
+        let phi_id = phis.alloc();
+
+        let mut phi_srcs_pre = OpPhiSrcs::new();
+        phi_srcs_pre.srcs.push(phi_id, acc_init.into());
+        let mut phi_dsts = OpPhiDsts::new();
+        phi_dsts.dsts.push(phi_id, acc_phi.into());
+        let mut phi_srcs_back = OpPhiSrcs::new();
+        phi_srcs_back.srcs.push(phi_id, acc_next.into());
+
+        let mut cfg = compiler::cfg::CFGBuilder::<_, BasicBlock, FxBuildHasher>::new();
+        cfg.add_node(0, BasicBlock {
+            label: b0_lbl,
+            uniform: true,
+            instrs: vec![
+                Instr::new(OpMov {
+                    dst: a.into(),
+                    src: 0x3f800000_u32.into(),
+                    quad_lanes: 0xf,
+                }),
+                Instr::new(OpMov {
+                    dst: b.into(),
+                    src: 0x40000000_u32.into(),
+                    quad_lanes: 0xf,
+                }),
+                Instr::new(OpMov {
+                    dst: c.into(),
+                    src: 0x40400000_u32.into(),
+                    quad_lanes: 0xf,
+                }),
+                Instr::new(OpMov {
+                    dst: acc_init.into(),
+                    src: 0_u32.into(),
+                    quad_lanes: 0xf,
+                }),
+                Instr::new(phi_srcs_pre),
+                Instr::new(OpBra {
+                    target: b1_lbl,
+                    cond: SrcRef::True.into(),
+                }),
+            ],
+        });
+        cfg.add_node(1, BasicBlock {
+            label: b1_lbl,
+            uniform: true,
+            instrs: vec![
+                Instr::new(phi_dsts),
+                ffma_instr(a, b, acc_phi, acc_mid),
+                ffma_instr(b, c, acc_mid, acc_next),
+                Instr::new(OpISetP {
+                    dst: cond.into(),
+                    set_op: PredSetOp::And,
+                    cmp_op: IntCmpOp::Ne,
+                    cmp_type: IntCmpType::U32,
+                    ex: false,
+                    srcs: [acc_next.into(), 0_u32.into()],
+                    accum: SrcRef::True.into(),
+                    low_cmp: SrcRef::True.into(),
+                }),
+                Instr::new(phi_srcs_back),
+                Instr::new(OpBra {
+                    target: b1_lbl,
+                    cond: cond.into(),
+                }),
+            ],
+        });
+        cfg.add_node(2, BasicBlock {
+            label: b2_lbl,
+            uniform: true,
+            instrs: vec![
+                Instr::new(OpRegOut {
+                    srcs: vec![acc_next.into()],
+                }),
+                Instr::new(OpExit {}),
+            ],
+        });
+        cfg.add_edge(0, 1);
+        cfg.add_edge(1, 1);
+        cfg.add_edge(1, 2);
+
+        let mut shader = Shader {
+            sm: &sm,
+            info: ShaderInfo {
+                max_warps_per_sm: 64,
+                num_gprs: 0,
+                num_control_barriers: 0,
+                num_instrs: 0,
+                num_static_cycles: 0,
+                num_spills_to_mem: 0,
+                num_fills_from_mem: 0,
+                num_spills_to_reg: 0,
+                num_fills_from_reg: 0,
+                slm_size: 0,
+                max_crs_depth: 0,
+                uses_global_mem: false,
+                writes_global_mem: false,
+                uses_fp64: false,
+                stage: ShaderStageInfo::Compute(ComputeShaderInfo {
+                    local_size: [32, 1, 1],
+                    smem_size: 0,
+                }),
+                io: ShaderIoInfo::None,
+            },
+            functions: vec![Function {
+                ssa_alloc: alloc,
+                phi_alloc: phis,
+                blocks: cfg.as_cfg(true),
+            }],
+        };
+
+        shader.assign_regs();
+        let loop_block = &shader.functions[0].blocks[1];
+        let mut loop_conflicts = 0_u32;
+        for instr in &loop_block.instrs {
+            if !matches!(instr.op, Op::FFma(_)) {
+                continue;
+            }
+            let mut seen = [0_u32; 4];
+            let mut regs = Vec::new();
+            for src in instr.srcs() {
+                if let SrcRef::Reg(r) = src.src_ref {
+                    if r.file() == RegFile::GPR && r.base_idx() < 255 {
+                        let idx = r.base_idx();
+                        if !regs.contains(&idx) {
+                            regs.push(idx);
+                            let b = bank(idx) as usize;
+                            seen[b] += 1;
+                            if seen[b] > 1 {
+                                loop_conflicts += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(loop_conflicts, 0, "expected 0 bank conflicts in inner loop");
     }
 }

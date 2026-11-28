@@ -405,6 +405,105 @@ partial_loop_unroll_tests(void)
    nir_store_ssbo(&b, &iv_phi->def, zero, zero);
    require(!nak_nir_opt_loop_unroll_partial(b.shader), "barrier loop must not partial-unroll");
    ralloc_free(b.shader);
+
+   /* Small ALU-heavy loop (0 mem ops) unrolls 8x */
+   b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "partial-unroll-8x-alu");
+   zero = nir_imm_int(&b, 0);
+   limit = nir_load_ssbo(&b, 1, 32, zero, zero);
+   init_acc = nir_imm_float(&b, 1.0f);
+   nir_def *k = nir_imm_float(&b, 0.5f);
+   preheader = nir_cursor_current_block(b.cursor);
+   loop = nir_push_loop(&b);
+   iv_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+   nir_phi_instr_add_src(iv_phi, preheader, zero);
+   nir_builder_instr_insert(&b, &iv_phi->instr);
+   acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, preheader, init_acc);
+   nir_builder_instr_insert(&b, &acc_phi->instr);
+   nir_break_if(&b, nir_ige(&b, &iv_phi->def, limit));
+   next_acc = nir_ffma(&b, &acc_phi->def, k, k);
+   next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+   latch = nir_loop_last_block(loop);
+   nir_phi_instr_add_src(iv_phi, latch, next_iv);
+   nir_phi_instr_add_src(acc_phi, latch, next_acc);
+   nir_pop_loop(&b, loop);
+   nir_store_ssbo(&b, &acc_phi->def, zero, nir_imm_int(&b, 4));
+   nir_validate_shader(b.shader, "before 8x alu partial unroll");
+   require(nak_nir_opt_loop_unroll_partial(b.shader), "small ALU loop did not partially unroll");
+   nir_validate_shader(b.shader, "after 8x alu partial unroll");
+   require(count_loops(b.shader) == 2, "expected 8x main loop + epilogue");
+   require(count_alu(b.shader, nir_op_ffma, 32) == 9, "expected 8 main FFMAs + 1 epilogue FFMA");
+   ralloc_free(b.shader);
+
+   /* Inclusive signed <= (break if limit < iv) and unsigned <= (break if ult(limit, iv)) */
+   for (int is_unsigned = 0; is_unsigned < 2; is_unsigned++) {
+      b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
+                                         is_unsigned ? "partial-unroll-ule" : "partial-unroll-ile");
+      zero = nir_imm_int(&b, 0);
+      limit = nir_load_ssbo(&b, 1, 32, zero, zero);
+      init_acc = nir_imm_float(&b, 1.0f);
+      k = nir_imm_float(&b, 0.25f);
+      preheader = nir_cursor_current_block(b.cursor);
+      loop = nir_push_loop(&b);
+      iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, preheader, zero);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+      acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+      nir_phi_instr_add_src(acc_phi, preheader, init_acc);
+      nir_builder_instr_insert(&b, &acc_phi->instr);
+      nir_def *done = is_unsigned ? nir_ult(&b, limit, &iv_phi->def)
+                                  : nir_ilt(&b, limit, &iv_phi->def);
+      nir_break_if(&b, done);
+      next_acc = nir_ffma(&b, &acc_phi->def, k, k);
+      next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+      latch = nir_loop_last_block(loop);
+      nir_phi_instr_add_src(iv_phi, latch, next_iv);
+      nir_phi_instr_add_src(acc_phi, latch, next_acc);
+      nir_pop_loop(&b, loop);
+      nir_store_ssbo(&b, &acc_phi->def, zero, nir_imm_int(&b, 4));
+      nir_validate_shader(b.shader, "before inclusive partial unroll");
+      require(nak_nir_opt_loop_unroll_partial(b.shader), "inclusive <= loop did not partially unroll");
+      nir_validate_shader(b.shader, "after inclusive partial unroll");
+      require(count_loops(b.shader) == 2, "expected unrolled main loop + epilogue for <=");
+      require(count_alu(b.shader, nir_op_ffma, 32) == 9, "expected 8 main + 1 epilogue FFMA for <=");
+      ralloc_free(b.shader);
+   }
+
+   /* Descending inclusive >= (step == -1, break if ilt(iv, limit)) */
+   b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "partial-unroll-ige-down");
+   zero = nir_imm_int(&b, 0);
+   nir_def *start = nir_load_ssbo(&b, 1, 32, zero, zero);
+   limit = nir_imm_int(&b, 0);
+   init_acc = nir_imm_float(&b, 1.0f);
+   k = nir_imm_float(&b, 0.25f);
+   preheader = nir_cursor_current_block(b.cursor);
+   loop = nir_push_loop(&b);
+   iv_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+   nir_phi_instr_add_src(iv_phi, preheader, start);
+   nir_builder_instr_insert(&b, &iv_phi->instr);
+   acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, preheader, init_acc);
+   nir_builder_instr_insert(&b, &acc_phi->instr);
+   nir_break_if(&b, nir_ilt(&b, &iv_phi->def, limit));
+   next_acc = nir_ffma(&b, &acc_phi->def, k, k);
+   next_iv = nir_iadd_imm(&b, &iv_phi->def, -1);
+   latch = nir_loop_last_block(loop);
+   nir_phi_instr_add_src(iv_phi, latch, next_iv);
+   nir_phi_instr_add_src(acc_phi, latch, next_acc);
+   nir_pop_loop(&b, loop);
+   nir_store_ssbo(&b, &acc_phi->def, zero, nir_imm_int(&b, 4));
+   nir_validate_shader(b.shader, "before descending >= partial unroll");
+   require(nak_nir_opt_loop_unroll_partial(b.shader), "descending >= loop did not partially unroll");
+   nir_validate_shader(b.shader, "after descending >= partial unroll");
+   require(count_loops(b.shader) == 2, "expected unrolled main loop + epilogue for descending >=");
+   require(count_alu(b.shader, nir_op_ffma, 32) == 9, "expected 8 main + 1 epilogue FFMA for descending >=");
+   ralloc_free(b.shader);
 }
 
 static void

@@ -145,6 +145,7 @@ fn every_fact() -> Vec<RuntimeFact> {
         RuntimeFact::AmplificationDraws {
             layered: true,
             viewports: false,
+            instanced: false,
         },
         RuntimeFact::ViewportCompensation {
             depth: true,

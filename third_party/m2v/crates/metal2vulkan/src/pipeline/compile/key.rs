@@ -280,6 +280,9 @@ pub fn function_key(
         h.bytes(b"amplification-draws")
             .u64(u64::from(d.layered))
             .u64(u64::from(d.viewports));
+        if d.instanced {
+            h.bytes(b"instanced");
+        }
     }
     // Appended only when set, in its derived `Debug` form (an ordered map of plain enums and
     // integers, a total encoding as `inputs_encoding`'s).
