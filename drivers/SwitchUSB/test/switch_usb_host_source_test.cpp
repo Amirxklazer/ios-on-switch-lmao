@@ -133,8 +133,12 @@ TEST(SwitchUsbHostSource, GicLevelSpiWithLic)
     const std::string init = Body(gic, "void ArmGIC::initVector(");
     EXPECT_THAT(init, HasSubstr("isEdge(intid) ? (read32(config) | edgeBit) : (read32(config) & ~edgeBit)"));
     EXPECT_THAT(init, HasSubstr("ICTLR_CPU_IEP_CLASS"));
+    EXPECT_THAT(init, HasSubstr("ICTLR_CPU_IER_SET"));
     const std::string enable = Body(gic, "void ArmGIC::enableVector(");
-    EXPECT_LT(at(enable, "ICTLR_CPU_IER_SET"), at(enable, "writeBit(GICD_ISENABLER, intid)"));
+    EXPECT_THAT(enable, HasSubstr("writeBit(GICD_ISENABLER, intid)"));
+    EXPECT_THAT(enable, Not(HasSubstr("ICTLR_CPU_IER_SET")));
+    const std::string resume = Body(gic, "void ArmGIC::resume(");
+    EXPECT_LT(at(resume, "ICTLR_CPU_IER_SET"), at(resume, "GICD_ISENABLER"));
     EXPECT_THAT(gic, HasSubstr("uint32_t switch_interrupt_count(uint32_t intid)"));
 }
 

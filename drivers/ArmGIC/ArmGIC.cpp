@@ -563,6 +563,7 @@ void ArmGIC::initVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector 
         const uint32_t bank = licBank(intid);
         licWrite(bank, ICTLR_CPU_IEP_CLASS,
                  licRead(bank, ICTLR_CPU_IEP_CLASS) & ~(1U << (intid % 32)));  // IRQ, not FIQ
+        licWrite(bank, ICTLR_CPU_IER_SET, 1U << (intid % 32));
     }
     IOSimpleLockUnlockEnableInterrupt(controllerLock, state);
     OSSynchronizeIO();

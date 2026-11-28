@@ -142,11 +142,11 @@ const Mapping kMappings[] = {
 	 R"(\bcommands\.va\b|\bcorb\b|\brirb\b|\bbdl\b)", "the HDA CORB, RIRB and BDL"},
 	{"drivers/SwitchUSB/SwitchXHCI.cpp", "kIOMapWriteCombineCache", 2, nullptr,
 	 "XHCI rings, Apple's AppleUSBXHCI"},
-	{"drivers/SwitchUSB/UsbDmaMapper.cpp", "kIOMapWriteCombineCache", 1, nullptr,
-	 "the bounce pool, readBytes/writeBytes"},
 	{"drivers/SwitchUSB/XudcHardware.cpp", "kIOMapWriteCombineCache", 1,
 	 R"(\bring\.trb\b|\brings\s*\[[^\]]*\]\s*\.trb\b|\bcontext\s*\(|\bevents\.va\b|\bcontrol\.va\b)",
-	 "the XUDC's transfer rings, event ring and endpoint contexts (DmaBuffer::allocate)"},
+	 "the XUDC's transfer rings and endpoint contexts (DmaBuffer::allocate)"},
+	{"drivers/TegraHost1x/SwitchHost1xChannels.cpp", "kIOMapWriteCombineCache", 1,
+	 R"(\bpushRing\s*\(|\bpushMemory\.va\b)", "host1x channel push rings"},
 };
 
 // Functions that read, modify and write through a pointer argument: their calls are checked argument by argument
