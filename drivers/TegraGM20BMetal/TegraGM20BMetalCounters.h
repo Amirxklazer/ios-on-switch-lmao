@@ -14,6 +14,12 @@
 }
 @end
 
+@interface SwitchMetalDevice (Counters)
+- (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithLength:(NSUInteger)length
+                                                         label:(NSString *)label
+                                                         error:(NSError **)error;
+@end
+
 // mach_absolute_time in nanoseconds, the domain of every sample
 uint64_t gm20bHostNanoseconds();
 

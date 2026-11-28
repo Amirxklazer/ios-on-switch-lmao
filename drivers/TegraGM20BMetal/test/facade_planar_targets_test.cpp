@@ -39,7 +39,7 @@ IOSurfaceRef fourFourFour()
 id<MTLDevice> planarDevice()
 {
     return open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "",
-                          {{"raw.two_plane.two_plane_load", MTLPixelFormatRGBA16Float},
+                          {{"raw.two_plane.two_plane_load", MTLPixelFormatRGBA8Unorm},
                            {"raw.two_plane.two_plane_store", MTLPixelFormatR8Unorm}}));
 }
 
@@ -72,6 +72,7 @@ void aSampledPlanarTextureRenders(MTLLoadAction load)
     p.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.25, 0.75, 1);
     expectRaw(device, run(device, p));
     EXPECT_EQ(t->_raw.planarStandIn, nullptr) << "nor after its pass: the stand-in was the command buffer's";
+    EXPECT_TRUE(t->_imageCurrent) << "the RGBA8Unorm stand-in keeps the sampled image current after rendering";
 }
 
 // The texture made with render-target usage keeps the stand-in it holds, and two passes into a sampled one and a target
@@ -88,6 +89,7 @@ void aSampledAndATargetPlanarTextureRenderInOneCommandBuffer()
     CFRelease(b);
     ASSERT_TRUE(sampled != nil && target != nil && sampled->_gm20bOk && target->_gm20bOk);
     ASSERT_NE(target->_raw.planarStandIn, nullptr);
+    EXPECT_EQ(target->_raw.planarStandIn->format, 70u) << "RGB8_444_2P renders into an RGBA8Unorm stand-in";
     gm20b::Texture *held = target->_raw.planarStandIn;
     id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
     for (SwitchMetalTexture *t : {sampled, target}) {
@@ -299,7 +301,74 @@ void aYcbcrTargetOfRowsUnderSixteenBytesStoresThemSixteenApart()
         EXPECT_GT(std::count(to.begin(), to.end(), uint32_t(plane->va)), 0) << "its rows drained 16 apart";
 }
 
+void aRenderedPlanarTextureSamplesWithoutReconverting()
+{
+    gm20b::PackEntry texEntry = {};
+    texEntry.kind = gm20b::EntryTexture;
+    texEntry.stage = 2;
+    id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "",
+                                          {{"raw.two_plane.two_plane_load", MTLPixelFormatRGBA8Unorm},
+                                           {"raw.two_plane.two_plane_store", MTLPixelFormatR8Unorm}},
+                                          {texEntry}));
+    ASSERT_TRUE(device != nil);
+    IOSurfaceRef s = fourFourFour();
+    ASSERT_TRUE(s);
+    SwitchMetalTexture *planar = planarTexture(device, s, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    CFRelease(s);
+    ASSERT_TRUE(planar != nil && planar->_gm20bOk && planar->_raw.planarStandIn != nullptr);
+
+    MTLTextureDescriptor *outDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                       width:kSide
+                                                                                      height:kSide
+                                                                                   mipmapped:NO];
+    outDesc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> dst = [device newTextureWithDescriptor:outDesc];
+    ASSERT_TRUE(dst != nil);
+    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:nil];
+    ASSERT_TRUE(lib != nil);
+    id<MTLRenderPipelineState> pso =
+        [device newRenderPipelineStateWithDescriptor:descriptor(lib, MTLPixelFormatBGRA8Unorm) error:nil];
+    ASSERT_TRUE(pso != nil);
+
+    id<MTLCommandQueue> q = [device newCommandQueue];
+    id<MTLCommandBuffer> cb1 = [q commandBuffer];
+    MTLRenderPassDescriptor *p1 = [MTLRenderPassDescriptor renderPassDescriptor];
+    p1.colorAttachments[0].texture = (id<MTLTexture>)planar;
+    p1.colorAttachments[0].loadAction = MTLLoadActionClear;
+    p1.colorAttachments[0].storeAction = MTLStoreActionStore;
+    p1.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+    [[cb1 renderCommandEncoderWithDescriptor:p1] endEncoding];
+    [cb1 commit];
+    [cb1 waitUntilCompleted];
+    expectRaw(device, cb1);
+    EXPECT_TRUE(planar->_imageCurrent);
+
+    const size_t beforeSample = kernel_model::model.jobs.size();
+    id<MTLCommandBuffer> cb2 = [q commandBuffer];
+    MTLRenderPassDescriptor *p2 = [MTLRenderPassDescriptor renderPassDescriptor];
+    p2.colorAttachments[0].texture = dst;
+    p2.colorAttachments[0].loadAction = MTLLoadActionClear;
+    p2.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb2 renderCommandEncoderWithDescriptor:p2];
+    [enc setRenderPipelineState:pso];
+    [enc setFragmentTexture:(id<MTLTexture>)planar atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb2 commit];
+    [cb2 waitUntilCompleted];
+    expectRaw(device, cb2);
+
+    const std::vector<uint32_t> copies = copyDestinations(beforeSample);
+    EXPECT_EQ(std::count(copies.begin(), copies.end(), uint32_t(planar->_raw.va)), 0)
+        << "sampling the rendered _RB4 texture must not re-run convertPlanar CE copies";
+}
+
 }  // namespace
+
+TEST(GM20BFacadePlanarTargets, ARenderedPlanarTextureSamplesWithoutReconverting)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(aRenderedPlanarTextureSamplesWithoutReconverting);
+}
 
 TEST(GM20BFacadePlanarTargets, AYcbcrTargetOfRowsUnderSixteenBytesStoresThemSixteenApart)
 {

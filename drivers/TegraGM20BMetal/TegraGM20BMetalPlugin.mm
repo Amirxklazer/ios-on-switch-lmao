@@ -308,7 +308,8 @@ bool gm20bNativeSeed(const char *pack, char *seed, size_t size)
 #define SWITCH_PLUGIN_FRAME 0
 #endif
 
-#if SWITCH_DEBUG && ((defined(SWITCH_STATS_GPU) && SWITCH_STATS_GPU) || (defined(SWITCH_PROF_GPU) && SWITCH_PROF_GPU))
+#include "stats.h"
+#if SWITCH_METAL_STATS || SWITCH_METAL_PROF
 #define SWITCH_PLUGIN_RATES 1
 #else
 #define SWITCH_PLUGIN_RATES 0

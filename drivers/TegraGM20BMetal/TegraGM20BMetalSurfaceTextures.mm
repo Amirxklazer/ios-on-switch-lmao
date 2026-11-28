@@ -10,6 +10,7 @@
 #include "surface_refusal.h"
 #include "texture_shape.h"
 #include "xr_pools.h"
+#include "vic_convert.h"
 #include "ycbcr.h"
 #include "zeta.h"
 #include <mach/vm_page_size.h>
@@ -137,9 +138,10 @@ bool makeSurfaceTexelBuffer(SwitchMetalTexture *t, IOSurfaceRef s, uint64_t offs
 // A YCbCr texture's plan (ycbcr.h): Metal reads it converted by the surface's range and matrix, that through the sRGB curve,
 // or its codes, which the driver draws into an image of its own with the pack's conversion state (pack/ycbcr.metal, exact
 // against Metal's reads: test/ycbcroracle.mm) before the work that samples it. Null when taken, else the rule that refused it.
-const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, gm20b::YcbcrPlan &out)
+static const char *ycbcrPlanFacts(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, gm20b::YcbcrFacts &f,
+                                  gm20b::YcbcrPlan &out)
 {
-    gm20b::YcbcrFacts f;
+    f = {};
     f.pixelFormat = uint32_t(d.pixelFormat);
     f.fourcc = IOSurfaceGetPixelFormat(s);
     const size_t count = IOSurfaceGetPlaneCount(s);
@@ -189,6 +191,12 @@ const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane,
     return why;
 }
 
+const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, gm20b::YcbcrPlan &out)
+{
+    gm20b::YcbcrFacts f;
+    return ycbcrPlanFacts(d, s, plane, f, out);
+}
+
 @interface SwitchMetalDevice (SurfaceTextures)
 @end
 
@@ -224,6 +232,7 @@ const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane,
     t->_surfaceWrites = holdSurfaceWrites(s);
     t->_plane = plane;
     gm20b::surfaceRefusal = nullptr;
+    gm20b::YcbcrFacts ycbcrFacts;
     gm20b::YcbcrPlan ycbcr;
     gm20b::Rotation turned;
     uint64_t offset;
@@ -253,12 +262,41 @@ const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane,
     } else if (xrWordsShape(d, s, plane)) {
         t->_gm20bOk = makeXrWords(t, s);
     } else if ((gm20b::isYcbcrFormat(uint32_t(d.pixelFormat)) || gm20b::packedPlaneChannels(uint32_t(d.pixelFormat))) &&
-               !ycbcrPlan(d, s, plane, ycbcr)) {
-        // a YCbCr texture or a packed 10-bit plane: an image the pack's conversion state draws
-        t->_gm20bOk = gRM->raw->createYcbcrTexture(IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, ycbcr,
-                                                   uint32_t(d.width), uint32_t(d.height), t->_raw);
-        if (t->_gm20bOk && ycbcr.target)
-            makeYcbcrTarget(t->_raw, uint32_t(d.pixelFormat), ycbcr.store);
+               !ycbcrPlanFacts(d, s, plane, ycbcrFacts, ycbcr)) {
+        bool vicBacked = false;
+        if (!writesTexture(d) && gm20b::vicYcbcrEligible(ycbcrFacts, ycbcr) && gm20bVicAvailable()) {
+            const uint32_t w = uint32_t(d.width), h = uint32_t(d.height);
+            const size_t dstPitch = ((size_t(w) * 4) + 255) & ~size_t(255);
+            IOSurfaceRef dstSurface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+                (id)kIOSurfaceWidth : @(w),
+                (id)kIOSurfaceHeight : @(h),
+                (id)kIOSurfaceBytesPerElement : @4,
+                (id)kIOSurfaceBytesPerRow : @(dstPitch),
+                (id)kIOSurfaceAllocSize : @(dstPitch * h),
+                (id)kIOSurfacePixelFormat : @(uint32_t('RGBA')),
+            });
+            if (dstSurface) {
+                if (gRM->raw->createVicYcbcrTexture(IOSurfaceGetID(dstSurface), IOSurfaceGetBaseAddress(dstSurface),
+                                                    IOSurfaceGetAllocSize(dstSurface), dstSurface, uint32_t(dstPitch),
+                                                    ycbcr, w, h, t->_raw)) {
+                    t->_vicDstSurface = dstSurface;
+                    t->_vicSrcId = IOSurfaceGetID(s);
+                    t->_vicDstId = IOSurfaceGetID(dstSurface);
+                    t->_vicEligible = true;
+                    t->_gm20bOk = true;
+                    vicBacked = true;
+                } else {
+                    CFRelease(dstSurface);
+                }
+            }
+        }
+        if (!vicBacked) {
+            // a YCbCr texture or a packed 10-bit plane: an image the pack's conversion state draws
+            t->_gm20bOk = gRM->raw->createYcbcrTexture(IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, ycbcr,
+                                                       uint32_t(d.width), uint32_t(d.height), t->_raw);
+            if (t->_gm20bOk && ycbcr.target)
+                makeYcbcrTarget(t->_raw, uint32_t(d.pixelFormat), ycbcr.store);
+        }
     } else if (gm20b::SurfaceImage image;
                (!gm20bShape(d) || !IOSurfaceGetWidth(s)) && laidOutSurface(d, s, plane, image)) {
         // a shared texture in the device's layout of its descriptor (TegraGM20BMetalSharedTextures.mm): a surface of no rows

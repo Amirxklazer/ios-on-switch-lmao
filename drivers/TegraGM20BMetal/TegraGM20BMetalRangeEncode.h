@@ -124,7 +124,7 @@ private:
     bool borderHeaders(size_t from, size_t to);
     bool conversions();
     bool remakeImages(size_t end);
-    bool makeImages(const std::vector<__unsafe_unretained SwitchMetalTexture *> &planar);
+    bool makeImages(const std::vector<__unsafe_unretained SwitchMetalTexture *> &planar, bool allowVic);
     int standInPass(SwitchMetalTexture *t, uint32_t slot, bool store);
     void standInBackings();
     bool storeStandIns();
@@ -214,7 +214,8 @@ private:
     std::vector<std::pair<__unsafe_unretained SwitchMetalTexture *, uint32_t>> standInLoads_, standInStores_;
     std::array<gm20b::Texture *, 8> planarScratch_{};
     // overlapStores_ the open pass's targets held in planes or rows that overlap, overlapLoaded_ those of them it loads
-    std::vector<__unsafe_unretained SwitchMetalTexture *> planesWritten_, overlapStores_, overlapLoaded_;
+    std::vector<__unsafe_unretained SwitchMetalTexture *> planesWritten_, planarImagesCurrent_, encoderPlanarCurrent_,
+        overlapStores_, overlapLoaded_;
     std::array<const gm20b::Texture *, 8> backings_{};
     // The open pass's loaded two-plane YCbCr targets and their slots, the tiles its draws reach (ycbcr_load.h) and the
     // targets whose stores write those tiles alone
@@ -249,6 +250,7 @@ private:
     StencilResolve stencilResolve_;
     std::vector<__unsafe_unretained SwitchMetalSampler *> bordered_;
     std::vector<Conversion> converted_;  // planar images converted here, at their surfaces' seeds and write counts
+    std::vector<SwitchMetalSharedEventWait> vicWaits_;
     // the converted textures the range samples whose surface it also writes: drawn again after each encoder that writes
     // it, ahead of the next work that samples them (remakeImages)
     std::vector<__unsafe_unretained SwitchMetalTexture *> rewritten_;

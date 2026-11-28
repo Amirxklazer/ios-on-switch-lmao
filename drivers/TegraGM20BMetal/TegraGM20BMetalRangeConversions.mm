@@ -140,7 +140,7 @@ bool SwitchMetalRangeEncode::conversions()
 #endif
         }
     }
-    return makeImages(stale);
+    return makeImages(stale, true);
 }
 
 // After the encoders that ended at `end`: the images of the converted textures they wrote the planes of, made again where
@@ -153,32 +153,65 @@ bool SwitchMetalRangeEncode::remakeImages(size_t end)
     std::vector<__unsafe_unretained SwitchMetalTexture *> written;
     for (__unsafe_unretained SwitchMetalTexture *t : rewritten_) {
         bool wrote = encoder_ == SIZE_MAX;
+        bool aliased = false;
         if (!wrote)
             forEachEncoder(plan, encoder_, end, [&](size_t begin, size_t encoderEnd) {
                 plan.forEachResource(begin, encoderEnd, SwitchMetalResourceKind::Texture,
                                      [&](const SwitchMetalRangeResource &use) {
-                                         wrote |= writesPlanesOf(use, t);
+                                         if (!writesPlanesOf(use, t))
+                                             return;
+                                         wrote = true;
+                                         if (gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object) != t)
+                                             aliased = true;
                                      });
-                return !wrote;
+                return !wrote || !aliased;
             });
-        if (wrote && sampledIn(plan, end, to_, t))
+        const bool alreadyCurrent =
+            !aliased && t->_raw.planar &&
+            std::find(encoderPlanarCurrent_.begin(), encoderPlanarCurrent_.end(), t) != encoderPlanarCurrent_.end();
+        if (wrote && !alreadyCurrent && sampledIn(plan, end, to_, t))
             written.push_back(t);
     }
-    return makeImages(written);
+    encoderPlanarCurrent_.clear();
+    return makeImages(written, false);
 }
 
 // The images of `planar` drawn from their planes now, in the command stream: nothing waits for them on the CPU
-bool SwitchMetalRangeEncode::makeImages(const std::vector<__unsafe_unretained SwitchMetalTexture *> &planar)
+bool SwitchMetalRangeEncode::makeImages(const std::vector<__unsafe_unretained SwitchMetalTexture *> &planar,
+                                        bool allowVic)
 {
     gm20b::Device &d = *d_;
     gm20b::CommandBuffer *rc = rc_;
+    std::vector<__unsafe_unretained SwitchMetalTexture *> vicConverted;
+    for (__unsafe_unretained SwitchMetalTexture *t : planar) {
+        if (!t->_raw.ycbcr || !t->_vicEligible || t->_vicFailed)
+            continue;
+        SwitchMetalSharedEventWait wait;
+        if (allowVic && gm20bVicConvertSurface(t, wait)) {
+            vicWaits_.push_back(std::move(wait));
+            vicConverted.push_back(t);
+            continue;
+        }
+        if (!gm20bVicFallbackToGpu(t)) {
+            constexpr const char *kVicFallback = "no GPU YCbCr fallback image after VIC conversion refusal";
+            gm20bPassWorkFails(cb_, ahead_, kVicFallback, MTLCommandBufferErrorOutOfMemory);
+            return fail(PredEncPassRender, kVicFallback, t->_raw.width, t->_raw.height);
+        }
+        useTexture(rc, t, true);
+    }
+    const auto isVicConverted = [&](SwitchMetalTexture *t) {
+        return std::find(vicConverted.begin(), vicConverted.end(), t) != vicConverted.end();
+    };
     // 4:4:4 code textures and one-plane 4:2:2 YCbCr textures' planes: two copy-engine remaps each
     bool copies = false;
     for (__unsafe_unretained SwitchMetalTexture *t : planar)
-        copies |= t->_raw.planar || t->_raw.onePlane;
+        if (!isVicConverted(t))
+            copies |= t->_raw.planar || t->_raw.onePlane;
     if (copies) {
         gm20b::BlitEncoder *conv = rc->blit();
         for (__unsafe_unretained SwitchMetalTexture *t : planar) {
+            if (isVicConverted(t))
+                continue;
             if (t->_raw.planar)
                 conv->convertPlanar(t->_raw);
             if (t->_raw.onePlane)
@@ -192,7 +225,7 @@ bool SwitchMetalRangeEncode::makeImages(const std::vector<__unsafe_unretained Sw
     // whatever the pool held, magenta and green stripes of older images)
     gm20b::BlitEncoder *fill = nullptr;
     for (__unsafe_unretained SwitchMetalTexture *t : planar)
-        if (t->_raw.ycbcr)
+        if (t->_raw.ycbcr && !isVicConverted(t))
             for (const gm20b::Texture *x : {t->_raw.luma, t->_raw.chroma})
                 if (x && x->sampled && rc->readTexture(x) == x) {
                     if (!fill)
@@ -205,7 +238,7 @@ bool SwitchMetalRangeEncode::makeImages(const std::vector<__unsafe_unretained Sw
     // texture's own block-linear colour target, so render() refuses the pass only for want of memory.
     for (__unsafe_unretained SwitchMetalTexture *t : planar) {
         gm20b::Texture &x = t->_raw;
-        if (!x.ycbcr)
+        if (!x.ycbcr || isVicConverted(t))
             continue;
         gm20b::PassDesc p;
         gm20b::Texture rows;  // a texture buffer's image drawn as its rows (attachment_target.h)

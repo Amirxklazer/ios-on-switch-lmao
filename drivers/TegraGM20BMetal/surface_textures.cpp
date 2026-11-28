@@ -2,6 +2,7 @@
 // See gpu.h (textures over surfaces, buffers and YCbCr planes).
 #include "lock.h"
 #include "gpu.h"
+#include "planar_target.h"
 #include "surface_refusal.h"
 #include "surface_view.h"
 #include "xr_pass.h"
@@ -197,7 +198,7 @@ Pipeline *Device::standInPipeline(bool store)
 
 bool Device::createPlanarTarget(uint64_t surfaceId, void *base, uint64_t allocBytes, const void *surface, Texture &t)
 {
-    constexpr uint32_t kR8Unorm = 10, kRG8Unorm = 30, kRGBA16Float = 115;
+    constexpr uint32_t kR8Unorm = 10, kRG8Unorm = 30;
     if (!t.planar || !t.import || !standInPipeline(false) || !standInPipeline(true))
         return false;
     const uint64_t at = t.import->bo.va;
@@ -206,8 +207,9 @@ bool Device::createPlanarTarget(uint64_t surfaceId, void *base, uint64_t allocBy
                                            t.planes.lumaPitch, kR8Unorm, *luma) &&
                       createSurfaceTexture(surfaceId, base, allocBytes, surface, t.planes.chroma - at, t.width,
                                            t.height, t.planes.chromaPitch, kRG8Unorm, *chroma) &&
-                      createTexture(t.width, t.height, kRGBA16Float, *standIn, false, true) && standIn->renderable &&
-                      (luma->renderable || luma->shadowTarget) && (chroma->renderable || chroma->shadowTarget);
+                      createTexture(t.width, t.height, kPlanarStandInFormat, *standIn, false, true) &&
+                      standIn->renderable && (luma->renderable || luma->shadowTarget) &&
+                      (chroma->renderable || chroma->shadowTarget);
     if (!made) {
         for (Texture *x : {luma, chroma, standIn}) {
             destroyTexture(*x);

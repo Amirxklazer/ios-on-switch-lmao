@@ -63,6 +63,34 @@ TEST(PassFusion, ResolvesClearsAndDiscardedResultsKeepTheirBoundaries)
     EXPECT_FALSE(gm20b::canFusePasses(b, a));
 }
 
+TEST(PassFusion, ConsecutiveClearOnlyPassesCoalesceWhileDrawPassesKeepClearBoundaries)
+{
+    auto a = pass(), b = pass();
+    a.clearOnly = true;
+    b.clearOnly = true;
+    a.attachments[0].loads = false;
+    a.attachments[0].clears = true;
+    b.attachments[0].loads = false;
+    b.attachments[0].clears = true;
+    EXPECT_TRUE(gm20b::canFusePasses(a, b));
+
+    // A clear-only pass with a subsequent load-only pass keeps the first pass's clear when stored.
+    b.attachments[0].clears = false;
+    b.attachments[0].loads = true;
+    EXPECT_TRUE(gm20b::canFusePasses(a, b));
+    a.attachments[0].stores = false;
+    EXPECT_FALSE(gm20b::canFusePasses(a, b));
+
+    // A pass with draws must not fuse into a subsequent clearing pass.
+    a = pass();
+    b = pass();
+    a.clearOnly = false;
+    b.clearOnly = true;
+    b.attachments[0].loads = false;
+    b.attachments[0].clears = true;
+    EXPECT_FALSE(gm20b::canFusePasses(a, b));
+}
+
 TEST(PassFusion, EveryColorDepthAndStencilAttachmentMustMatch)
 {
     auto a = pass();

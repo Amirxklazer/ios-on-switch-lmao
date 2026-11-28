@@ -393,9 +393,8 @@ private:
     BandRate *releaseRate_ = nullptr;
     uint64_t releaseUnits_ = 0;
     uint32_t releaseBands_ = 0;
-    uint32_t releaseSeq_ = 0;
-    uint64_t releaseSubmitNs_ = 0;
-    uint64_t releaseLastCheckNs_ = 0;
+    uint64_t releaseOtherKnownNs_ = 0;
+    bool releaseAmbiguous_ = false;
 #endif
     std::map<uint64_t, KindRanges> cbArenaKinds_;
     std::map<uint64_t, uint64_t> cbCrossSeen_;
@@ -497,6 +496,7 @@ private:
     bool splitCapturing_ = false;  // the device's capture was armed at begin(): its draws may take a record
     std::vector<SplitCaptureRecord> splitCaptures_;
 
+#if SWITCH_METAL_DIAGNOSTICS
     // the encode's per-draw and per-bind counts, kept plainly and added to the device's at the next begin(): an atomic
     // add per draw for each was a measurable share of a debug build's draw
     struct DrawCounts {
@@ -507,6 +507,7 @@ private:
     } counts_;
 
     void foldCounts();
+#endif
     ProbeForms forms_;
     ProbeTaken taken_;
     // passes it opened with PIXEL_SHADER_BARRIER, added to Stats::passPixelOpenings at its commit (an abandoned encode

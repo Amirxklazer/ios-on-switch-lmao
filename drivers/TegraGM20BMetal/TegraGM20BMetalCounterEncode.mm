@@ -236,14 +236,6 @@ static id<MTLComputePipelineState> resolveBytesState()
         return gm20bCallInvalid(_cb, PredCallBufForeign, offset, 0,
                                 destination ? "resolveCounters: a destination buffer not made by this device"
                                             : "resolveCounters: a nil destination buffer");
-    // an M4 Max writes the samples at an offset off 4 bytes byte for byte from there
-    const uint32_t shift = uint32_t(offset % 4);
-    id<MTLComputePipelineState> state = shift ? resolveBytesState() : gm20bCounterResolveState();
-    if (shift) {
-        gm20bSkipped(PredCallCounter);
-        SWITCH_REFUSE("gm20b", "counter.resolve_into", "resolveCounters: into offset %lu, off 4 bytes: %s",
-                      (unsigned long)offset, state ? "resolved there" : "not resolved");
-    }
     // an M4 Max resolves the samples the destination holds past the offset
     const uint64_t fits = offset < into->_raw.length ? (into->_raw.length - offset) / gm20b::counters::kSampleBytes : 0;
     if (range.length > fits) {
@@ -255,6 +247,54 @@ static id<MTLComputePipelineState> resolveBytesState()
         range.length = NSUInteger(fits);
         if (!range.length)
             return;
+    }
+    const uint32_t shift = uint32_t(offset % 4);
+    constexpr NSUInteger kCpuResolveMaxSamples = 64;
+    const bool idle = gRM->committed.load(std::memory_order_acquire) == 0;
+    const bool sampleUnusedInCb =
+        !_cb->_ownerKeys.find((__bridge void *)b) && !_cb->_ownerKeys.find((__bridge void *)b->_storage) &&
+        std::none_of(_cb->_counterMarks.begin(), _cb->_counterMarks.end(),
+                     [b](const SwitchMetalCounterMark &m) {
+                         return m.buffer == b;
+                     }) &&
+        std::none_of(_counterPending.begin(), _counterPending.end(), [b](const SwitchMetalCounterMark &m) {
+            return m.buffer == b;
+        });
+    const bool destUnusedInCb = !_cb->_ownerKeys.find((__bridge void *)into);
+    const bool noPendingEvents = _cb->_eventWaits.empty() && _cb->_sharedEventWaits.empty();
+    const bool sampleHostVisible = b->_storage && b->_storage->_raw.hostVisible && b->_storage->_raw.cpu &&
+                                   !b->_storage->_raw.purged && !b->_storage->_raw.volatileState;
+    const bool destHostVisible =
+        into->_raw.hostVisible && into->_raw.cpu && !into->_raw.purged && !into->_raw.volatileState;
+    if (range.length <= kCpuResolveMaxSamples && idle && sampleUnusedInCb && destUnusedInCb && noPendingEvents &&
+        sampleHostVisible && destHostVisible && [b->_storage invalidateForCpu] && [into invalidateForCpu]) {
+        if (shift) {
+            gm20bSkipped(PredCallCounter);
+            SWITCH_REFUSE("gm20b", "counter.resolve_into", "resolveCounters: into offset %lu, off 4 bytes: %s",
+                          (unsigned long)offset, "resolved there");
+        }
+        const uint8_t *records = b->_storage->_raw.cpu;
+        const TegraGM20BAbiClockAnchors anchors = gm20bClockAnchorsNow();
+        uint8_t *dst = into->_raw.cpu + offset;
+        for (NSUInteger i = 0; i < range.length; ++i) {
+            gm20b::counters::Record r;
+            memcpy(&r, records + (range.location + i) * gm20b::counters::kRecordBytes, sizeof r);
+            const uint64_t ns = gm20b::counters::resolved(r, anchors);
+            memcpy(dst + i * gm20b::counters::kSampleBytes, &ns, sizeof ns);
+        }
+        into->_raw.markCpuDirty();
+        if (into->_raw.import)
+            into->_raw.import->markCpuDirty();
+        if (into->_heap && into->_heap->_members)
+            into->_heap->_members->markCpuDirty();
+        return;
+    }
+    // an M4 Max writes the samples at an offset off 4 bytes byte for byte from there
+    id<MTLComputePipelineState> state = shift ? resolveBytesState() : gm20bCounterResolveState();
+    if (shift) {
+        gm20bSkipped(PredCallCounter);
+        SWITCH_REFUSE("gm20b", "counter.resolve_into", "resolveCounters: into offset %lu, off 4 bytes: %s",
+                      (unsigned long)offset, state ? "resolved there" : "not resolved");
     }
     if (!state)
         return;

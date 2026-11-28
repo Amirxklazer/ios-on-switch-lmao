@@ -130,6 +130,25 @@ TEST_F(ResourceSetTest, AnAlwaysUsedBoOutsideIsAUseOfEveryJob)
     EXPECT_EQ(view.outside.size(), 1u);
 }
 
+TEST_F(ResourceSetTest, ACpuLeasedMemberIsReadmittedOnRenewAfterLeaseEnds)
+{
+    ASSERT_TRUE(set.add(kernel, {{&root, kWrite}, {&ring, kWrite}, {&tickets, kWrite}}));
+    ASSERT_TRUE(kernel.cpuAccess(ring, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    set.view(view);
+    EXPECT_FALSE(view.holds(ring));
+    EXPECT_TRUE(view.holds(root));
+    EXPECT_TRUE(view.holds(tickets));
+
+    ASSERT_TRUE(kernel.cpuAccess(ring, 0, 0x1000, TegraGM20BCpuRead, false));
+    // Trigger a generation end so renew() runs again after ring's CPU lease ended.
+    ASSERT_TRUE(kernel.cpuAccess(tickets, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    set.view(view);
+    EXPECT_TRUE(view.holds(ring)) << "previously CPU-leased member was not re-admitted after its lease ended";
+    EXPECT_FALSE(view.holds(tickets));
+}
+
 // A freed member leaves the view before its VA can go to another BO, and the set is made again without it, so the next job
 // names a current generation
 TEST_F(ResourceSetTest, AFreedMemberLeavesBeforeItsAddressIsGivenBack)
@@ -513,7 +532,8 @@ TEST_F(ResourceSetTest, ViewLeavingAndAddLaterDoNotBlockDuringResourceSetIoctls)
         set.view(snap);
         EXPECT_TRUE(snap.holds(root));
         EXPECT_TRUE(snap.holds(extraA));
-        EXPECT_FALSE(snap.holds(extraB)) << "uncommitted BO must not appear in SetView before ResourceSetCreate commits";
+        EXPECT_FALSE(snap.holds(extraB))
+            << "uncommitted BO must not appear in SetView before ResourceSetCreate commits";
 
         set.addLater({{&deferredBo, kRead}});
 

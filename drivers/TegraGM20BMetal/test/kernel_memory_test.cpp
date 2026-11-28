@@ -147,10 +147,10 @@ TEST(GM20BControlMemory, MemoryTheGpuAloneTouchesPerPixelOrDrawIsCached)
     using gm20b::ControlUse;
     for (ControlUse use :
          {ControlUse::InterlockTickets, ControlUse::RootTable, ControlUse::ZeroPage, ControlUse::ColorTable,
-          ControlUse::ArgumentRoots, ControlUse::HandleTables, ControlUse::ZcullStorage})
+          ControlUse::ArgumentRoots, ControlUse::HandleTables, ControlUse::ZcullStorage, ControlUse::TextureHeaders,
+          ControlUse::SamplerHeaders, ControlUse::StateSegments})
         EXPECT_EQ(gm20b::controlMapping(use), gm20b::ControlMapping::Cached) << int(use);
-    for (ControlUse use : {ControlUse::TextureHeaders, ControlUse::SamplerHeaders, ControlUse::Stamps, ControlUse::Ring,
-                           ControlUse::Bytes, ControlUse::TransferSlot, ControlUse::StateSegments})
+    for (ControlUse use : {ControlUse::Stamps, ControlUse::Ring, ControlUse::Bytes, ControlUse::TransferSlot})
         EXPECT_EQ(gm20b::controlMapping(use), gm20b::ControlMapping::Volatile) << int(use);
 }
 

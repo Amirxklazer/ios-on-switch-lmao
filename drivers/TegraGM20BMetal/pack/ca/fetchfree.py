@@ -37,6 +37,8 @@ FIXED_FUNCTION_BLENDS = range(26)
 COLOUR_MATRIX = 'vcm'
 UNORM8 = (70, 80)  # MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm
 RGBA16_FLOAT = 115
+XR_FORMATS = (550, 551, 552, 553, 554, 555)
+FLOAT_FORMATS = (RGBA16_FLOAT, *XR_FORMATS)
 
 
 def _image_reads_dest(tables: caspec.Tables, function: int) -> bool:
@@ -54,9 +56,10 @@ def classify(tables: caspec.Tables, name: str, line: str) -> tuple[int, str]:
     if why:
         return 0, why
     if s.fragB in FIXED_FUNCTION_BLENDS:
-        if s.flag('x'):
+        fmt = colors[s.S][0]
+        if s.flag('x') and fmt not in XR_FORMATS:
             return 0, 'extended range'
-        if s.flag('u') and colors[s.S][0] != RGBA16_FLOAT:
+        if s.flag('u') and fmt not in FLOAT_FORMATS:
             return 0, 'unbounded range on an 8-bit target'
         return 2, ''
     return _iterated(tables, s, colors)
@@ -116,10 +119,11 @@ def _target(s: caspec.Spec, colors: dict[int, tuple[int, int]]) -> str:
     """Give why the blended colour's format takes no form, '' where it takes one."""
     if s.S not in colors:
         return 'blended colour not 8-bit unorm'
-    if colors[s.S][0] in UNORM8 or (colors[s.S][0] == RGBA16_FLOAT and s.fragB in FIXED_FUNCTION_BLENDS):
+    fmt = colors[s.S][0]
+    if fmt in UNORM8 or (fmt in FLOAT_FORMATS and s.fragB in FIXED_FUNCTION_BLENDS):
         return ''
     unbounded_iterated = s.S == 0 and s.flag('u') and s.fragB not in FIXED_FUNCTION_BLENDS
-    return '' if colors[s.S][0] == RGBA16_FLOAT and unbounded_iterated else 'blended colour not 8-bit unorm'
+    return '' if fmt in FLOAT_FORMATS and unbounded_iterated else 'blended colour not 8-bit unorm'
 
 
 def free_tokens(tables: caspec.Tables, name: str, line: str, rung: int) -> str:

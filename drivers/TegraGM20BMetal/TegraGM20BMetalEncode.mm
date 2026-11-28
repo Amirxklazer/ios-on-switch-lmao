@@ -529,6 +529,8 @@ void SwitchMetalRangeEncode::reset()
     planned_.reset();
     standInLoads_.clear();
     planesWritten_.clear();
+    planarImagesCurrent_.clear();
+    encoderPlanarCurrent_.clear();
     overlapStores_.clear();
     overlapLoaded_.clear();
     standInStores_.clear();
@@ -545,6 +547,7 @@ void SwitchMetalRangeEncode::reset()
     depthResolve_ = {};
     stencilResolve_ = {};
     converted_.clear();
+    vicWaits_.clear();
     rewritten_.clear();
     fresh_.clear();
     for (gm20b::Texture &t : levelTargets_)

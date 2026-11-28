@@ -236,8 +236,8 @@ SwitchMetalLibrary *readLibrary(id device, NSString *path, NSData *bytes)
                                                             CFRelease(b);
                                                         }));
     l->_framework = gm20b::frameworkOf(l->_source->path);
+    l->_airHashes = std::move(functions.airHashes);
     l->_functions = std::move(functions);
-    gm20b::metallibAirHashes(static_cast<const uint8_t *>(bytes.bytes), bytes.length, l->_airHashes);
     return l;
 }
 

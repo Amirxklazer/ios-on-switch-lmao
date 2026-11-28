@@ -263,7 +263,11 @@ bool Device::hostAccess(const Buffer &buffer, const void *cpu, uint64_t bytes, b
             waitArena(lock, buffer.span.chunk);
         bo = bufferBoLocked(buffer);
     }
-    return access.acquire(k_, bo, cpu, bytes, write);
+    if (!access.acquire(k_, bo, cpu, bytes, write))
+        return false;
+    if (write && bo.handle)
+        set_.noteHostWrite(bo.handle);
+    return true;
 }
 
 bool Device::hostAccess(const Texture &texture, bool write, HostAccess &access)
@@ -311,7 +315,11 @@ bool Device::hostAccess(const Texture &texture, const void *cpu, uint64_t reques
     }
     if (requestedBytes && !hostRangeContains(texture.cpu, bytes, cpu, requestedBytes))
         return false;
-    return access.acquire(k_, bo, cpu, requestedBytes ? requestedBytes : bytes, write);
+    if (!access.acquire(k_, bo, cpu, requestedBytes ? requestedBytes : bytes, write))
+        return false;
+    if (write && bo.handle)
+        set_.noteHostWrite(bo.handle);
+    return true;
 }
 
 struct Lease {

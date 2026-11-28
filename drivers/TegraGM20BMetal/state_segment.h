@@ -8,6 +8,7 @@
 // Its chunks are mapped GPU-volatile, as the push ring is: the GPU may have fetched a chunk's earlier segments (and with
 // them the L2 lines of later ones) before the CPU appends.
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -70,11 +71,17 @@ public:
         return placed_;
     }
 
+    uint64_t writes() const
+    {
+        return writes_.load(std::memory_order_acquire);
+    }
+
 private:
     Grow grow_;
     std::vector<SegmentChunk> chunks_;
     std::map<std::vector<uint32_t>, StateSegment> placedStreams_;
     uint64_t used_ = 0, placed_ = 0;
+    std::atomic<uint64_t> writes_{1};
 };
 
 // Whether a method stream sets none of kPassWrites' methods

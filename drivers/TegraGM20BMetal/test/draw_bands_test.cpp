@@ -173,6 +173,42 @@ TEST(BandGrid, UnmeasuredLargeDrawGoesInMaxBandsAndRespectsVertexRule)
     EXPECT_EQ(gm20b::bandGrid(d, TGM_APP_BAND_NS, gm20b::kMaxTileBands, gm20b::kMaxTileBands).total(), 1u);
 }
 
+TEST(BandGrid, ReleaseAndDebugBandMathProtectUnmeasured720pMemoryDrawsAndLearnSlowDraws)
+{
+    const uint64_t units720p = 1280ull * 720;
+    for (bool releaseMode : {false, true}) {
+        gm20b::BandRate rate;
+        const BandDraw first =
+            gm20b::buildBandDraw(rate, units720p, 16, 4, 1, 8, 720, 1280, false, false, 1, releaseMode);
+        EXPECT_TRUE(first.unmeasured) << "releaseMode=" << releaseMode;
+        const gm20b::BandGrid firstGrid =
+            gm20b::bandGrid(first, TGM_APP_BAND_NS, gm20b::kMaxTileBands, gm20b::kMaxTileBands);
+        EXPECT_EQ(firstGrid.total(), gm20b::kMaxBands) << "releaseMode=" << releaseMode;
+
+        // 165 ms slow memory draw must be accepted by release learning (not dropped at >100 ms) and stay banded.
+        const uint64_t slowNs = milliseconds(165);
+        EXPECT_TRUE(gm20b::shouldLearnReleaseSample(false, slowNs, slowNs, slowNs));
+        EXPECT_FALSE(gm20b::shouldLearnReleaseSample(false, milliseconds(2500), milliseconds(2500), 0));
+        gm20b::learn(rate, slowNs, units720p, firstGrid.total());
+        EXPECT_TRUE(gm20b::measuredOnce(rate));
+
+        const BandDraw second =
+            gm20b::buildBandDraw(rate, units720p, 16, 4, 1, 8, 720, 1280, false, false, 1, releaseMode);
+        EXPECT_FALSE(second.unmeasured);
+        const gm20b::BandGrid secondGrid =
+            gm20b::bandGrid(second, TGM_APP_BAND_NS, gm20b::kMaxTileBands, gm20b::kMaxTileBands);
+        EXPECT_GE(secondGrid.total(), 160u) << "releaseMode=" << releaseMode;
+
+        // Fast draw drops back to unbanded once measured.
+        gm20b::BandRate fastRate;
+        gm20b::learn(fastRate, 200'000, units720p, gm20b::kMaxBands);
+        const BandDraw fast =
+            gm20b::buildBandDraw(fastRate, units720p, 16, 4, 1, 8, 720, 1280, false, false, 1, releaseMode);
+        EXPECT_FALSE(fast.unmeasured);
+        EXPECT_EQ(gm20b::bandGrid(fast, TGM_APP_BAND_NS, gm20b::kMaxTileBands, gm20b::kMaxTileBands).total(), 1u);
+    }
+}
+
 TEST(WritesMemory, TheShaderHeadersGlobalStoreBit)
 {
     const uint32_t stores[1] = {1u << 16 | 0x62}, none[1] = {0x62};

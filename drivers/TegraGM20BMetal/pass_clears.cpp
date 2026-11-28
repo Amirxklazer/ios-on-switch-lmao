@@ -45,6 +45,38 @@ void RenderEncoder::continuePass(uint8_t stores, uint8_t discards)
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.fusedPasses++);
 }
 
+bool RenderEncoder::continueClearPass(const PassDesc &next)
+{
+    if (called_ || drew_ || clearsSealed_)
+        return false;
+    for (uint32_t i = 0; i < pass_.count && i < 8; ++i) {
+        if (!pass_.color[i].texture)
+            continue;
+        if (next.color[i].load == ColorAttachment::Clear) {
+            pass_.color[i].load = ColorAttachment::Clear;
+            for (int c = 0; c < 4; ++c)
+                pass_.color[i].clear[c] = next.color[i].clear[c];
+        }
+        pass_.color[i].store = next.color[i].store;
+        pass_.color[i].discard = next.color[i].discard;
+    }
+    if (pass_.depthStencil.texture) {
+        if (next.depthStencil.clearDepth) {
+            pass_.depthStencil.clearDepth = true;
+            pass_.depthStencil.depth = next.depthStencil.depth;
+        }
+        if (next.depthStencil.clearStencil) {
+            pass_.depthStencil.clearStencil = true;
+            pass_.depthStencil.stencil = next.depthStencil.stencil;
+        }
+        pass_.depthStencil.stored = next.depthStencil.stored;
+        pass_.depthStencil.loaded = !pass_.depthStencil.clearDepth && !pass_.depthStencil.clearStencil &&
+                                    (pass_.depthStencil.loaded || next.depthStencil.loaded);
+    }
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.fusedPasses++);
+    return true;
+}
+
 bool RenderEncoder::takeStorage(uint8_t storage, uint8_t arrayed)
 {
     if ((storage & ~pass_.storageMask) && !dev_->storageCompressedOk())

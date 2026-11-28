@@ -27,6 +27,7 @@ StateSegment StateSegmentHeap::place(const uint32_t *words, uint32_t count)
     }
     const SegmentChunk &c = chunks_.back();
     memcpy(c.cpu + used_, words, uint64_t(count) * 4);
+    writes_.fetch_add(1, std::memory_order_release);
     StateSegment s{c.va + used_, count, keptAcrossPasses(words, count)};
     used_ += bytes;
     placed_ += bytes;

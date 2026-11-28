@@ -45,7 +45,8 @@ constexpr bool xrBlendFormat(uint16_t format)
 // stand-in (format_standin.h)
 constexpr bool fixedBlendFormat(uint16_t format)
 {
-    return format == 70 || format == 80 || format == 115 || format == 81 || format == 71 || xrBlendFormat(format);
+    return format == 70 || format == 80 || format == 542 || format == 115 || format == 81 || format == 71 ||
+           xrBlendFormat(format);
 }
 
 constexpr bool srgbBlendFormat(uint16_t format)

@@ -133,6 +133,13 @@ CommandBuffer *Device::begin()
     cb.computeReleased_ = false;
     cb.tiledCacheDirty_ = false;
     cb.computeHeaderUpdated_ = false;
+#if !SWITCH_METAL_DIAGNOSTICS
+    cb.releaseRate_ = nullptr;
+    cb.releaseUnits_ = 0;
+    cb.releaseBands_ = 0;
+    cb.releaseOtherKnownNs_ = 0;
+    cb.releaseAmbiguous_ = false;
+#endif
     cb.cbArenaKinds_.clear();
     cb.cbCrossSeen_.clear();
     cb.named_.clear();
@@ -151,8 +158,8 @@ CommandBuffer *Device::begin()
     cb.splitForced_ = false;
     cb.splitCapturing_ = splitCaptureLeft.load(std::memory_order_relaxed) != 0;
     cb.splitCaptures_.clear();
-    cb.foldCounts();
 #endif
+    SWITCH_METAL_DIAGNOSTIC(cb.foldCounts());
     cb.draws = cb.passes = cb.blits = cb.bands = 0;
     cb.refusal = {};
     cb.skipped = {};
@@ -336,7 +343,7 @@ std::shared_ptr<ResourceReadyCompletion> CommandBuffer::resourceReadiness(std::f
     return events ? events->resources(surfaces_.uses(), std::move(ready), result) : nullptr;
 }
 
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
 void CommandBuffer::foldCounts()
 {
     Device::Stats &stats = dev_->stats;
@@ -418,6 +425,8 @@ bool CommandBuffer::commit(uint32_t &seqno)
     uint64_t tablesBefore = 0;
     bool ticInvalidate = false, tscInvalidate = false;
     uint64_t ticBefore = 0, tscBefore = 0;
+    bool ticL2Invalidate = false, tscL2Invalidate = false, segL2Invalidate = false, setHostL2Invalidate = false;
+    uint64_t ticL2Before = 0, tscL2Before = 0, segL2Before = 0, setHostL2Before = 0;
 
     struct RollbackInvalidation {
         Device &device;
@@ -428,6 +437,8 @@ bool CommandBuffer::commit(uint32_t &seqno)
         uint64_t &tablesBefore;
         bool &tic, &tsc;
         uint64_t &ticBefore, &tscBefore;
+        bool &ticL2, &tscL2, &segL2, &setHostL2;
+        uint64_t &ticL2Before, &tscL2Before, &segL2Before, &setHostL2Before;
 
         ~RollbackInvalidation()
         {
@@ -439,6 +450,14 @@ bool CommandBuffer::commit(uint32_t &seqno)
                 device.ticInvalidated_ = ticBefore;
             if (tsc && !published)
                 device.tscInvalidated_ = tscBefore;
+            if (ticL2 && !published)
+                device.ticL2Invalidated_ = ticL2Before;
+            if (tscL2 && !published)
+                device.tscL2Invalidated_ = tscL2Before;
+            if (segL2 && !published)
+                device.segmentsL2Invalidated_ = segL2Before;
+            if (setHostL2 && !published)
+                device.setHostWriteInvalidated_ = setHostL2Before;
             if (cb.computeHeaderUpdated_ && !published) {
                 cb.computeTicInvalidated_ = cb.computeTicBefore_;
                 cb.computeTscInvalidated_ = cb.computeTscBefore_;
@@ -456,7 +475,15 @@ bool CommandBuffer::commit(uint32_t &seqno)
                ticInvalidate,
                tscInvalidate,
                ticBefore,
-               tscBefore};
+               tscBefore,
+               ticL2Invalidate,
+               tscL2Invalidate,
+               segL2Invalidate,
+               setHostL2Invalidate,
+               ticL2Before,
+               tscL2Before,
+               segL2Before,
+               setHostL2Before};
 
     uint64_t slmGiven = 0, slmVa = 0;
     const uint64_t placed = d.heapEpoch_.load(std::memory_order_acquire);
@@ -467,6 +494,11 @@ bool CommandBuffer::commit(uint32_t &seqno)
         d.heapInvalidated_ = placed;
     }
     const uint64_t tscGen = d.tscWritten_.load(std::memory_order_acquire);
+    if (tscGen != d.tscL2Invalidated_) {
+        tscL2Invalidate = true;
+        tscL2Before = d.tscL2Invalidated_;
+        d.tscL2Invalidated_ = tscGen;
+    }
     if (samplerInvalidate_ && tscGen != d.tscInvalidated_) {
         *samplerInvalidate_ = Push::hdr(4, SUBC_3D, NVB197_INVALIDATE_SAMPLER_CACHE_NO_WFI, 0);
         tscInvalidate = true;
@@ -474,12 +506,30 @@ bool CommandBuffer::commit(uint32_t &seqno)
         d.tscInvalidated_ = tscGen;
     }
     const uint64_t ticGen = d.ticWritten_.load(std::memory_order_acquire);
+    if (ticGen != d.ticL2Invalidated_) {
+        ticL2Invalidate = true;
+        ticL2Before = d.ticL2Invalidated_;
+        d.ticL2Invalidated_ = ticGen;
+    }
     if (headerInvalidate_ && ticGen != d.ticInvalidated_) {
         *headerInvalidate_ = Push::hdr(4, SUBC_3D, NVB197_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 0);
         ticInvalidate = true;
         ticBefore = d.ticInvalidated_;
         d.ticInvalidated_ = ticGen;
     }
+    const uint64_t segGen = d.segmentHeap_.writes();
+    if (segGen != d.segmentsL2Invalidated_) {
+        segL2Invalidate = true;
+        segL2Before = d.segmentsL2Invalidated_;
+        d.segmentsL2Invalidated_ = segGen;
+    }
+    const uint64_t setHostGen = d.set_.hostWriteGen();
+    if (setHostGen != d.setHostWriteInvalidated_) {
+        setHostL2Invalidate = true;
+        setHostL2Before = d.setHostWriteInvalidated_;
+        d.setHostWriteInvalidated_ = setHostGen;
+    }
+    const bool controlL2Invalidate = ticL2Invalidate || tscL2Invalidate || segL2Invalidate || setHostL2Invalidate;
     if (texDataInvalidate_) {
         constexpr uint32_t kEntryShaderData =
             uint32_t(NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE) |
@@ -487,8 +537,8 @@ bool CommandBuffer::commit(uint32_t &seqno)
         const bool newChannel = d.channelGeneration() != entryChannelGen_;
         const bool tablesDirty =
             d.k_.exactJobs() && d.tablesWritten_.load(std::memory_order_acquire) != d.tablesInvalidated_;
-        const bool hostDirty = invalidates || memberHostWritten_ || tablesDirty || arenaKindInvalidate_ ||
-                               !dirty_.merged().empty() || !heaps_.empty();
+        const bool hostDirty = invalidates || memberHostWritten_ || tablesDirty || controlL2Invalidate ||
+                               arenaKindInvalidate_ || !dirty_.merged().empty() || !heaps_.empty();
         const bool externalSurface = !surfaces_.uses().empty();
         if (shaderInvalidate_ && (newChannel || entryNeedsShaderData_ || hostDirty || externalSurface))
             *shaderInvalidate_ |= kEntryShaderData;
@@ -538,7 +588,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
     }
 #if defined(__aarch64__)
     // The cleans and WC ring writes complete before the kernel rings GP_PUT.
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb osh" ::: "memory");
 #endif
     // A loop's copies end with the GPU's writes into the push ring (loop_copies.h): the ring is a member the set
     // otherwise names read-only
@@ -588,7 +638,8 @@ bool CommandBuffer::commit(uint32_t &seqno)
         SWITCH_METAL_ENCODE_BEGIN(execSpan, Exec);
         const bool executed =
             d.job(d.setView_, d.channel_, pushes, count, uses, visibility, seq, &result, events, &memberUses_,
-                  memberRemovals_, invalidates || memberHostWritten_ || tablesInvalidate || arenaKindInvalidate_,
+                  memberRemovals_,
+                  invalidates || memberHostWritten_ || tablesInvalidate || controlL2Invalidate || arenaKindInvalidate_,
                   admission, admissionFlags, !last || quietEnd, last && !promises.empty() ? &promises : nullptr);
         SWITCH_METAL_ENCODE_END(execSpan);
         if (executed && last && quietEnd && gm20b::jobKeptLoud())
@@ -618,6 +669,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
             return false;
         }
         published = true;
+        d.setHostWriteInvalidated_ = d.set_.hostWriteGen();
         promisesKept |= last && !promises.empty();
         admissionHeld = admission && !last;
         d.submittedThrough(seq);
@@ -744,7 +796,8 @@ bool CommandBuffer::commit(uint32_t &seqno)
             seen = gen;
     }
     cbCrossSeen_.clear();
-    if (invalidates || memberHostWritten_ || tablesInvalidate || arenaKindInvalidate_ || kindSwitchGen_) {
+    if (invalidates || memberHostWritten_ || tablesInvalidate || controlL2Invalidate || arenaKindInvalidate_ ||
+        kindSwitchGen_) {
         d.l2InvalidatedBeforeCb_ = serial;
         for (auto it = d.arenaKindUses_.begin(); it != d.arenaKindUses_.end();) {
             it->second.pruneBefore(d.l2InvalidatedBeforeCb_);

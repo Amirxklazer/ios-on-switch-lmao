@@ -29,10 +29,11 @@ from pathlib import Path
 
 import rbspec
 
-UNORM8 = (70, 80)  # MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm
+RGB8_444_2P = 542  # renders through an RGBA8Unorm stand-in (planar_target.h)
+UNORM8 = (70, 80, RGB8_444_2P)  # MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm, RGB8_444_2P
 RGBA16_FLOAT = 115
-RGB8_444_2P = 542  # renders through an RGBA16Float stand-in (planar_target.h)
-FLOAT_TARGETS = (RGBA16_FLOAT, RGB8_444_2P)
+XR_TARGETS = (550, 551, 552, 553, 554, 555)
+FLOAT_TARGETS = (RGBA16_FLOAT, *XR_TARGETS)
 
 # MTLBlendFactor and MTLBlendOperation
 ZERO, ONE, ONE_MINUS_SOURCE_COLOR, ONE_MINUS_SOURCE_ALPHA = 0, 1, 3, 5
@@ -129,7 +130,7 @@ def _target(tables: rbspec.Tables, spec: rbspec.Spec) -> str:
     colour = spec.field(tables, 'colour')
     fmt = spec.colours.get(colour, (0, 0, ''))[0]
     if fmt not in UNORM8 and fmt not in FLOAT_TARGETS:
-        return f'blended colour {fmt} not RGBA8, BGRA8, RGBA16Float or RGB8_444_2P'
+        return f'blended colour {fmt} not RGBA8, BGRA8, RGB8_444_2P, RGBA16Float or XR'
     if spec.field(tables, 'alpha_only'):
         return 'destination alpha only'
     saturates = spec.field(tables, 'mode') in tables.saturated_unless_extended

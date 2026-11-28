@@ -30,8 +30,9 @@ static gm20b::Pipeline *packState(const char *name)
 
 static gm20b::Pipeline *loadState(const gm20b::Texture &t)
 {
+    const uint32_t standInFormat = t.planarStandIn ? t.planarStandIn->format : gm20b::kYcbcrTargetStandIn;
     return t.ycbcrStore->plane ? gRM->raw->ycbcrLoadPipeline(t.ycbcrStore->plane)
-                               : packState(gm20b::ycbcrLoadState(t.ycbcr));
+                               : packState(gm20b::ycbcrLoadState(t.ycbcr, standInFormat));
 }
 
 // A one-plane 4:2:2 target whose pairs' rows overlap: its luma and chroma images are stored, then its pair bytes drawn from

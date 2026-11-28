@@ -352,13 +352,13 @@ void Device::compStop()
     compWake_.notify_all();
     if (compThread_.joinable())
         compThread_.join();
-#if SWITCH_METAL_DIAGNOSTICS
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     std::unique_lock<gm20b::Mutex> l(lock_);
     compSettledRun(l);
 #endif
 }
 
-#if SWITCH_METAL_DIAGNOSTICS
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
 void Device::compWhenSettled(std::function<void()> settled)
 {
     {

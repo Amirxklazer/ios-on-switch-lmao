@@ -169,9 +169,7 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
     if (!source)
         return pl;
     const auto whole = [&]([[maybe_unused]] SplitWhole why) {
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-        cb_->counts_.splitWhole[size_t(why)]++;
-#endif
+        SWITCH_METAL_DIAGNOSTIC(cb_->counts_.splitWhole[size_t(why)]++);
         return pl;
     };
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -216,9 +214,7 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
         s = dev_->makeSplit(*pl);
     if (!s)
         return whole(SplitWhole::Unmade);
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-    cb_->counts_.splitTwins++;
-#endif
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.splitTwins++);
     return &s->pipeline;
 }
 

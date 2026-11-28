@@ -235,3 +235,176 @@ MIP3D(rgba16, false)
 MIP3D(rgba16snorm, false)
 MIP3D(rgba16f, false)
 MIP3D(rgba32f, false)
+
+struct SpdStep {
+    uint2 srcSize;
+    uint levels;
+    uint pad;
+};
+
+enum : int {
+    kSpdFloat = 0,
+    kSpdUnorm8 = 1,
+    kSpdSrgb8 = 2,
+    kSpdHalf16 = 3,
+    kSpdSnorm8 = 4,
+    kSpdUnorm16 = 5,
+    kSpdSnorm16 = 6,
+};
+
+static uint linearToSrgbCode(float c)
+{
+    c = saturate(c);
+    const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
+    return min(uint(rint(saturate(s) * 255.0f)), 255u);
+}
+
+static void spdStoreAndQuantize(float4 avg, int mode, thread float4 &outWrite, thread float4 &outCarry)
+{
+    if (mode == kSpdSrgb8) {
+        const uint r = linearToSrgbCode(avg.r), g = linearToSrgbCode(avg.g), b = linearToSrgbCode(avg.b);
+        const float a = rint(saturate(avg.a) * 255.0f) * (1.0f / 255.0f);
+        outWrite = float4(float(r) * (1.0f / 255.0f), float(g) * (1.0f / 255.0f), float(b) * (1.0f / 255.0f), a);
+        outCarry = float4(kSrgbToLinear[r], kSrgbToLinear[g], kSrgbToLinear[b], a);
+    } else if (mode == kSpdUnorm8) {
+        outWrite = rint(saturate(avg) * 255.0f) * (1.0f / 255.0f);
+        outCarry = outWrite;
+    } else if (mode == kSpdHalf16) {
+        outWrite = float4(half4(avg));
+        outCarry = outWrite;
+    } else if (mode == kSpdSnorm8) {
+        outWrite = clamp(rint(clamp(avg, -1.0f, 1.0f) * 127.0f) * (1.0f / 127.0f), -1.0f, 1.0f);
+        outCarry = outWrite;
+    } else if (mode == kSpdUnorm16) {
+        outWrite = rint(saturate(avg) * 65535.0f) * (1.0f / 65535.0f);
+        outCarry = outWrite;
+    } else if (mode == kSpdSnorm16) {
+        outWrite = clamp(rint(clamp(avg, -1.0f, 1.0f) * 32767.0f) * (1.0f / 32767.0f), -1.0f, 1.0f);
+        outCarry = outWrite;
+    } else {
+        outWrite = avg;
+        outCarry = avg;
+    }
+}
+
+static void mipSpdRun(texture2d<float, access::read> src, texture2d<float, access::write> d1,
+                      texture2d<float, access::write> d2, texture2d<float, access::write> d3,
+                      texture2d<float, access::write> d4, texture2d<float, access::write> d5, constant SpdStep &step,
+                      uint2 tid, uint2 tgid, int mode, threadgroup float4 *ldsA, threadgroup float4 *ldsB)
+{
+    const bool srgb = mode == kSpdSrgb8;
+
+    const uint2 s1 = step.srcSize >> 1;
+    const uint2 g1 = tgid * 16 + tid;
+    if (g1.x < s1.x && g1.y < s1.y) {
+        const uint2 p = g1 * 2;
+        const float4 a = decoded(src.read(p), srgb);
+        const float4 b = decoded(src.read(p + uint2(1, 0)), srgb);
+        const float4 c = decoded(src.read(p + uint2(0, 1)), srgb);
+        const float4 e = decoded(src.read(p + uint2(1, 1)), srgb);
+        float4 w, carry;
+        spdStoreAndQuantize(0.25f * ((a + b) + (c + e)), mode, w, carry);
+        d1.write(w, g1);
+        ldsA[tid.y * 16 + tid.x] = carry;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (step.levels >= 2) {
+        const uint2 s2 = s1 >> 1;
+        if (tid.x < 8 && tid.y < 8) {
+            const uint2 g2 = tgid * 8 + tid;
+            if (g2.x < s2.x && g2.y < s2.y) {
+                const uint2 q = tid * 2;
+                const float4 avg = 0.25f * ((ldsA[q.y * 16 + q.x] + ldsA[q.y * 16 + q.x + 1]) +
+                                            (ldsA[(q.y + 1) * 16 + q.x] + ldsA[(q.y + 1) * 16 + q.x + 1]));
+                float4 w, carry;
+                spdStoreAndQuantize(avg, mode, w, carry);
+                d2.write(w, g2);
+                ldsB[tid.y * 8 + tid.x] = carry;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (step.levels >= 3) {
+        const uint2 s3 = s1 >> 2;
+        if (tid.x < 4 && tid.y < 4) {
+            const uint2 g3 = tgid * 4 + tid;
+            if (g3.x < s3.x && g3.y < s3.y) {
+                const uint2 q = tid * 2;
+                const float4 avg = 0.25f * ((ldsB[q.y * 8 + q.x] + ldsB[q.y * 8 + q.x + 1]) +
+                                            (ldsB[(q.y + 1) * 8 + q.x] + ldsB[(q.y + 1) * 8 + q.x + 1]));
+                float4 w, carry;
+                spdStoreAndQuantize(avg, mode, w, carry);
+                d3.write(w, g3);
+                ldsA[tid.y * 16 + tid.x] = carry;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (step.levels >= 4) {
+        const uint2 s4 = s1 >> 3;
+        if (tid.x < 2 && tid.y < 2) {
+            const uint2 g4 = tgid * 2 + tid;
+            if (g4.x < s4.x && g4.y < s4.y) {
+                const uint2 q = tid * 2;
+                const float4 avg = 0.25f * ((ldsA[q.y * 16 + q.x] + ldsA[q.y * 16 + q.x + 1]) +
+                                            (ldsA[(q.y + 1) * 16 + q.x] + ldsA[(q.y + 1) * 16 + q.x + 1]));
+                float4 w, carry;
+                spdStoreAndQuantize(avg, mode, w, carry);
+                d4.write(w, g4);
+                ldsB[tid.y * 8 + tid.x] = carry;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (step.levels >= 5) {
+        const uint2 s5 = s1 >> 4;
+        if (tid.x == 0 && tid.y == 0 && tgid.x < s5.x && tgid.y < s5.y) {
+            const float4 avg = 0.25f * ((ldsB[0] + ldsB[1]) + (ldsB[8] + ldsB[9]));
+            float4 w, carry;
+            spdStoreAndQuantize(avg, mode, w, carry);
+            d5.write(w, tgid);
+        }
+    }
+}
+
+#define MIP_SPD(name, mode)                                                                                            \
+    kernel void mip_spd_##name##_comp(texture2d<float, access::read> src [[texture(0)]],                               \
+                                      texture2d<float, access::write> d1 [[texture(1)]],                               \
+                                      texture2d<float, access::write> d2 [[texture(2)]],                               \
+                                      texture2d<float, access::write> d3 [[texture(3)]],                               \
+                                      texture2d<float, access::write> d4 [[texture(4)]],                               \
+                                      texture2d<float, access::write> d5 [[texture(5)]],                               \
+                                      constant SpdStep &step [[buffer(0)]],                                            \
+                                      uint2 tid [[thread_position_in_threadgroup]],                                    \
+                                      uint2 tgid [[threadgroup_position_in_grid]])                                     \
+    {                                                                                                                  \
+        threadgroup float4 ldsA[256];                                                                                  \
+        threadgroup float4 ldsB[64];                                                                                   \
+        mipSpdRun(src, d1, d2, d3, d4, d5, step, tid, tgid, mode, ldsA, ldsB);                                         \
+    }
+
+MIP_SPD(r8, kSpdUnorm8)
+MIP_SPD(r8snorm, kSpdSnorm8)
+MIP_SPD(r16, kSpdUnorm16)
+MIP_SPD(r16snorm, kSpdSnorm16)
+MIP_SPD(r16f, kSpdHalf16)
+MIP_SPD(rg8, kSpdUnorm8)
+MIP_SPD(rg8snorm, kSpdSnorm8)
+MIP_SPD(r32f, kSpdFloat)
+MIP_SPD(rg16, kSpdUnorm16)
+MIP_SPD(rg16snorm, kSpdSnorm16)
+MIP_SPD(rg16f, kSpdHalf16)
+MIP_SPD(rgba8, kSpdUnorm8)
+MIP_SPD(rgba8snorm, kSpdSnorm8)
+MIP_SPD(rgba8_srgb, kSpdSrgb8)
+MIP_SPD(bgra8, kSpdUnorm8)
+MIP_SPD(bgra8_srgb, kSpdSrgb8)
+MIP_SPD(rg32f, kSpdFloat)
+MIP_SPD(rgba16, kSpdUnorm16)
+MIP_SPD(rgba16snorm, kSpdSnorm16)
+MIP_SPD(rgba16f, kSpdHalf16)
+MIP_SPD(rgba32f, kSpdFloat)

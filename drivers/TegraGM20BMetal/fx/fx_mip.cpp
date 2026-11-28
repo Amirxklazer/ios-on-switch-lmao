@@ -125,7 +125,7 @@ void end(Push &p)
     p.m(M3D_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0, kSubc3D);
 }
 
-constexpr size_t kBeginWords = 2, kEndWords = 2, kStepWaitWords = 1;
+constexpr size_t kBeginWords = 2, kEndWords = 2;
 
 uint64_t ratio(uint32_t from, uint32_t to)
 {
@@ -338,7 +338,7 @@ size_t generateWords(const MipChain &c, uint32_t firstLevel, uint32_t lastLevel)
     (void)c;
     const size_t steps =
         (lastLevel > firstLevel ? lastLevel - firstLevel : 0) + 1;  // + the level-0 conversion, at most
-    return kBeginWords + kEndWords + steps * (2 * kSurfaceWords + kBlitWords + kStepWaitWords);
+    return kBeginWords + kEndWords + steps * (2 * kSurfaceWords + kBlitWords);
 }
 
 void emitGenerate(Push &p, const MipChain &c, uint64_t chainVa, const Pitch *level0, uint32_t fmt2d,
@@ -355,8 +355,6 @@ void emitGenerate(Push &p, const MipChain &c, uint64_t chainVa, const Pitch *lev
     }
     for (uint32_t l = firstLevel; l < lastLevel; l++) {
         const MipLevel &s = c.level[l], &d = c.level[l + 1];
-        if (level0 || l > firstLevel)
-            p.m(TWOD_WAIT_FOR_IDLE, 0, kSubc2D);  // level l's writes are done before level l + 1 reads them
         surface(p, TWOD_SET_DST_FORMAT, fmt2d, true, d.yLog2, 0, d.width, d.height, chainVa + d.offset);
         surface(p, TWOD_SET_SRC_FORMAT, fmt2d, true, s.yLog2, 0, s.width, s.height, chainVa + s.offset);
         const uint64_t du = ratio(s.width, d.width), dv = ratio(s.height, d.height);
@@ -398,8 +396,6 @@ void emitPointGenerate(Push &p, const MipChain &c, uint64_t chainVa, uint32_t fm
     begin(p);
     for (uint32_t l = firstLevel; l < lastLevel; l++) {
         const MipLevel &s = c.level[l], &d = c.level[l + 1];
-        if (l > firstLevel)
-            p.m(TWOD_WAIT_FOR_IDLE, 0, kSubc2D);  // level l's writes are done before level l + 1 reads them
         surface(p, TWOD_SET_DST_FORMAT, fmt2d, true, d.yLog2, 0, d.width, d.height, chainVa + d.offset);
         surface(p, TWOD_SET_SRC_FORMAT, fmt2d, true, s.yLog2, 0, s.width, s.height, chainVa + s.offset);
         uint64_t du, dv, sx, sy;
@@ -422,8 +418,6 @@ void emitGenerateLayersRange(Push &p, const MipChain &c, uint64_t chainVa, uint3
     begin(p);
     for (uint32_t l = firstLevel; l < lastLevel; l++) {
         const MipLevel &s = c.level[l], &d = c.level[l + 1];
-        if (l > firstLevel)
-            p.m(TWOD_WAIT_FOR_IDLE, 0, kSubc2D);
         // One L1 invalidate per mip transition covers all slices of level l before level l+1 reads them.
         p.m(TWOD_INVALIDATE_TEXTURE_DATA_CACHE, TEXCACHE_L1, kSubc2D);
         uint64_t du = 0, dv = 0, sx = 0, sy = 0;

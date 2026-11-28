@@ -133,6 +133,7 @@ inline uint64_t gm20bNewIdentity()
     bool _aliasable;
     MTLPurgeableState _purgeable;
 }
+- (BOOL)invalidateForCpu;
 @end
 @interface SwitchMetalBuffer (Textures)
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
@@ -163,6 +164,11 @@ enum class SwitchMetalShareable : uint8_t {
     std::atomic<bool> _readAsData;  // a blit copied out of it or a kernel took it, as recorded (resolve_rule.h)
     MTLTextureDescriptor *_descriptor;
     IOSurfaceRef _surface;
+    IOSurfaceRef _vicDstSurface;
+    uint32_t _vicSrcId;
+    uint32_t _vicDstId;
+    bool _vicEligible;
+    bool _vicFailed;
     SurfaceWriteCount *_surfaceWrites;  // its surface's writes (TegraGM20BMetalSurfaceWrites.mm), held while it lives
     NSUInteger _plane;
     // A plane whose offset or rows are off 16: Metal's GPU reads it from both rounded down to 16 (_raw's layout), its CPU

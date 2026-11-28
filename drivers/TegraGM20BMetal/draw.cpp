@@ -294,7 +294,7 @@ void RenderEncoder::fetchDraw(uint32_t primitive, bool indexed, uint32_t first, 
     mme::fetchShape(p_, primitive);
     mme::fetchDraw(p_, params_, indexed, first, count, instances, root, baseInstance);
     finishDraw(count, instances);
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
     dev_->stats.fetch.sequential++;
     dev_->stats.fetch.sequentialTriangles += uint64_t(primitives(primitive, count)) * instances;
     if (drawUnits(instances) >= kMeasureUnits)
@@ -378,7 +378,7 @@ Pipeline *RenderEncoder::formFor(Pipeline *pl, const FetchDraw &shape)
     forced = probeFetchRung_;
     if (forced == kProbeBlendTwinTriangles || forced == kProbeBlendTwinWhole)
         if (Pipeline *twin = blendTwin ? blendTwin : barrierTwin) {
-            dev_->stats.fetch.blendTwin++;
+            SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetch.blendTwin++);
             return twin;
         }
 #endif
@@ -425,7 +425,7 @@ Pipeline *RenderEncoder::formFor(Pipeline *pl, const FetchDraw &shape)
         SWITCH_METAL_DIAGNOSTIC(cb_->counts_.twinRule++);
         return twin;
     }
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
     const StorageFallback counted = barrierTwin ? reason : StorageFallback::NoTwin;
     dev_->stats.fetch.storageFallback[size_t(counted)]++;
     dev_->stats.fetch.fallbackKeys.note(pl->rec->keyHash);
@@ -438,7 +438,7 @@ void RenderEncoder::refuseFetch(const Pipeline &pl, FetchRefusal refusal, uint32
 {
     *why = fetchRefusalWhy(refusal);
     cb_->refusal = {RefGeometry, primitive, count, instances};
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
     dev_->stats.fetch.refusedAtEncode[size_t(refusal)]++;
     dev_->stats.fetch.encodeKeys.note(pl.rec ? pl.rec->keyHash : 0);
 #else

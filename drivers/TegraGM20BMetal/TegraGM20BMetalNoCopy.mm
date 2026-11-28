@@ -16,6 +16,12 @@
 
 @class SwitchMetalNoCopyTexture;
 static void wroteThroughLayout(const void *memory);
+static void wroteRangeThroughLayout(const void *memory, uint64_t minOff, uint64_t maxOff);
+
+namespace {
+void elementSpan(const gm20b::fx::MipChain &layout, uint32_t slice, uint32_t level, const uint32_t e[4],
+                 uint64_t &minOff, uint64_t &maxOff);
+}
 
 namespace {
 
@@ -116,7 +122,9 @@ bool regionElements(const gm20b::fx::MipChain &c, const gm20b::FormatInfo *f, NS
     gm20b::fx::writeElements(_layout, static_cast<uint8_t *>(memory), uint32_t(slice), uint32_t(level), e[0], e[1],
                              e[2], e[3], static_cast<const uint8_t *>(bytes) + offset,
                              rowStride ? rowStride : size_t(e[2]) * _layout.bpp);
-    wroteThroughLayout(memory);
+    uint64_t minOff = 0, maxOff = 0;
+    elementSpan(_layout, uint32_t(slice), uint32_t(level), e, minOff, maxOff);
+    wroteRangeThroughLayout(memory, minOff, maxOff);
 }
 
 - (void)copyFromTextureMemory:(const void *)memory
@@ -248,6 +256,12 @@ static void wroteThroughLayout(const void *memory)
 {
     for (SwitchMetalNoCopyTexture *t : wrapped().over(memory))
         wrote(t, "a layout write");
+}
+
+static void wroteRangeThroughLayout(const void *memory, uint64_t minOff, uint64_t maxOff)
+{
+    for (SwitchMetalNoCopyTexture *t : wrapped().over(memory))
+        wroteRange(t, minOff, maxOff, "a layout write");
 }
 
 @implementation SwitchMetalNoCopyTexture

@@ -2,8 +2,11 @@
 // generateMipmapsForTexture: on the facade: Metal's leaves and stops, each format's engine (the 2D engine, the pack's
 // mip states, the word mip states of formats the GM20B cannot filter), views' levels and layers.
 #include "facade_blit_engines.h"
+#include "bazel/testing/fresh_process.h"
+#include "kits/SwitchGM20B/SwitchGM20B.h"
 #include "kits/SwitchGM20B/SwitchGM20B3D.h"
 #include "../device_answers.h"
+#include "../mip.h"
 
 namespace {
 
@@ -587,6 +590,129 @@ TEST_F(FacadeMipmaps, GenerateMipmapsUsesTheViewFormatAndParentRangeForArraysCub
         EXPECT_EQ(gotHeights, heights);
         EXPECT_EQ(formats, std::vector<uint32_t>(want.size(), 0xd6));
     }
+}
+
+void spdComputeMipmapsBatchFiveLevelsIntoOneDispatch()
+{
+    const char *spdName = gm20b::mipSpdKernel(MTLPixelFormatRGBA8Unorm_sRGB);
+    ASSERT_NE(spdName, nullptr);
+    gm20b::PackKernel spd = {};
+    spd.keyHash = gm20b::Pack::fnv(spdName, strlen(spdName));
+    spd.regionWord = -1;
+    spd.setBytes = 128;
+    spd.entries = 7;
+    spd.entry[0] = {0, uint8_t(gm20b::KernelTexture), 0, 0};
+    for (uint8_t slot = 1; slot <= 5; ++slot)
+        spd.entry[slot] = {uint16_t(slot * 16), uint8_t(gm20b::KernelTexture), slot, 0};
+    spd.entry[6] = {96, uint8_t(gm20b::KernelBuffer), 0, 0};
+    spd.readOnlyEntries = (1ull << 0) | (1ull << 6);
+
+    id<MTLDevice> dev =
+        harness::open(harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm), {spd}, {}, true, "",
+                                         {{"raw.mip.mip_rgba8_srgb_frag", MTLPixelFormatRGBA8Unorm_sRGB}}));
+    ASSERT_NE(dev, nil);
+
+    const auto countEngines = [](size_t firstJob, uint32_t &computeLaunches, uint32_t &threeDPasses) {
+        computeLaunches = 0;
+        threeDPasses = 0;
+        for (size_t j = firstJob; j < kernel_model::model.jobs.size(); ++j) {
+            const auto &words = kernel_model::model.jobs[j].words;
+            std::vector<switch_gm20b_method> methods(words.size());
+            const long n = switch_gm20b_push_decode(words.data(), words.size(), methods.data(), methods.size());
+            for (long i = 0; i < n; ++i) {
+                if (methods[i].subchannel == gm20b::SUBC_COMPUTE && methods[i].method == NVB1C0_SEND_PCAS_A)
+                    computeLaunches++;
+                if (methods[i].subchannel == gm20b::SUBC_3D && methods[i].method == NVB197_SET_COLOR_TARGET_FORMAT(0) &&
+                    methods[i].value)
+                    threeDPasses++;
+            }
+        }
+    };
+
+    id<MTLBuffer> srcBuf = [dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+    ASSERT_NE(srcBuf, nil);
+
+    // 32x32 -> 1x1 (5 even steps): 1 single SPD compute dispatch, 0 3D passes.
+    auto *d32 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
+                                                                   width:32
+                                                                  height:32
+                                                               mipmapped:YES];
+    d32.storageMode = MTLStorageModePrivate;
+    d32.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> t32 = [dev newTextureWithDescriptor:d32];
+    ASSERT_NE(t32, nil);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    {
+        id<MTLCommandBuffer> init = [q commandBuffer];
+        id<MTLBlitCommandEncoder> b = [init blitCommandEncoder];
+        [b copyFromBuffer:srcBuf
+                   sourceOffset:0
+              sourceBytesPerRow:32 * 4
+            sourceBytesPerImage:32 * 32 * 4
+                     sourceSize:MTLSizeMake(32, 32, 1)
+                      toTexture:t32
+               destinationSlice:0
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+        [init commit];
+        [init waitUntilCompleted];
+    }
+    const size_t first32 = kernel_model::model.jobs.size();
+    id<MTLCommandBuffer> cb32 = [q commandBuffer];
+    id<MTLBlitCommandEncoder> e32 = [cb32 blitCommandEncoder];
+    [e32 generateMipmapsForTexture:t32];
+    [e32 endEncoding];
+    [cb32 commit];
+    [cb32 waitUntilCompleted];
+    ASSERT_EQ(cb32.status, MTLCommandBufferStatusCompleted);
+    uint32_t comp32 = 0, draws32 = 0;
+    countEngines(first32, comp32, draws32);
+    EXPECT_EQ(comp32, 1u) << "32x32 sRGB mip chain should batch all 5 levels into 1 SPD compute dispatch";
+    EXPECT_EQ(draws32, 0u);
+
+    // 64x64 -> 1x1 (6 even steps): 1 SPD dispatch (5 levels) + 1 3D pass (final 2x2 -> 1x1 step).
+    auto *d64 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
+                                                                   width:64
+                                                                  height:64
+                                                               mipmapped:YES];
+    d64.storageMode = MTLStorageModePrivate;
+    d64.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> t64 = [dev newTextureWithDescriptor:d64];
+    ASSERT_NE(t64, nil);
+    {
+        id<MTLCommandBuffer> init = [q commandBuffer];
+        id<MTLBlitCommandEncoder> b = [init blitCommandEncoder];
+        [b copyFromBuffer:srcBuf
+                   sourceOffset:0
+              sourceBytesPerRow:64 * 4
+            sourceBytesPerImage:64 * 64 * 4
+                     sourceSize:MTLSizeMake(64, 64, 1)
+                      toTexture:t64
+               destinationSlice:0
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+        [init commit];
+        [init waitUntilCompleted];
+    }
+    const size_t first64 = kernel_model::model.jobs.size();
+    id<MTLCommandBuffer> cb64 = [q commandBuffer];
+    id<MTLBlitCommandEncoder> e64 = [cb64 blitCommandEncoder];
+    [e64 generateMipmapsForTexture:t64];
+    [e64 endEncoding];
+    [cb64 commit];
+    [cb64 waitUntilCompleted];
+    ASSERT_EQ(cb64.status, MTLCommandBufferStatusCompleted);
+    uint32_t comp64 = 0, draws64 = 0;
+    countEngines(first64, comp64, draws64);
+    EXPECT_EQ(comp64, 1u);
+    EXPECT_EQ(draws64, 1u);
+}
+
+TEST(FacadeMipmapsSpd, SpdComputeMipmapsBatchFiveLevelsIntoOneDispatch)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(spdComputeMipmapsBatchFiveLevelsIntoOneDispatch);
 }
 
 }  // namespace

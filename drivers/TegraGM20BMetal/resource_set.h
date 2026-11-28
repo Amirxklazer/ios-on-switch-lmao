@@ -109,6 +109,12 @@ public:
     // may lease them, so a CPU read lease of a member the GPU never wrote does not wait for the set's jobs.
     void promote(Kernel &k, uint64_t handle);
     void remove(Kernel &k, const std::vector<uint64_t> &handles);
+    void noteHostWrite(uint64_t handle);
+
+    uint64_t hostWriteGen() const
+    {
+        return hostWriteGen_.load(std::memory_order_acquire);
+    }
 
     // Kernel::free of a BO (the kernel this set registers with observes frees through it): a member leaves the list and
     // every view, then, once the BO is gone, the set is made again without it.
@@ -147,6 +153,8 @@ private:
                        const char *when, bool again);
     void leaveAllLocked(const std::vector<SetMember> &trial);
     static void insertInto(std::vector<SetMember> &list, const Bo &bo, uint32_t access, bool always);
+    static void insertMemberInto(std::vector<SetMember> &list, const SetMember &member);
+    void appendExcludedLocked(std::vector<SetMember> &trial) const;
     bool eraseLocked(uint64_t handle);
 
     bool addSyncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, const Candidate *first, const Candidate *last,
@@ -159,12 +167,15 @@ private:
     uint32_t syncWaiters_ = 0;
     std::vector<uint64_t> leftDuringSync_;
     std::vector<SetMember> members_;                // by va
+    std::vector<SetMember> excluded_;               // temporarily CPU-leased members eligible for re-admission
+    std::vector<uint64_t> pendingHostWrites_;       // BOs written under a CPU lease; L2-invalidated on re-admission
     std::vector<std::pair<Bo, uint32_t>> pending_;  // addLater's, under lock_
     std::atomic<bool> hasPending_{false};
     std::vector<SetMember> outside_;
     uint32_t set_ = 0, generation_ = 0, removals_ = 0;
     const volatile uint32_t *mirror_ = nullptr;
     std::atomic<uint32_t> version_{0};
+    std::atomic<uint64_t> hostWriteGen_{0};
     std::string refusal_, lastRefusal_;
     std::atomic<uint32_t> refusals_{0}, rebuilds_{0};
 };

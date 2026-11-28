@@ -18,9 +18,12 @@ gm20b::FixedBlendAsk screenLayer()
 TEST(GM20BFetchRungs, AnEightBitLayerOnAScreenTargetTakesTheRop)
 {
     EXPECT_TRUE(gm20b::fixedBlendAcceptable(screenLayer()));
-    gm20b::FixedBlendAsk a = screenLayer();
-    a.format = 70;
-    EXPECT_TRUE(gm20b::fixedBlendAcceptable(a));
+    for (uint16_t format : {uint16_t(70), uint16_t(542)}) {
+        gm20b::FixedBlendAsk a = screenLayer();
+        a.format = format;
+        EXPECT_TRUE(gm20b::fixedBlendAcceptable(a)) << format;
+        EXPECT_FALSE(gm20b::floatBlendFormat(format)) << format;
+    }
 }
 
 TEST(GM20BFetchRungs, ComputedColourTakesItTwoLayersDeep)

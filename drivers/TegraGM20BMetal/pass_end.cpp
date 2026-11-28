@@ -200,7 +200,7 @@ void RenderEncoder::end()
     [[maybe_unused]] const uint32_t nvnDiscards = nvnEmitPassEnd(p_, pass_, zcull_);
     SWITCH_METAL_DIAGNOSTIC(d.stats.nvnStencilPasses += zcull_.stencilOn; d.stats.nvnDiscards += nvnDiscards);
     const bool measured = measurePass(drew_ && flush);
-    if (drew_ && flush)
+    if (measured)
         tiledCacheDrain(p_, d.k_.info());
     if (measured)
         emitDrawStamp(p_, d.stamps_.va, candidate_.slot, true, candidate_.payload);
@@ -318,8 +318,12 @@ void RenderEncoder::end()
         colorTarget(p, 0, *t, layers);
         kit(p, switch_gm20b_render_area, 1u, r.x1, r.y1);
         p.m(ZT_SELECT, 0);
-        tiledCacheSetSize(p, d.k_.info(), tiledCacheTileSize(t->bpp * std::max<uint32_t>(t->samples, 1u)),
-                          cb_->tiledCacheSize_);
+        const uint32_t ownTileSize = tiledCacheTileSize(t->bpp * std::max<uint32_t>(t->samples, 1u));
+        if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && ownTileSize != cb_->tiledCacheSize_) {
+            tiledCacheDrain(p, d.k_.info());
+            cb_->tiledCacheDirty_ = false;
+        }
+        tiledCacheSetSize(p, d.k_.info(), ownTileSize, cb_->tiledCacheSize_);
         uint32_t v[4] = {};
         clearWords(pass_.color[c.target].texture->format, c.value, v,
                    !called_ && pass_.color[c.target].texture->compressed);
@@ -350,8 +354,12 @@ void RenderEncoder::end()
             const Rect r = planeRect(0, 0, frame.width, frame.height);
             kit(p, switch_gm20b_render_area, 0u, r.x1, r.y1);
             zetaTargetWords(p, &t, zetaLayers);
-            tiledCacheSetSize(p, d.k_.info(), tiledCacheTileSize(t.bpp * std::max<uint32_t>(t.samples, 1u)),
-                              cb_->tiledCacheSize_);
+            const uint32_t zetaTileSize = tiledCacheTileSize(t.bpp * std::max<uint32_t>(t.samples, 1u));
+            if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && zetaTileSize != cb_->tiledCacheSize_) {
+                tiledCacheDrain(p, d.k_.info());
+                cb_->tiledCacheDirty_ = false;
+            }
+            tiledCacheSetSize(p, d.k_.info(), zetaTileSize, cb_->tiledCacheSize_);
             zetaClearValues(p, bits & 1, zs.depth, bits & 2, zs.stencil);
             if (bits & 1)
                 d.clearZbcDepth(t, true, zs.depth);
@@ -507,9 +515,9 @@ void RenderEncoder::end()
         cb_->tiledCacheDirty_ = true;
         cleared = true;
     }
-    if (drew_) {
-        cb_->tiledCacheDirty_ = !flush;
-    } else if (cleared) {
+    if (measured) {
+        cb_->tiledCacheDirty_ = false;
+    } else if (drew_ || cleared) {
         cb_->tiledCacheDirty_ = true;
     }
     if (measured)

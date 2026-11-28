@@ -151,7 +151,7 @@ inline void iteratedBlendWords(const PackIteratedBlend &b, uint8_t colour, uint3
     program.constant_count = 3u * b.constants;
     on.push_back(Push::hdr(1, SUBC_3D, fetch_free::kBlendEnable + 4 * colour, 1));
     on.push_back(1);
-    const bool saturate = format == 70 || format == 80;  // RGBA8Unorm, BGRA8Unorm
+    const bool saturate = format == 70 || format == 80 || format == 542;  // RGBA8Unorm, BGRA8Unorm, RGB8_444_2P
     if (saturate) {
         on.push_back(Push::hdr(1, SUBC_3D, fetch_free::kPsSaturate, 1));
         on.push_back(1u << (4 * colour));
@@ -170,7 +170,7 @@ inline void iteratedBlendWords(const PackIteratedBlend &b, uint8_t colour, uint3
 inline void iteratedBlendRestore(uint32_t format, std::vector<uint32_t> &off)
 {
     fetch_free::emit(off, switch_gm20b_iterated_blend_off);
-    if (format == 70 || format == 80) {
+    if (format == 70 || format == 80 || format == 542) {
         off.push_back(Push::hdr(1, SUBC_3D, fetch_free::kPsSaturate, 1));
         off.push_back(0);
     }

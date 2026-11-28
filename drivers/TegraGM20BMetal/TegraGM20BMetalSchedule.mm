@@ -252,7 +252,7 @@ void commitBuffer(SwitchMetalCommandBuffer *cb)
         return;
     }
     planSegments(cb);
-    r.committed.fetch_add(1);
+    r.committed.fetch_add(1, std::memory_order_relaxed);
     if (r.raw->purgedArenas())
         restoreArenas(cb);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG

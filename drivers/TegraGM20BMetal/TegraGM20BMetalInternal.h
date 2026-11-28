@@ -64,12 +64,13 @@ static inline void *gm20bAsTexturePtr(__unsafe_unretained id object)
                                                                                       : nullptr;
 }
 
-#define gm20bAsBuffer(object)       ((__bridge SwitchMetalBuffer *)gm20bAsClassPtr((object), gSwitchMetalBufferClass))
-#define gm20bAsTexture(object)      ((__bridge SwitchMetalTexture *)gm20bAsTexturePtr((object)))
-#define gm20bAsSampler(object)      ((__bridge SwitchMetalSampler *)gm20bAsClassPtr((object), gSwitchMetalSamplerClass))
-#define gm20bAsPipeline(object)     ((__bridge SwitchMetalPipeline *)gm20bAsClassPtr((object), gSwitchMetalPipelineClass))
-#define gm20bAsDepthStencil(object) ((__bridge SwitchMetalDepthStencil *)gm20bAsClassPtr((object), gSwitchMetalDepthStencilClass))
-#define gm20bAsHeap(object)         ((__bridge SwitchMetalHeap *)gm20bAsClassPtr((object), gSwitchMetalHeapClass))
+#define gm20bAsBuffer(object)   ((__bridge SwitchMetalBuffer *)gm20bAsClassPtr((object), gSwitchMetalBufferClass))
+#define gm20bAsTexture(object)  ((__bridge SwitchMetalTexture *)gm20bAsTexturePtr((object)))
+#define gm20bAsSampler(object)  ((__bridge SwitchMetalSampler *)gm20bAsClassPtr((object), gSwitchMetalSamplerClass))
+#define gm20bAsPipeline(object) ((__bridge SwitchMetalPipeline *)gm20bAsClassPtr((object), gSwitchMetalPipelineClass))
+#define gm20bAsDepthStencil(object) \
+    ((__bridge SwitchMetalDepthStencil *)gm20bAsClassPtr((object), gSwitchMetalDepthStencilClass))
+#define gm20bAsHeap(object) ((__bridge SwitchMetalHeap *)gm20bAsClassPtr((object), gSwitchMetalHeapClass))
 
 // Buffer-backed texture views share the caller's cached CPU pointer with their parent buffer.
 static inline SwitchMetalBuffer *cpuBufferOfResource(id object)
@@ -214,30 +215,34 @@ struct GM20BState {
     std::shared_ptr<gm20b::SharedEvents> sharedEvents;
     std::atomic<bool> eventWords{true};  // the kernel has TegraGM20BJobABI.h method 40 (kernel events' words)
     uint64_t registryID = 0;
-    id device;  // the device object
-    // The submit worker's own: every command buffer's place in its queue's order (TegraGM20BMetalSchedule.mm). Other threads
-    // change it through `schedule`, the changes the worker applies before it takes the next command buffer.
-    gm20b::HandoffQueue<SwitchMetalScheduleChange> schedule;
-    gm20b::SubmitQueue<void *, SwitchMetalCommandBuffer *> waiting;
+    id device;                                      // the device object
+    MTLSharedEventListener *listener;               // the CPU-ordered remainder's event waits
+    dispatch_queue_t handlers;                      // where scheduled handlers run (in order, never inside commit)
+    std::unique_ptr<gm20b::Completion> completion;  // the states the pack lacks (metal_complete_states)
+    std::atomic<uint32_t> submitThread{0};          // mach thread port name of submitLoop, for OwnedWord PI
+
+    // Producer-written hot fields (app/compositor commit threads).
+    alignas(64) gm20b::HandoffQueue<SwitchMetalScheduleChange> schedule;
+    std::atomic<uint32_t> committed{0};  // command buffers committed and not finished (the arenas' purge)
+
+    // submitLoop-owned hot fields.
+    alignas(64) gm20b::SubmitQueue<void *, SwitchMetalCommandBuffer *> waiting;
     std::atomic<uint32_t> waitingCommitted{0};  // waiting.committed() as the worker last saw it (the stall line's)
-    gm20b::UnfairMutex eventValues;
-    gm20b::EventTimeline events;
-    MTLSharedEventListener *listener;  // the CPU-ordered remainder's event waits
     // immutable range fences, the submit worker's to the completion thread; later submissions never change an earlier wait
     gm20b::HandoffQueue<SwitchMetalRawRetirement> inflight;
-    // the submit thread will put a job that interrupts behind the quiet ranges in flight (stored before each hand-off);
-    // threads in waitUntilCompleted. A change of either wakes the completion thread (inflight.wake()).
+    // the submit thread will put a job that interrupts behind the quiet ranges in flight (stored before each hand-off)
     std::atomic<bool> submitPromised{false};
-    std::atomic<uint32_t> completionWaiters{0};
-    dispatch_queue_t handlers;           // where scheduled handlers run (in order, never inside commit)
-    gm20b::ProgressGate progress;        // whether a completion wakes the submit worker (progress_gate.h)
-    std::atomic<uint32_t> committed{0};  // command buffers committed and not finished (the arenas' purge)
     // the submit worker is about to wait or waits for a change: a command buffer's hand-offs after its first wake it only
     // then (gm20bPublishEncoder; with its _published, a store then a load on each side, both sequentially consistent)
     std::atomic<bool> submitAsleep{false};
-    std::atomic<uint32_t> submitThread{0};  // mach thread port name of submitLoop, for OwnedWord priority inheritance
-    Stats stats;
-    std::unique_ptr<gm20b::Completion> completion;  // the states the pack lacks (metal_complete_states)
+
+    // completionLoop-owned / shared completion hot fields.
+    alignas(64) std::atomic<uint32_t> completionWaiters{0};
+    gm20b::ProgressGate progress;  // whether a completion wakes the submit worker (progress_gate.h)
+    gm20b::UnfairMutex eventValues;
+    gm20b::EventTimeline events;
+
+    alignas(64) Stats stats;
 };
 
 extern GM20BState *gRM;
@@ -370,6 +375,9 @@ bool cpuXrWords(SwitchMetalTexture *t, MTLRegion r, NSUInteger level, NSUInteger
 
 // TegraGM20BMetalDevice.mm
 const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, gm20b::YcbcrPlan &out);
+bool gm20bVicAvailable();
+bool gm20bVicConvertSurface(SwitchMetalTexture *t, SwitchMetalSharedEventWait &waitOut);
+bool gm20bVicFallbackToGpu(SwitchMetalTexture *t);
 
 // TegraGM20BMetalUnsupported.mm: why the device has no form of a state of `d` (null: it has), and that refusal as a creation answers
 // it (nil, its error)

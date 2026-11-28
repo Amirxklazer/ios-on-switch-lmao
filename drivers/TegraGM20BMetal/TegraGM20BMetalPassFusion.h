@@ -4,7 +4,7 @@
 #include "pass_fusion.h"
 #include "attachment_lifetime.h"
 
-inline bool canFusePassHeaders(const SwitchMetalPass &first, const SwitchMetalPass &next)
+inline bool canFusePassHeaders(const SwitchMetalPass &first, const SwitchMetalPass &next, bool coalesceClears = false)
 {
     if (first.width != next.width || first.height != next.height || first.layers != next.layers ||
         first.positions.count || next.positions.count || (!first.depth && first.testsHiddenZeta) ||
@@ -18,7 +18,10 @@ inline bool canFusePassHeaders(const SwitchMetalPass &first, const SwitchMetalPa
         if (!a.texture)
             continue;
         target = true;
-        if (a.store != MTLStoreActionStore || b.load != MTLLoadActionLoad || a.resolve || b.resolve)
+        if (a.resolve || b.resolve)
+            return false;
+        const bool carries = a.store == MTLStoreActionStore && b.load == MTLLoadActionLoad;
+        if (!carries && !(coalesceClears && b.load == MTLLoadActionClear))
             return false;
     }
     for (size_t i = 0; i < 2; ++i) {
@@ -28,10 +31,18 @@ inline bool canFusePassHeaders(const SwitchMetalPass &first, const SwitchMetalPa
         if (!a.texture)
             continue;
         target = true;
-        if (a.store != MTLStoreActionStore || b.load != MTLLoadActionLoad || a.resolve || b.resolve)
+        if (a.resolve || b.resolve)
+            return false;
+        const bool carries = a.store == MTLStoreActionStore && b.load == MTLLoadActionLoad;
+        if (!carries && !(coalesceClears && b.load == MTLLoadActionClear))
             return false;
     }
     return target;
+}
+
+inline bool isClearOnlyPassHeader(const SwitchMetalPlanBegin &header)
+{
+    return !header.rasterCount && !header.hasNonDraw && !header.unfinalDraws && !header.hasWaitFence;
 }
 
 // The pass's attachments and resources from what its recording kept (SwitchMetalPass, the plan's range facts): no message to
@@ -50,6 +61,7 @@ fusionPass(SwitchMetalCommandBuffer *cb, size_t begin, bool shadows, bool own = 
     // a fused pass's draws take the first pass's sample layout; each Metal pass's hidden depth starts at 1.0
     result.bodySafe = !shadows && !pass.positions.count && (pass.depth || !pass.testsHiddenZeta) &&
                       !header.hasNonDraw && !header.unfinalDraws;
+    result.clearOnly = isClearOnlyPassHeader(header);
     std::array<__unsafe_unretained SwitchMetalTexture *, 10> targets{};
     auto attachment = [&](size_t slot, __unsafe_unretained id object, NSUInteger level, NSUInteger slice,
                           MTLLoadAction load, MTLStoreAction store, bool resolve) {
@@ -63,6 +75,7 @@ fusionPass(SwitchMetalCommandBuffer *cb, size_t begin, bool shadows, bool own = 
         a.level = level;
         a.slice = slice;
         a.loads = load == MTLLoadActionLoad;
+        a.clears = load == MTLLoadActionClear;
         a.stores = store == MTLStoreActionStore;
         a.resolves = resolve;
         a.native = gm20b::fusionTargetEligible(t, level | slice);

@@ -47,14 +47,14 @@ constexpr ControlMapping controlMapping(ControlUse use)
     case ControlUse::ArgumentRoots:
     case ControlUse::HandleTables:
     case ControlUse::ZcullStorage:
-        return ControlMapping::Cached;
     case ControlUse::TextureHeaders:
     case ControlUse::SamplerHeaders:
+    case ControlUse::StateSegments:
+        return ControlMapping::Cached;
     case ControlUse::Stamps:
     case ControlUse::Ring:
     case ControlUse::Bytes:
     case ControlUse::TransferSlot:
-    case ControlUse::StateSegments:
         return ControlMapping::Volatile;
     }
     return ControlMapping::Volatile;

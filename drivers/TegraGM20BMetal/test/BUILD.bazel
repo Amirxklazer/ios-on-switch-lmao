@@ -53,7 +53,10 @@ host_test(
         "encode_profile_test.cpp",
         "//drivers/TegraGM20BMetal:encode_profile.h",
     ],
-    copts = ["-DSWITCH_PROF_GPU=1"],
+    copts = [
+        "-DSWITCH_METAL_DIAGNOSTICS=1",
+        "-DSWITCH_PROF_GPU=1",
+    ],
     cxx_std = "c++17",
     gtest_main = False,
 )
@@ -1368,6 +1371,7 @@ objc_library(
     copts = WARNINGS + SANITIZERS + [
         "-std=c++17",
         "-g",
+        "-DSWITCH_METAL_DIAGNOSTICS=1",
         "-DSWITCH_PROF_GPU=1",
     ],
     features = [
@@ -1470,6 +1474,7 @@ host_test(
     name = "semantic_plan_apply_test",
     srcs = ["semantic_plan_apply_test.cpp"] + SEMANTIC_PLAN_SRCS,
     copts = [
+        "-DSWITCH_METAL_DIAGNOSTICS=1",
         "-DSWITCH_STATS_GPU=1",
         "-DSWITCH_PROF_GPU=1",
     ],
@@ -2825,6 +2830,7 @@ host_test(
         "//drivers/TegraGM20BMetal:stamps.h",
         "//drivers/TegraGM20BMetal:stats.h",
     ],
+    copts = ["-DSWITCH_METAL_DIAGNOSTICS=1"],
     cxx_std = "c++17",
     deps = ["//kits/SwitchGM20B:classes"],
 )
@@ -3040,6 +3046,7 @@ host_test(
         "//drivers/TegraGM20B:TegraGM20BHost.h",
         "//drivers/TegraGM20B:TegraGM20BLayout.h",
         "//drivers/TegraGM20B:TegraGM20BSchedPolicy.h",
+        "//drivers/TegraGM20BMetal:band_rates.h",
         "//drivers/TegraGM20BMetal:bounds.h",
         "//drivers/TegraGM20BMetal:control_memory.h",
         "//drivers/TegraGM20BMetal:cpu_completion.h",
@@ -3057,6 +3064,43 @@ host_test(
         "//drivers/TegraGM20BMetal:channel_recovery.h",
     ],
     copts = ["-Idrivers/TegraGM20B"],
+    cxx_std = "c++17",
+    deps = [
+        "//kits/SwitchGM20B:classes",
+        "//kits/SwitchGM20BEmit:emit_ndebug",
+    ],
+)
+
+host_test(
+    name = "draw_bands_release_test",
+    srcs = [
+        "draw_bands_test.cpp",
+        "//drivers/TegraGM20B:TegraGM20BABI.h",
+        "//drivers/TegraGM20B:TegraGM20BHost.h",
+        "//drivers/TegraGM20B:TegraGM20BLayout.h",
+        "//drivers/TegraGM20B:TegraGM20BSchedPolicy.h",
+        "//drivers/TegraGM20BMetal:band_rates.h",
+        "//drivers/TegraGM20BMetal:bounds.h",
+        "//drivers/TegraGM20BMetal:control_memory.h",
+        "//drivers/TegraGM20BMetal:cpu_completion.h",
+        "//drivers/TegraGM20BMetal:draw_bands.h",
+        "//drivers/TegraGM20BMetal:fence.h",
+        "//drivers/TegraGM20BMetal:kernel.h",
+        "//drivers/TegraGM20BMetal:lock.h",
+        "//drivers/TegraGM20BMetal:kit.h",
+        "//drivers/TegraGM20BMetal:push.h",
+        "//drivers/TegraGM20BMetal:resource_set.h",
+        "//drivers/TegraGM20BMetal:rotation.h",
+        "//drivers/TegraGM20BMetal:shared_events.h",
+        "//drivers/TegraGM20BMetal:surfaces.h",
+        "//drivers/TegraGM20BMetal:transfer.h",
+        "//drivers/TegraGM20BMetal:channel_recovery.h",
+    ],
+    copts = [
+        "-Idrivers/TegraGM20B",
+        "-DSWITCH_DEBUG=0",
+        "-DSWITCH_METAL_DIAGNOSTICS=0",
+    ],
     cxx_std = "c++17",
     deps = [
         "//kits/SwitchGM20B:classes",
@@ -3306,6 +3350,7 @@ host_test(
     copts = [
         "-iquote",
         "drivers/TegraGM20B",
+        "-DSWITCH_METAL_DIAGNOSTICS=1",
     ],
     cxx_std = "c++17",
     deps = ["//kits/SwitchGM20B:classes"],
@@ -4309,7 +4354,10 @@ host_test(
         "//drivers/TegraGM20BMetal:harness/cache_checks.h",
         "//kits/SwitchSeedPack:SwitchSeedPack.h",
     ],
-    copts = ["-Idrivers/TegraGM20BMetal/plugin"],
+    copts = [
+        "-Idrivers/TegraGM20BMetal/plugin",
+        "-DSWITCH_METAL_DIAGNOSTICS=1",
+    ],
     cxx_std = "c++17",
     deps = ["//drivers/TegraGM20BMetal/abi:metal_abi"],
 )
@@ -4343,7 +4391,10 @@ host_test(
         "//kits/SwitchSeedPack:SwitchSeedPack.h",
         "//kits/SwitchSeedPack:SwitchSeedPackWriter.h",
     ],
-    copts = ["-Idrivers/TegraGM20BMetal/plugin"],
+    copts = [
+        "-Idrivers/TegraGM20BMetal/plugin",
+        "-DSWITCH_METAL_DIAGNOSTICS=1",
+    ],
     cxx_std = "c++17",
     deps = ["//drivers/TegraGM20BMetal/abi:metal_abi"],
 )
@@ -4972,6 +5023,7 @@ host_test(
     copts = [
         "-Idrivers/TegraGM20B",
         "-Idrivers/TegraGM20BMetal/plugin",
+        "-DSWITCH_METAL_DIAGNOSTICS=1",
     ] + tsan,
     cxx_std = "c++17",
     env = {"TSAN_OPTIONS": "halt_on_error=1"},
@@ -5462,6 +5514,11 @@ facade_test(
 )
 
 facade_test(
+    name = "vic_convert_test",
+    srcs = ["vic_convert_test.cpp"],
+)
+
+facade_test(
     name = "facade_move_ahead_test",
     srcs = [
         "facade_move_ahead_test.cpp",
@@ -5864,6 +5921,14 @@ facade_test(
     srcs = [
         "facade_compiler_store.h",
         "facade_compiled_libraries_test.cpp",
+    ],
+)
+
+facade_test(
+    name = "facade_counter_resolve_test",
+    srcs = [
+        "facade_compiler_store.h",
+        "facade_counter_resolve_test.cpp",
     ],
 )
 

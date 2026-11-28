@@ -777,8 +777,8 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
         const ColorKeyFields k = {pk.format, pk.writeMask, pk.blending, pk.srcRGB, pk.dstRGB,
                                   pk.rgbOp,  pk.srcAlpha,  pk.dstAlpha, pk.alphaOp};
         // rendered through its stand-in (Texture::planarStandIn; an extended-range one's, format_standin.h)
-        constexpr unsigned kRGB8_444_2P = 542, kRGBA16Float = 115;
-        pl.colorFormats[c] = k.format == kRGB8_444_2P || xrTarget(k.format) ? kRGBA16Float : k.format;
+        constexpr unsigned kRGB8_444_2P = 542, kRGBA8Unorm = 70, kRGBA16Float = 115;
+        pl.colorFormats[c] = k.format == kRGB8_444_2P ? kRGBA8Unorm : xrTarget(k.format) ? kRGBA16Float : k.format;
         if (colorReadsDestination(k))
             pl.readBits |= uint8_t(1u << c);
         // MTLBlendFactorBlendColor, OneMinusBlendColor, BlendAlpha, OneMinusBlendAlpha
@@ -907,6 +907,14 @@ Pipeline *Device::xrPipeline(XrForm form, bool twoPlanes)
 Pipeline *Device::resolvePipeline(uint32_t format, uint32_t samples)
 {
     const char *name = resolveState(format, samples);
+    Pipeline *pl = ownPipeline(name);
+    SWITCH_METAL_DIAGNOSTIC(if (pl) __atomic_store_n(&pl->spanName, name, __ATOMIC_RELEASE));
+    return pl;
+}
+
+Pipeline *Device::resolveSrgbRopPipeline(uint32_t format, uint32_t samples)
+{
+    const char *name = resolveSrgbRopState(format, samples);
     Pipeline *pl = ownPipeline(name);
     SWITCH_METAL_DIAGNOSTIC(if (pl) __atomic_store_n(&pl->spanName, name, __ATOMIC_RELEASE));
     return pl;

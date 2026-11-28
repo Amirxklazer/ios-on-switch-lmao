@@ -40,6 +40,8 @@ class Forms27(unittest.TestCase):
 
     def test_a_clear_takes_the_rop_blend(self):
         self.assertEqual(self.form('PBGRAXmw_BclrA3Xhf'), (2, ''))
+        self.assertEqual(self.form('Pb3a8Xmw_BclrA3Xhfx'), (2, ''))
+        self.assertEqual(self.form('Pw30rXmw_BclrA3Xhfx'), (2, ''))
 
     def test_what_has_no_form(self):
         self.assertEqual(self.form('PBGRAXm_BbcmA2Xhf')[0], 0)  # reads a second attachment

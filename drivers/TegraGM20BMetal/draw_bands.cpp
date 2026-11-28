@@ -33,25 +33,11 @@ BandGrid RenderEncoder::drawBands(uint32_t vertices, uint32_t instances, uint64_
     const bool hasProgress = dev_->channelProgressVa() != 0;
     if (!hasProgress && cb_->bands >= kBandsPerCommandBuffer)
         return {};
-    uint64_t staticFragmentNs = workNs(laneWork(units, pl.fragmentInstructions));
-#if SWITCH_METAL_DIAGNOSTICS
-    const bool unmeasured = units >= kMeasureUnits && !measuredOnce(pl.bandRate);
-#else
-    const uint64_t memPsPerUnit =
-        pl.writesMemory[1] ? 2000u : (pl.storageBits || pl.readBits || samples_ > 1) ? 1000u : 250u;
-    const uint64_t memFloorNs =
-        units > UINT64_MAX / memPsPerUnit ? kWorkMax : (units * memPsPerUnit) / 1000u;
-    staticFragmentNs = std::max(staticFragmentNs, memFloorNs);
-    const bool unmeasured = false;
-#endif
-    BandDraw d;
-    d.fragmentNs = estimatedNs(pl.bandRate, units, staticFragmentNs);
-    // what each band repeats: its vertices at their static price, or what its banded draws were measured to repeat
-    d.vertexNs = std::max<uint64_t>(workNs(laneWork(laneWork(vertices, instances), pl.vertexInstructions)),
-                                    pl.bandRate.nsPerBand.load(std::memory_order_relaxed));
-    d.rows = drawBox_.empty() ? 0 : drawBox_.y1 - drawBox_.y0;
-    d.cols = drawBox_.empty() ? 0 : drawBox_.x1 - drawBox_.x0;
-    d.unmeasured = unmeasured;
+    const uint32_t rows = drawBox_.empty() ? 0 : drawBox_.y1 - drawBox_.y0;
+    const uint32_t cols = drawBox_.empty() ? 0 : drawBox_.x1 - drawBox_.x0;
+    const BandDraw d = buildBandDraw(pl.bandRate, units, pl.fragmentInstructions, vertices, instances,
+                                     pl.vertexInstructions, rows, cols, pl.writesMemory[1],
+                                     pl.storageBits != 0 || pl.readBits != 0, samples_, !SWITCH_METAL_DIAGNOSTICS);
     const uint32_t maxBands = hasProgress ? kMaxTileBands : kMaxBands;
     const uint32_t left = hasProgress ? kMaxTileBands : kBandsPerCommandBuffer - cb_->bands;
     const BandGrid grid = bandGrid(d, budget, left, maxBands);
@@ -108,15 +94,47 @@ bool RenderEncoder::measurePass(bool drained)
     return true;
 #else
     (void)drained;
-    if (passDraws_ == 1 && cb_->passes == 1 && candidate_.rate && candidate_.units >= kMeasureUnits &&
-        !cb_->releaseRate_) {
-        cb_->releaseRate_ = candidate_.rate;
-        cb_->releaseUnits_ = candidate_.units;
-        cb_->releaseBands_ = candidate_.bands;
-    }
     return false;
 #endif
 }
+
+#if !SWITCH_METAL_DIAGNOSTICS
+void RenderEncoder::noteReleaseDraw(uint64_t units, uint32_t bands)
+{
+    if (units < kMeasureUnits)
+        return;
+    const Pipeline &pl = *emitted_;
+    const uint32_t b = std::max<uint32_t>(bands, 1u);
+    const uint64_t staticNs =
+        std::max(workNs(laneWork(units, pl.fragmentInstructions)),
+                 releaseMemoryFloorNs(units, pl.writesMemory[1], pl.storageBits != 0 || pl.readBits != 0, samples_));
+    if (!cb_->releaseRate_) {
+        cb_->releaseRate_ = &pl.bandRate;
+        cb_->releaseUnits_ = units;
+        cb_->releaseBands_ = b;
+        return;
+    }
+    if (cb_->releaseRate_ == &pl.bandRate) {
+        cb_->releaseUnits_ += units;
+        cb_->releaseBands_ += b;
+        return;
+    }
+    const bool newUnmeasured = !measuredOnce(pl.bandRate);
+    const bool curMeasured = measuredOnce(*cb_->releaseRate_);
+    if (newUnmeasured && curMeasured) {
+        cb_->releaseOtherKnownNs_ += estimatedNs(*cb_->releaseRate_, cb_->releaseUnits_, 0);
+        cb_->releaseRate_ = &pl.bandRate;
+        cb_->releaseUnits_ = units;
+        cb_->releaseBands_ = b;
+        return;
+    }
+    if (!newUnmeasured) {
+        cb_->releaseOtherKnownNs_ += estimatedNs(pl.bandRate, units, staticNs);
+        return;
+    }
+    cb_->releaseAmbiguous_ = true;
+}
+#endif
 
 void RenderEncoder::emitDraw(bool indexed, uint32_t first, uint32_t count, uint32_t instances, uint32_t root,
                              uint32_t baseInstance)
@@ -128,6 +146,10 @@ void RenderEncoder::emitDraw(bool indexed, uint32_t first, uint32_t count, uint3
     const BandGrid grid = drawBands(count, instances, units);
     const uint32_t bands = grid.total();
     SWITCH_METAL_DIAGNOSTIC(notePrice(units, grid, instances));
+#if !SWITCH_METAL_DIAGNOSTICS
+    if (!dev_->compositorClass())
+        noteReleaseDraw(units, bands);
+#endif
     if (bands < 2) {
         noteCandidate(units, bands);
         if (p_.room() < kBandWords)
@@ -182,13 +204,6 @@ void RenderEncoder::emitDraw(bool indexed, uint32_t first, uint32_t count, uint3
             reserve();
         emitDrawStamp(p_, dev_->stamps_.va, selfTiming.slot, false, selfTiming.payload);
     }
-#else
-    if (!dev_->compositorClass() && passDraws_ == 1 && cb_->passes == 1 && units >= kMeasureUnits &&
-        !cb_->releaseRate_) {
-        cb_->releaseRate_ = &emitted_->bandRate;
-        cb_->releaseUnits_ = units;
-        cb_->releaseBands_ = bands;
-    }
 #endif
     uint32_t bandIndex = 0;
     const uint32_t perBandRoom = kBandWords + kDrawStampWords + kProgressReleaseWords;
@@ -226,12 +241,15 @@ void Device::noteCommittedTimings(std::vector<DrawTiming> &timings)
     timings.clear();
 #else
     timings.clear();
-    if (cb_.releaseRate_ && cb_.draws == 1 && cb_.passes == 1) {
-        cb_.releaseSeq_ = lastSubmitted();
-        cb_.releaseSubmitNs_ = hostNowNs();
-    } else {
-        cb_.releaseRate_ = nullptr;
+    if (!releasePending_.rate && cb_.releaseRate_ && (!cb_.releaseAmbiguous_ || !measuredOnce(*cb_.releaseRate_))) {
+        releasePending_ = {cb_.releaseRate_, cb_.releaseUnits_, cb_.releaseBands_,       lastSubmitted(),
+                           cb_.stamp,        hostNowNs(),       cb_.releaseOtherKnownNs_};
     }
+    cb_.releaseRate_ = nullptr;
+    cb_.releaseUnits_ = 0;
+    cb_.releaseBands_ = 0;
+    cb_.releaseOtherKnownNs_ = 0;
+    cb_.releaseAmbiguous_ = false;
 #endif
 }
 
@@ -259,17 +277,20 @@ void Device::learnCompleted()
     }
     committedTimings_.resize(kept);
 #else
-    if (!cb_.releaseRate_ || !cb_.releaseSeq_ || !done(cb_.releaseSeq_))
+    if (!releasePending_.rate || !releasePending_.seq || !done(releasePending_.seq))
         return;
     const uint64_t now = hostNowNs();
-    if (now > cb_.releaseSubmitNs_ && now - cb_.releaseLastCheckNs_ >= 100'000'000ull) {
-        const uint64_t elapsed = now - cb_.releaseSubmitNs_;
-        if (elapsed <= 100'000'000ull)
-            learn(*cb_.releaseRate_, elapsed, cb_.releaseUnits_, cb_.releaseBands_);
-        cb_.releaseLastCheckNs_ = now;
+    uint64_t elapsed = 0;
+    if (!gpuNanoseconds(releasePending_.stamp, elapsed))
+        elapsed = now > releasePending_.submitNs ? now - releasePending_.submitNs : 0;
+    const bool alreadyMeasured = measuredOnce(*releasePending_.rate);
+    if (shouldLearnReleaseSample(alreadyMeasured, elapsed, now, releaseLastCheckNs_)) {
+        const uint64_t adjusted =
+            elapsed > releasePending_.otherKnownNs ? elapsed - releasePending_.otherKnownNs : 1ull;
+        learn(*releasePending_.rate, adjusted, releasePending_.units, releasePending_.bands);
+        releaseLastCheckNs_ = now;
     }
-    cb_.releaseRate_ = nullptr;
-    cb_.releaseSeq_ = 0;
+    releasePending_ = {};
 #endif
 }
 

@@ -147,8 +147,6 @@ static id<MTLCounterSampleBuffer> newSamples(SwitchMetalDevice *device, NSUInteg
     return b;
 }
 
-@interface SwitchMetalDevice (Counters)
-@end
 @implementation SwitchMetalDevice (Counters)
 
 - (NSArray<id<MTLCounterSet>> *)counterSets

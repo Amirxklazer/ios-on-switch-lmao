@@ -513,6 +513,7 @@ public:
 #endif
 
     void continuePass(uint8_t stores, uint8_t discards = 0);
+    bool continueClearPass(const PassDesc &next);
     // A pass whose draws bind colours `storage` as storage images, `arrayed` of them as 2D arrays, fused into this one:
     // false where this pass's begin laid those colours out otherwise (a colour bound as storage takes an uncompressed
     // backing where a storage form cannot view compressed memory, one bound as a 2D array a block-linear target), else
@@ -654,6 +655,8 @@ private:
     void noteCandidate(uint64_t units, uint32_t bands);
 #if SWITCH_METAL_DIAGNOSTICS
     void notePrice(uint64_t units, BandGrid grid, uint32_t instances) const;
+#else
+    void noteReleaseDraw(uint64_t units, uint32_t bands);
 #endif
     bool measurePass(bool drained);
     // whether the prepared draw of `pl` is drawn whole, never in bands: it amplifies, or may choose a viewport past 0 and so

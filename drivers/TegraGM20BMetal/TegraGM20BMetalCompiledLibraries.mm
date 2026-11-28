@@ -77,47 +77,116 @@ static bool bitcodeOf(id function, gm20b::codegen::Bitcode &out)
     if (![function isKindOfClass:[SwitchMetalFunction class]])
         return false;
     SwitchMetalFunction *f = function;
-    return f->_source && f->_source->bytes &&
-           gm20b::codegen::functionBitcode(f->_source->bytes, f->_source->size, libraryName(f), out);
-}
-
-static id<MTLLibrary> compiled(id device, uint32_t type, const std::string &request, const char *what, NSError **error)
-{
-#if SWITCH_METAL_STATS
-    const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-#endif
-    gm20b::MadeLibrary made;
-    std::string failure = "no shader compiler comes this boot";
-    bool refused = false;
-    if (!gRM->completion || !gRM->completion->library(type, request, made, failure, refused)) {
-        os_log_error(gm20bLog(), "SwitchMetal: %{public}s: %{public}s not made: %{public}.600s", getprogname(), what,
-                     failure.c_str());
-        return failed(refused ? MTLLibraryErrorCompileFailure : MTLLibraryErrorInternal, failure, error);
+    if (!f->_source || !f->_source->bytes)
+        return false;
+    const std::string name = libraryName(f);
+    if (f->_library) {
+        const auto &index = f->_library->_functions.bitcode;
+        if (const auto it = index.find(name); it != index.end()) {
+            out = {f->_source->bytes + it->second.first, it->second.second};
+            return true;
+        }
+        return false;
     }
-    auto *metallib = new std::string(std::move(made.metallib));
-    NSData *bytes = [[NSData alloc] initWithBytesNoCopy:metallib->data()
-                                                 length:metallib->size()
-                                            deallocator:^(void *, NSUInteger) {
-                                                delete metallib;
-                                            }];
-    SwitchMetalLibrary *library = readLibrary(device, nil, bytes);
-    if (!library)
-        return failed(MTLLibraryErrorInternal,
-                      std::string("the shader compiler's ") + what + " is no metallib Metal loads", error);
-#if SWITCH_METAL_STATS
-    os_log(gm20bLog(), "SwitchMetal: %{public}s: %{public}s made by the shader compiler in %llu ms", getprogname(),
-           what, (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1000000));
-#endif
-    // A library made with warnings has no error, as Metal answers one (an M4 Max, sync and completion handler alike): a
-    // CompileWarning error would throw from Swift's async makeLibrary
-    if (error)
-        *error = nil;
-    return (id<MTLLibrary>)library;
+    return gm20b::codegen::functionBitcode(f->_source->bytes, f->_source->size, name, out);
 }
 
 namespace {
 constexpr size_t kMaxSpecializedLibraries = 128;
 constexpr size_t kMaxSpecializedBytes = 8u << 20;
+constexpr size_t kMaxCompiledLibraries = 128;
+constexpr size_t kMaxCompiledBytes = 16u << 20;
+
+struct CompiledLibraryKey {
+    uint32_t type = 0;
+    gm20b::Digest digest{};
+    size_t length = 0;
+
+    bool operator<(const CompiledLibraryKey &other) const
+    {
+        if (type != other.type)
+            return type < other.type;
+        if (length != other.length)
+            return length < other.length;
+        return memcmp(digest.data(), other.digest.data(), digest.size()) < 0;
+    }
+};
+
+struct CompiledLibraryEntry {
+    CompiledLibraryKey key;
+    std::string request;
+    std::shared_ptr<gm20b::LibrarySource> source;
+    gm20b::MetallibFunctions functions;
+    std::map<std::string, gm20b::AirHash> airHashes;
+    size_t bytes = 0;
+};
+
+struct CompiledLibraryCache {
+    gm20b::UnfairMutex lock;
+    std::list<CompiledLibraryEntry> lru;
+    std::map<CompiledLibraryKey, std::list<CompiledLibraryEntry>::iterator> index;
+    size_t totalBytes = 0;
+
+    SwitchMetalLibrary *find(id device, const CompiledLibraryKey &key, const std::string &request)
+    {
+        std::lock_guard<gm20b::UnfairMutex> guard(lock);
+        const auto it = index.find(key);
+        if (it == index.end() || it->second->request != request)
+            return nil;
+        lru.splice(lru.begin(), lru, it->second);
+        SwitchMetalLibrary *library = [SwitchMetalLibrary new];
+        library->_device = device;
+        library->_source = it->second->source;
+        library->_functions = it->second->functions;
+        library->_airHashes = it->second->airHashes;
+        return library;
+    }
+
+    void put(const CompiledLibraryKey &key, const std::string &request, SwitchMetalLibrary *library)
+    {
+        if (!library || !library->_source)
+            return;
+        const size_t bytes = library->_source->size + request.size();
+        if (bytes > kMaxCompiledBytes)
+            return;
+        std::lock_guard<gm20b::UnfairMutex> guard(lock);
+        const auto existing = index.find(key);
+        if (existing != index.end()) {
+            totalBytes -= existing->second->bytes;
+            existing->second->request = request;
+            existing->second->source = library->_source;
+            existing->second->functions = library->_functions;
+            existing->second->airHashes = library->_airHashes;
+            existing->second->bytes = bytes;
+            totalBytes += bytes;
+            lru.splice(lru.begin(), lru, existing->second);
+        } else {
+            lru.push_front({key, request, library->_source, library->_functions, library->_airHashes, bytes});
+            index.emplace(key, lru.begin());
+            totalBytes += bytes;
+        }
+        while (lru.size() > kMaxCompiledLibraries || totalBytes > kMaxCompiledBytes) {
+            const CompiledLibraryEntry &oldest = lru.back();
+            totalBytes -= oldest.bytes;
+            index.erase(oldest.key);
+            lru.pop_back();
+        }
+    }
+
+    void clear()
+    {
+        std::lock_guard<gm20b::UnfairMutex> guard(lock);
+        index.clear();
+        lru.clear();
+        totalBytes = 0;
+    }
+};
+
+CompiledLibraryCache &compiledLibraryCache()
+{
+    static CompiledLibraryCache *cache = new CompiledLibraryCache;
+    return *cache;
+}
 
 struct SpecializedEntry {
     std::string key;
@@ -195,9 +264,51 @@ std::string specializationCacheKey(const gm20b::AirHash &air, const std::string 
 }
 }  // namespace
 
+static id<MTLLibrary> compiled(id device, uint32_t type, const std::string &request, const char *what, NSError **error)
+{
+    const CompiledLibraryKey cacheKey{type, gm20b::sha256(request.data(), request.size()), request.size()};
+    if (SwitchMetalLibrary *cached = compiledLibraryCache().find(device, cacheKey, request)) {
+        if (error)
+            *error = nil;
+        return (id<MTLLibrary>)cached;
+    }
+#if SWITCH_METAL_STATS
+    const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#endif
+    gm20b::MadeLibrary made;
+    std::string failure = "no shader compiler comes this boot";
+    bool refused = false;
+    if (!gRM->completion || !gRM->completion->library(type, request, made, failure, refused)) {
+        os_log_error(gm20bLog(), "SwitchMetal: %{public}s: %{public}s not made: %{public}.600s", getprogname(), what,
+                     failure.c_str());
+        return failed(refused ? MTLLibraryErrorCompileFailure : MTLLibraryErrorInternal, failure, error);
+    }
+    auto *metallib = new std::string(std::move(made.metallib));
+    NSData *bytes = [[NSData alloc] initWithBytesNoCopy:metallib->data()
+                                                 length:metallib->size()
+                                            deallocator:^(void *, NSUInteger) {
+                                                delete metallib;
+                                            }];
+    SwitchMetalLibrary *library = readLibrary(device, nil, bytes);
+    if (!library)
+        return failed(MTLLibraryErrorInternal,
+                      std::string("the shader compiler's ") + what + " is no metallib Metal loads", error);
+    compiledLibraryCache().put(cacheKey, request, library);
+#if SWITCH_METAL_STATS
+    os_log(gm20bLog(), "SwitchMetal: %{public}s: %{public}s made by the shader compiler in %llu ms", getprogname(),
+           what, (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1000000));
+#endif
+    // A library made with warnings has no error, as Metal answers one (an M4 Max, sync and completion handler alike): a
+    // CompileWarning error would throw from Swift's async makeLibrary
+    if (error)
+        *error = nil;
+    return (id<MTLLibrary>)library;
+}
+
 void gm20bTrimCompiledLibraries()
 {
     specializedCache().clear();
+    compiledLibraryCache().clear();
 }
 
 // `function`'s bitcode as Metal's own function holds it for the front end: its library's AIR, or for one made with constant

@@ -318,6 +318,12 @@ public:
     // A two-plane YCbCr surface's texture of `width` x `height` as `plan` reads its planes, its image one of the pool
     bool createYcbcrTexture(uint64_t surfaceId, void *base, uint64_t allocBytes, const void *surface,
                             const YcbcrPlan &plan, uint32_t width, uint32_t height, Texture &t);
+    // An 8-bit converted YCbCr texture backed by an RGBA8 IOSurface populated by TegraVIC.
+    bool createVicYcbcrTexture(uint64_t dstSurfaceId, void *dstBase, uint64_t dstAllocBytes, const void *dstSurface,
+                               uint32_t dstPitch, const YcbcrPlan &plan, uint32_t width, uint32_t height, Texture &t);
+    // Replaces a VIC-backed YCbCr image with a standard GPU conversion image in-place, preserving `t.tic`.
+    bool replaceYcbcrImageWithGpu(uint64_t surfaceId, void *base, uint64_t allocBytes, const void *surface,
+                                  const YcbcrPlan &plan, uint32_t width, uint32_t height, Texture &t);
     // Its planes moved into a VA window of `end` bytes past the surface's base, the pages past its import sparse
     // (sparse_window.cpp), and `sink` sparse bytes more at its end, from a page of their own; false: the kernel maps no VA
     // sparse, the import is tiled, no VA is left or a bind was refused. closeSparseWindow unbinds and releases it
@@ -335,6 +341,7 @@ public:
     Pipeline *xrPipeline(XrForm form, bool twoPlanes = false);
     // The pack's resolve state into a target of `format` (samples.h resolveState), null if the pack has none
     Pipeline *resolvePipeline(uint32_t format, uint32_t samples);
+    Pipeline *resolveSrgbRopPipeline(uint32_t format, uint32_t samples);
     // The pack's state that draws a chain level of `format` from the level above (mip.h mipState), null if the pack has none
     // Whether the pack converts a Depth16Unorm's depth to and from a Depth32Float_Stencil8's at `samples` samples
     // (turn_copy.h turnDepthState)
@@ -921,7 +928,8 @@ public:
     void committedDrawTimes(CommandBuffer &cb, uint32_t seqno);
     void reportDrawTimes();
     DrawTimesTaken drawTimesTaken();
-
+#endif
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     int kernelDebugCall(uint32_t method, const void *in, size_t inSize, void *out, size_t outSize)
     {
         return k_.debugCall(method, in, inSize, out, outSize);
@@ -1318,7 +1326,7 @@ public:
     // form (4); a blended storage form's barrier twin (5 a barrier a triangle, 6 one a draw: fetch_rungs.h); 0: the
     // rules decide (fetch_free.h fetchFreeTaken)
     std::atomic<uint8_t> probeFetchRung{0};
-#if SWITCH_METAL_DIAGNOSTICS
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     // HW Test's wait for the compression thread (TegraGM20BMetalProbe.mm switchMetalProbeCompressionSettled:): `settled` runs once
     // nothing asked of compThread_ is left, each compressed memory and each ZBC entry made or refused, on that thread with
     // lock_ dropped; at once, on the caller's thread, when none is asked
@@ -1563,6 +1571,21 @@ private:
     uint64_t tablesInvalidated_ = 0;
     std::atomic<uint64_t> ticWritten_{1}, tscWritten_{1};
     uint64_t ticInvalidated_ = 0, tscInvalidated_ = 0;
+    uint64_t ticL2Invalidated_ = 0, tscL2Invalidated_ = 0, segmentsL2Invalidated_ = 0, setHostWriteInvalidated_ = 0;
+#if !SWITCH_METAL_DIAGNOSTICS
+    struct ReleaseTiming {
+        BandRate *rate = nullptr;
+        uint64_t units = 0;
+        uint32_t bands = 0;
+        uint32_t seq = 0;
+        uint32_t stamp = 0;
+        uint64_t submitNs = 0;
+        uint64_t otherKnownNs = 0;
+    };
+
+    ReleaseTiming releasePending_;
+    uint64_t releaseLastCheckNs_ = 0;
+#endif
 
     void noteTicWrite()
     {
@@ -2440,7 +2463,7 @@ private:
 #if SWITCH_METAL_DIAGNOSTICS
     uint64_t reclaimAhead_ = 0;  // lock_: how far ahead of the clock the next trimBackings judges (reclaimIdleNow)
 #endif
-#if SWITCH_METAL_DIAGNOSTICS
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     std::vector<std::function<void()>> compSettled_;  // lock_
     bool compUnsettled();                             // lock_
     void compSettledRun(std::unique_lock<gm20b::Mutex> &l);

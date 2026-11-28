@@ -437,7 +437,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
     const bool renderServer = dev->role() == gm20b::Device::Role::RenderServer;
     if (!renderServer)
         observeBackground();
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
     {  // the stall line's timer (gm20bStallTick): one a process, on a serial queue of its own, which alone runs the tick
         // and so owns its state. Nothing the render server's other threads hold delays it; another process's rides the
         // wakeups it takes anyway. On a global queue a source's ticks are kept apart only inside libdispatch, where

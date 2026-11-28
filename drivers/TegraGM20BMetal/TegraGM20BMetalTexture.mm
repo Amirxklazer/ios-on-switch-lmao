@@ -71,6 +71,8 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
     if (_gm20bOk)
         if (gRM)
             gRM->raw->destroyTexture(_raw);
+    if (_vicDstSurface)
+        CFRelease(_vicDstSurface);
     if (_surface) {
         releaseSurfaceWrites(_surface, _surfaceWrites);
         CFRelease(_surface);

@@ -77,6 +77,7 @@ public:
     // A planar texture's image from its surface's planes (Texture::planar): two remapped copies, the luma codes into green
     // (alpha 255), then the chroma pairs into red (Cr) and blue (Cb), each leaving the other components as they are
     void convertPlanar(const Texture &t);
+    void copyPlanarStandIn(const Texture &standIn, const Texture &planar);
     // An RG8Unorm_sRGB texture's stand-in from its bytes (srgb_pair.h): a remapped copy a 2D image
     // (xr_parts.h); false: not one with a stand-in of its texels
     bool widenSrgbPair(const Texture &t);

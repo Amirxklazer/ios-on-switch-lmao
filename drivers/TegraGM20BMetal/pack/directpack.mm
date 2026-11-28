@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <set>
 #include "../emit.h"
+#include "../own_states.h"
 #include "../record_parts.h"
 #include "../xr_pass.h"
 #include "../zeta.h"
@@ -400,6 +401,38 @@ int main(int argc, char **argv)
                 head(w, "DKRN", line, gm20b::CompileOutcome::Refused, why);
                 kernelsDropped++;
             });
+        if (own) {
+            for (const gm20b::OwnKernel &ok : gm20b::kOwnKernels) {
+                id<MTLFunction> f = [own newFunctionWithName:@(ok.function)];
+                if (!f) {
+                    head(w, "DKRN", ok.key, gm20b::CompileOutcome::Refused,
+                         std::string("no own kernel function ") + ok.function);
+                    kernelsDropped++;
+                    continue;
+                }
+                MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+                desc.computeFunction = f;
+                gm20b::KernelDispatch ask(ok.threads, {}, 0);
+                for (uint32_t slot = 0; slot < ok.textures; ++slot) {
+                    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+                    td.pixelFormat = MTLPixelFormat(ok.formats[slot]);
+                    td.textureType = MTLTextureType2D;
+                    td.usage = ok.writable[slot] ? MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead;
+                    td.mipmapLevelCount = 1;
+                    td.arrayLength = 1;
+                    td.sampleCount = 1;
+                    ask.texture(slot, td);
+                }
+                gm20b::ComputeRecord rec;
+                std::string why;
+                uint32_t facts[3] = {};
+                const gm20b::CompileOutcome outcome = !offline::kernelFacts(desc, facts, why)
+                                                          ? gm20b::CompileOutcome::Refused
+                                                          : direct.kernel(desc, ask.dispatch(), ok.key, rec, why);
+                kernel(w, ok.key, outcome, why, rec, facts);
+                kernels[uint32_t(outcome)]++;
+            }
+        }
         fclose(w.f);
         fprintf(stderr,
                 "directpack: %u states made (%u split, %u test variants, %u sampled two-plane variants, %u "

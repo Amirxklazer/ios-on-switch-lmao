@@ -195,7 +195,7 @@ bool TextureTransfers::copy(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allo
     const uintptr_t end = (uintptr_t(stagingBo.cpu) + dataBytes + 63) & ~uintptr_t(63);
     for (uintptr_t address = begin; address < end; address += 64)
         __asm__ volatile("dc civac, %0" ::"r"(address) : "memory");
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb osh" ::: "memory");
 #else
     std::atomic_thread_fence(std::memory_order_acquire);
 #endif
@@ -308,7 +308,7 @@ bool TextureTransfers::submit(Kernel &kernel, ResourceSet &set, Slot &slot, uint
                               std::shared_ptr<void> owner)
 {
 #if defined(__aarch64__)
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
 #endif
     const TegraGM20BAbiPush commands{slot.memory.va + offset, uint32_t(end - start), 0};
     job.channel = channel_;

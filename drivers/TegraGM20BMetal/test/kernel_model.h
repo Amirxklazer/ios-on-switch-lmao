@@ -80,6 +80,7 @@ struct BoVmBacking {
 
 struct BoState {
     bool import = false, cached = false, cpuReached = false;
+    uint32_t cpuLeases = 0;
     bool hostWritten = false;         // a CPU write lease released on it since a job last named it
     uint32_t set = 0;                 // the set it is a member of, 0: none
     uint64_t address = 0, bytes = 0;  // an import's host range (or BoAlloc bytes)
@@ -715,7 +716,7 @@ struct Model {
             const BoState &bo = bos.at(handles[i]);
             const auto [at, first] = listed.emplace(handles[i], members.size());
             setRepeats += !first;
-            if (bo.cpuReached || (bo.set && bo.set != index + 1))
+            if (bo.cpuLeases || (bo.set && bo.set != index + 1))
                 uses[i].access = 0;
             else if (first)
                 members.push_back({handles[i], uses[i].access & kAccess, 0});
@@ -776,6 +777,7 @@ struct Model {
         if (it == bos.end())
             return;
         it->second.cpuReached = true;
+        it->second.cpuLeases++;
         if (const uint32_t set = it->second.set) {
             auto &members = sets[set - 1].members;
             for (auto at = members.begin(); at != members.end();)
@@ -789,8 +791,12 @@ struct Model {
     // SwitchGpuOwnership.cpp)
     void cpuReleased(const TegraGM20BAbiCpuAccess &in)
     {
-        if (const auto it = bos.find(in.handle); it != bos.end() && (in.access & TegraGM20BCpuWrite))
-            it->second.hostWritten = true;
+        if (const auto it = bos.find(in.handle); it != bos.end()) {
+            if (it->second.cpuLeases)
+                it->second.cpuLeases--;
+            if (in.access & TegraGM20BCpuWrite)
+                it->second.hostWritten = true;
+        }
     }
 
     void destroyed(uint32_t channel, bool killed)

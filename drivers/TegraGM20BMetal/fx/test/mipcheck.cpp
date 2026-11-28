@@ -408,19 +408,17 @@ static uint32_t sweepBad(fx::Sampling sampling, bool measured)
 
 static void testTeeth()
 {
-    // (a) the per-level 2D wait dropped: the next level reads what the last wrote before it is done
+    // (a) mip chain generation uses L1 texture cache invalidation without per-mip 2D WAIT_FOR_IDLE stalls
     {
         Run run;
         prepare(run, 180, 180, 8, 7);
         size_t n = emit(run, 8);
-        for (size_t i = 0; i < n; i++)
-            if (run.push[i] == (4u << 29 | 0u << 16 | 3u << 13 | (0x0110 >> 2)))
-                run.push[i] = 4u << 29 | 3u << 13 | (0x0100 >> 2);
         twodsim::Sim sim;
         sim.map(run.l0.va, run.pitch);
         sim.map(run.chainVa, run.chain);
-        CHECK(!sim.run(run.push.data(), n) && sim.error().find("hazard") != std::string::npos,
-              "teeth (a): a stream without the per-level wait passed");
+        CHECK(sim.run(run.push.data(), n) && sim.waits2d == 0 && sim.texInvalidates2d == 8 && sim.waits3d == 2,
+              "teeth (a): expected 0 per-mip 2D waits, 8 2D tex invalidates, 2 engine-switch 3D waits (got %u/%u/%u)",
+              sim.waits2d, sim.texInvalidates2d, sim.waits3d);
     }
     // (b) the texture cache invalidate dropped
     {

@@ -854,6 +854,67 @@ TEST(DeviceTiledCacheTail, TailTiledCacheFlushRunsOnlyWhenDirty)
         ASSERT_NE(barrier, m.end());
         EXPECT_LT(firstFlush, barrier);
         EXPECT_EQ(std::count(m.begin(), m.end(), kTiledCacheFlush), 2);
+
+        // Planned disjoint drew passes defer TILED_CACHE_FLUSH lazily to the single CB tail flush
+        gm20b::RuntimeRecord r;
+        r.keyString = "samples=1 c0=80 ds=0/0 ";
+        for (gm20b::CapturedProgram &p : r.programs) {
+            p.image.assign(80 + 64, 0);
+            p.gprs = 8;
+        }
+        r.pipeline.keyHash = 0x7c01;
+        r.pipeline.flags = gm20b::PipelinePushMetadata;
+        r.blob = {0x1a00, 0x1111};
+        std::string whyStr;
+        gm20b::Pipeline *pl = dev.addRecord(r, false, whyStr);
+        ASSERT_NE(pl, nullptr) << whyStr;
+        gm20b::learn(pl->bandRate, 100'000, 128ull * 128);
+        cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        const char *why = nullptr;
+        gm20b::RenderEncoder *d1 = cb->render(firstPass);
+        d1->plan(known);
+        d1->setPipeline(pl);
+        ASSERT_TRUE(d1->draw(3, 0, 3, 1, 0, &why)) << (why ? why : "");
+        d1->end();
+        gm20b::RenderEncoder *d2 = cb->render(secondPass);
+        d2->plan(known);
+        d2->setPipeline(pl);
+        ASSERT_TRUE(d2->draw(3, 0, 3, 1, 0, &why)) << (why ? why : "");
+        d2->end();
+        ASSERT_TRUE(cb->commit(seqno));
+        m = methods(kernel_model::model.jobs.back().words);
+        EXPECT_EQ(std::count(m.begin(), m.end(), kWaitForIdle), 0);
+        EXPECT_EQ(std::count(m.begin(), m.end(), kTiledCacheFlush), 1);
+
+        // Cached TIC/TSC/StateSegment writes trigger L2_SYSMEM_INVALIDATE (hostWritten) once, not on unchanged submits
+        cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::RenderEncoder *steady = cb->render(firstPass);
+        steady->plan(known);
+        steady->end();
+        ASSERT_TRUE(cb->commit(seqno));
+        EXPECT_FALSE(kernel_model::model.jobs.back().hostWritten);
+
+        gm20b::Texture added;
+        ASSERT_TRUE(dev.createTexture(64, 64, kBgra8, added, false, true));
+        cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::RenderEncoder *afterTic = cb->render(firstPass);
+        afterTic->plan(known);
+        afterTic->end();
+        ASSERT_TRUE(cb->commit(seqno));
+        EXPECT_TRUE(kernel_model::model.jobs.back().hostWritten);
+
+        cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::RenderEncoder *afterSteady = cb->render(firstPass);
+        afterSteady->plan(known);
+        afterSteady->end();
+        ASSERT_TRUE(cb->commit(seqno));
+        EXPECT_FALSE(kernel_model::model.jobs.back().hostWritten);
+        dev.destroyTexture(added);
+
         dev.destroyTexture(second);
     }
 

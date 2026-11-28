@@ -15,7 +15,7 @@
     commitBuffer(cb);
 }
 
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
 // hw_test_app's attribution: this process's command buffers since the device opened, never reset (the rates line's
 // windows stay its own). Keys: raw, reopens (channels the kernel killed and this process opened again), reopen_us (the
 // last one's time), set_refusals and set_rebuilds (resource set registrations the kernel refused, and those it took
@@ -164,7 +164,36 @@
 #endif
     return d;
 }
+#endif
 
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+// hw_test_app's gpu.path.set_survives_trim: the latest resource set registration the kernel refused, its member and why
+- (NSString *)switchMetalSetRefusal
+{
+    return [NSString stringWithUTF8String:gRM->raw->setLastRefusal().c_str()];
+}
+
+// hw_test_app's gpu.gm20b.texel_buffer_reach: a texel buffer of `n` texels from `b`'s first byte past the device's
+// maxTextureBufferWidth answer (NVK's 2^27; the header's width field holds 32 bits), nil where none is made
+- (id<MTLTexture>)switchMetalTexelBuffer:(id<MTLBuffer>)b format:(MTLPixelFormat)f width:(NSUInteger)n
+{
+    SwitchMetalBuffer *buffer = [(id)b isKindOfClass:[SwitchMetalBuffer class]] ? (SwitchMetalBuffer *)b : nil;
+    if (!buffer || n > UINT32_MAX)
+        return nil;
+    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    t->_device = self;
+    t->_kind = SwitchMetalTextureBuffer;
+    t->_buffer = buffer;
+    t->_descriptor = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:f
+                                                                            width:n
+                                                                  resourceOptions:b.resourceOptions
+                                                                            usage:MTLTextureUsageShaderRead];
+    t->_gm20bOk = gRM->raw->createTexelBuffer(buffer->_raw, 0, uint32_t(n), uint32_t(f), t->_raw, UINT32_MAX);
+    return t->_gm20bOk ? (id<MTLTexture>)t : nil;
+}
+#endif
+
+#if SWITCH_METAL_DIAGNOSTICS
 // hw_test_app's system.widgets_render and gpu.gm20b.memoryless_burst: the bytes the device holds now. pool: its pool,
 // block-linear and depth chunks; wc: its write-combined chunks; heap: the shader heap's host memory (programs copied);
 // heap_in_place: the pack's and the shader compiler's store's pages larger programs run from (file pages, outside the
@@ -174,12 +203,6 @@
 // and wc keep a chunk's worth free); imports_made: surface and no-copy imports since open; arenas_made and arena_restores:
 // heaps' arenas made and purged ones bound again since open; host_zeroed: the bytes of untouched host pages imported
 // since open, each zero-filled on the importing thread.
-// hw_test_app's gpu.path.set_survives_trim: the latest resource set registration the kernel refused, its member and why
-- (NSString *)switchMetalSetRefusal
-{
-    return [NSString stringWithUTF8String:gRM->raw->setLastRefusal().c_str()];
-}
-
 - (NSDictionary<NSString *, NSNumber *> *)switchMetalMemory
 {
     gm20b::Device &d = *gRM->raw;
@@ -236,25 +259,6 @@
         @"storage_fallback_compressed" : @(s.fetch.storageFallback[size_t(gm20b::StorageFallback::Compressed)].load()),
         @"misses" : @(s.compMisses.load())
     };
-}
-
-// hw_test_app's gpu.gm20b.texel_buffer_reach: a texel buffer of `n` texels from `b`'s first byte past the device's
-// maxTextureBufferWidth answer (NVK's 2^27; the header's width field holds 32 bits), nil where none is made
-- (id<MTLTexture>)switchMetalTexelBuffer:(id<MTLBuffer>)b format:(MTLPixelFormat)f width:(NSUInteger)n
-{
-    SwitchMetalBuffer *buffer = [(id)b isKindOfClass:[SwitchMetalBuffer class]] ? (SwitchMetalBuffer *)b : nil;
-    if (!buffer || n > UINT32_MAX)
-        return nil;
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
-    t->_device = self;
-    t->_kind = SwitchMetalTextureBuffer;
-    t->_buffer = buffer;
-    t->_descriptor = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:f
-                                                                            width:n
-                                                                  resourceOptions:b.resourceOptions
-                                                                            usage:MTLTextureUsageShaderRead];
-    t->_gm20bOk = gRM->raw->createTexelBuffer(buffer->_raw, 0, uint32_t(n), uint32_t(f), t->_raw, UINT32_MAX);
-    return t->_gm20bOk ? (id<MTLTexture>)t : nil;
 }
 #endif
 

@@ -377,10 +377,14 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
                             "125 | v ycbcr_vert | f ycbcr_load_srgb_frag",
                             "125 | v ycbcr_vert | f ycbcr_load_codes_frag",
                             "125 | v ycbcr_vert | f ycbcr_load_luma_first_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_converted_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_srgb_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_codes10_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_luma_first_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_converted_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_srgb_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_codes_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_luma_first_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_converted_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_srgb_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_codes10_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_luma_first_frag",
                             "10 | v ycbcr_store_vert | f ycbcr_store_luma8_frag",
                             "20 | v ycbcr_store_vert | f ycbcr_store_luma16_frag",
                             "30 | v ycbcr_store_vert | f ycbcr_store_chroma8_frag",
@@ -454,6 +458,8 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
                             "70 | v resolve_vert | f resolve_rgba8_srgb_4x_frag",
                             "80 | v resolve_vert | f resolve_bgra8_srgb_2x_frag",
                             "80 | v resolve_vert | f resolve_bgra8_srgb_4x_frag",
+                            "71 | v resolve_vert | f resolve_rgba8_srgb_4x_rop_frag",
+                            "81 | v resolve_vert | f resolve_bgra8_srgb_4x_rop_frag",
                             "92 | v resolve_vert | f resolve_rg11b10f_frag",
                             "115 | v resolve_vert | f resolve_rgba16f_frag",
                             "1 | v resolve_vert | f resolve_a8_frag",
@@ -638,7 +644,7 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
                     "fmt_resolve_rgb9e5_frag");
     // and the one-draw stencil route's (runtime/zeta_colour.h): a multisampled Depth32Float_Stencil8 source's through
     // write mask G alone (MTLColorWriteMaskGreen), its target's depth word kept
-    for (const char *out : {"c0=115:15:0:1:0:0:1:0:0 | v two_plane_cover | f two_plane_load",
+    for (const char *out : {"c0=70:15:0:1:0:0:1:0:0 | v two_plane_cover | f two_plane_load",
                             "c0=10:15:0:1:0:0:1:0:0 c1=30:15:0:1:0:0:1:0:0 | v two_plane_cover | f two_plane_store",
                             "c0=53:15:0:1:0:0:1:0:0 c1=13:15:0:1:0:0:1:0:0 | v xr_vert | f xr_planes_split_frag",
                             "c0=53:15:0:1:0:0:1:0:0 c1=13:15:0:1:0:0:1:0:0 | v xr_target_vert | f "

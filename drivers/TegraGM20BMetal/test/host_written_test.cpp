@@ -225,12 +225,6 @@ TEST(HostWrittenVolatileWc, BufferTextureViewTexelBufferAndHeapPropagateGpuVolat
     gm20b::Device dev;
     std::string err;
     ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
-    {
-        gm20b::CommandBuffer *cb = dev.begin();
-        ASSERT_NE(cb, nullptr);
-        uint32_t seqno = 0;
-        ASSERT_TRUE(cb->commit(seqno));
-    }
     gm20b::Buffer shared, privBuf;
     gm20b::Texture bufTex, bufTexView, texelBuf, privTex;
     ASSERT_TRUE(dev.createBuffer(4096, shared, true, true, true));
@@ -239,6 +233,13 @@ TEST(HostWrittenVolatileWc, BufferTextureViewTexelBufferAndHeapPropagateGpuVolat
     ASSERT_TRUE(dev.createBufferTexture(shared, 0, kSide, kSide, kSide * 4, kBgra8, bufTex));
     ASSERT_TRUE(dev.createView(bufTex, kBgra8, bufTexView));
     ASSERT_TRUE(dev.createTexelBuffer(shared, 0, 64, kBgra8, texelBuf));
+    // Drain the cached TIC creation invalidation before checking volatile reads alone.
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+    }
 
     EXPECT_TRUE(bufTex.storageRange().gpuVolatile);
     EXPECT_TRUE(bufTexView.storageRange().gpuVolatile);

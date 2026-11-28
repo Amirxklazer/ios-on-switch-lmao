@@ -410,6 +410,18 @@ fragment float4 resolve_bgra8_srgb_4x_frag(Out in [[stage_in]], Samples s [[text
     return srgb8Of<4>(s, uint2(in.position.xy));
 }
 
+fragment float4 resolve_rgba8_srgb_4x_rop_frag(Out in [[stage_in]], Samples s [[texture(0)]])
+{
+    const uint2 at = uint2(in.position.xy);
+    return (s.read(at, 0) + s.read(at, 1) + s.read(at, 2) + s.read(at, 3)) * 0.25f;
+}
+
+fragment float4 resolve_bgra8_srgb_4x_rop_frag(Out in [[stage_in]], Samples s [[texture(0)]])
+{
+    const uint2 at = uint2(in.position.xy);
+    return (s.read(at, 0) + s.read(at, 1) + s.read(at, 2) + s.read(at, 3)) * 0.25f;
+}
+
 fragment float4 resolve_rg11b10f_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
 {
     return smallFloats(s, n, uint2(in.position.xy));

@@ -1,14 +1,28 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-#define SWITCH_METAL_DIAGNOSTICS 1
+#ifndef SWITCH_METAL_PROBES
+#define SWITCH_METAL_PROBES 0
+#endif
+#if defined(SWITCH_DEBUG) && !SWITCH_DEBUG
+#undef SWITCH_METAL_PROBES
+#define SWITCH_METAL_PROBES 0
+#endif
+
+#ifndef SWITCH_METAL_DIAGNOSTICS
+#define SWITCH_METAL_DIAGNOSTICS SWITCH_METAL_PROBES
+#endif
+#if defined(SWITCH_DEBUG) && !SWITCH_DEBUG
+#undef SWITCH_METAL_DIAGNOSTICS
+#define SWITCH_METAL_DIAGNOSTICS 0
+#endif
+
+#if SWITCH_METAL_DIAGNOSTICS
 #define SWITCH_METAL_DIAGNOSTIC(...) \
     do {                             \
         __VA_ARGS__;                 \
     } while (false)
 #else
-#define SWITCH_METAL_DIAGNOSTICS 0
 #define SWITCH_METAL_DIAGNOSTIC(...) \
     do {                             \
     } while (false)
@@ -40,13 +54,6 @@
     } while (false)
 #endif
 
-#ifndef SWITCH_METAL_PROBES
-#define SWITCH_METAL_PROBES 0
-#endif
-#if !SWITCH_METAL_DIAGNOSTICS && SWITCH_METAL_PROBES
-#undef SWITCH_METAL_PROBES
-#define SWITCH_METAL_PROBES 0
-#endif
 #if SWITCH_METAL_PROBES
 #define SWITCH_METAL_PROBE(...) \
     do {                        \
