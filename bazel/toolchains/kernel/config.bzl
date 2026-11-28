@@ -91,8 +91,40 @@ _LANGUAGE = {
 }
 _DEFAULTS = ["iokit_cxx", "osfmk_c"]
 
+# C recipes whose objects never pass through Mach-O-only SwitchABI bindings/vtable checks or late llvm-objcopy staging,
+# so they keep XNU's release LTO bitcode (resolved by RELEASE_LINK's -Wl,-object_path_lto). freestanding_c is excluded
+# because TegraGM20B_cc's C objects are passed to //drivers/TegraVIC:original_bindings (Mach-O SwitchABI parser).
+_RELEASE_LTO_RECIPES = ("bsd_c", "mockfs_c")
+
+_RELEASE_FORBIDDEN_DEFINES = ("IOMATCHDEBUG", "IOALLOCDEBUG")
+
 def _flags(values):
     return [flag_group(flags = values)] if values else []
+
+def _drop_defines(values, names):
+    out = []
+    skip = False
+    for i, value in enumerate(values):
+        if skip:
+            skip = False
+            continue
+        if value == "-D" and i + 1 < len(values) and values[i + 1].partition("=")[0] in names:
+            skip = True
+            continue
+        if value.startswith("-D") and len(value) > 2 and value[2:].partition("=")[0] in names:
+            continue
+        out.append(value)
+    return out
+
+def _filter_apple_flags(values, keep_ubsan, keep_auto_var_init):
+    out = []
+    for value in values:
+        if not keep_ubsan and value.startswith("-fsanitize"):
+            continue
+        if not keep_auto_var_init and value.startswith("-ftrivial-auto-var-init"):
+            continue
+        out.append(value)
+    return out
 
 def _impl(ctx):
     sdk = ctx.attr.sdk[KernelSdkInfo]
@@ -165,30 +197,34 @@ def _impl(ctx):
     target = XNU_TARGETS[ctx.attr._xnu_version[BuildSettingInfo].value]
     if config not in target.recipes:
         fail("{}: no {} recipes for XNU {}".format(ctx.label, config, ctx.attr._xnu_version[BuildSettingInfo].value))
+    keep_ubsan = config == "DEVELOPMENT" and ctx.attr._signed_overflow_ubsan[BuildSettingInfo].value
+    keep_auto_var_init = ctx.attr._auto_var_init_zero[BuildSettingInfo].value
     recipes = target.recipes[config]
     for name, recipe in recipes.items():
         language = _LANGUAGE[name]
         actions = _CXX if language == "cxx" else _C
+        recipe_flags = _drop_defines(recipe.flags, _RELEASE_FORBIDDEN_DEFINES) if config == "RELEASE" else recipe.flags
+        recipe_apple = _filter_apple_flags(recipe.apple, keep_ubsan, keep_auto_var_init)
         features.append(feature(
             name = "kernel_" + name,
             enabled = name in _DEFAULTS,
             provides = ["kernel_{}_recipe".format(language)],
             flag_sets = [flag_set(actions = actions, flag_groups = _flags(
-                expand(recipe.flags) + maps + ["-fdebug-compilation-dir=" + recipe.debug_dir],
+                expand(recipe_flags) + maps + ["-fdebug-compilation-dir=" + recipe.debug_dir],
             ))],
         ))
         features.append(feature(
             name = "kernel_{}_apple".format(name),
             enabled = True,
             requires = [feature_set(features = ["kernel_" + name, "apple_clang_only"])],
-            flag_sets = [flag_set(actions = actions, flag_groups = _flags(expand(recipe.apple)))],
+            flag_sets = [flag_set(actions = actions, flag_groups = _flags(expand(recipe_apple)))],
         ))
-        has_lto = bool([f for f in recipe.flags + recipe.apple if f.startswith("-flto")])
-        has_built_lto = any([f.startswith("BUILT_LTO") or f.startswith("-DBUILT_LTO") for f in recipe.flags + recipe.apple])
+        has_lto = bool([f for f in recipe_flags + recipe_apple if f.startswith("-flto")])
+        has_built_lto = any([f.startswith("BUILT_LTO") or f.startswith("-DBUILT_LTO") for f in recipe_flags + recipe_apple])
         nolto_flags = (["-fno-lto"] if has_lto else []) + (["-UBUILT_LTO"] if has_lto or has_built_lto else [])
-        if nolto_flags:
-            # Driver objects stay Mach-O: SwitchABI bindings/vtable checks and late-object llvm-objcopy require Mach-O,
-            # and driver archives link after XNU's PRE_LTO step. Undefine BUILT_LTO so macros match the non-LTO objects.
+        if nolto_flags and name not in _RELEASE_LTO_RECIPES:
+            # Objects of iokit_cxx/osfmk_c drivers stay Mach-O: SwitchABI bindings/vtable checks and late-object
+            # llvm-objcopy require Mach-O. Undefine BUILT_LTO so macros match the non-LTO objects.
             features.append(feature(
                 name = "kernel_{}_nolto".format(name),
                 enabled = True,
@@ -357,7 +393,9 @@ kernel_cc_toolchain_config = rule(
     doc = "The kernel's CcToolchainConfigInfo: Apple clang with XNU's recipes as features.",
     attrs = {
         "sdk": attr.label(mandatory = True, providers = [KernelSdkInfo], doc = "the kernel SDK (//kernel:sdk)"),
+        "_auto_var_init_zero": attr.label(default = "//bazel/toolchains/kernel:auto_var_init_zero"),
         "_profile": attr.label(default = "//bazel:profile"),
+        "_signed_overflow_ubsan": attr.label(default = "//bazel/toolchains/kernel:signed_overflow_ubsan"),
         "_vm_page_size": attr.label(default = "//kernel:vm_page_size"),
         "_xnu_version": attr.label(default = "//kernel:xnu_version"),
         "source_roots": attr.string_list(

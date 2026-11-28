@@ -32,6 +32,8 @@ def _ios_binary_impl(ctx):
     args += ["--", switch_debug_define(ctx)]
     if is_release:
         args += ["-flto", "-DNDEBUG"]
+    else:
+        args.append("-flto=thin")
     for flag in ctx.attr.copts:
         args.append(flag.replace("{tree}", ctx.label.package).replace("{bin}", ctx.bin_dir.path))
     args += ctx.attr.linkopts

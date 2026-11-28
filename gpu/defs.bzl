@@ -44,7 +44,10 @@ _IOS = ["-target", "arm64-apple-ios17.0", "-mcpu=cortex-a57", "-isysroot", "@IPH
 # (selector loaded inline, objc_msgSend through __stubs) take the same instructions per message and link identically
 # (10 of 10), at +10 KB of __text.
 _PLUGIN_CFLAGS = [
-    "-O2",
+    "-O3",
+    "-fno-math-errno",
+    "-fno-trapping-math",
+    "-flto=thin",
     "-g",
     "-Wall",
     "-Wextra",
@@ -87,7 +90,12 @@ def _plugin_objects(ctx, name, stack):
     includes = ["-I", ctx.bin_dir.path]
     for marker in ctx.files.include_markers:
         includes += ["-I", marker.dirname]
-    defines = [switch_debug_define(ctx)] + metal_stats_defines(ctx)
+    probes_on = (
+        not is_release and
+        ctx.attr._diagnostics[BuildSettingInfo].value and
+        ctx.attr._metal_probes[BuildSettingInfo].value
+    )
+    defines = [switch_debug_define(ctx), "-DSWITCH_METAL_PROBES={}".format(1 if probes_on else 0)] + metal_stats_defines(ctx)
     if stack:
         defines.append("-DTEGRA_STACK_KEY=0x@FILE:%s@ull" % stack.path)
     headers = ctx.files.hdrs + ctx.files.include_markers + ([stack] if stack else [])
@@ -103,7 +111,7 @@ def _plugin_objects(ctx, name, stack):
         if language == "objective-c++":
             cflags = list(_PLUGIN_CFLAGS) + ["-fno-exceptions"]
             if is_release:
-                cflags += ["-DNDEBUG", "-flto=thin"]
+                cflags += ["-DNDEBUG"]
         elif language == "c++":
             cflags = [
                 f
@@ -111,7 +119,7 @@ def _plugin_objects(ctx, name, stack):
                 if f not in ("-fobjc-arc", "-fno-objc-msgsend-selector-stubs")
             ] + ["-fno-exceptions"]
             if is_release:
-                cflags = ["-O3" if f == "-O2" else f for f in cflags] + ["-DNDEBUG", "-flto=thin"]
+                cflags += ["-DNDEBUG"]
         else:
             # The C units are kits/SwitchGM20BEmit's emitters: their asserts are Mesa's debug checks, off as in Mesa's
             # release builds rather than new ways for a render server to abort.
@@ -120,8 +128,6 @@ def _plugin_objects(ctx, name, stack):
                 for f in _PLUGIN_CFLAGS
                 if f not in ("-std=c++17", "-fobjc-arc", "-fvisibility-inlines-hidden", "-fno-rtti", "-fno-objc-msgsend-selector-stubs")
             ] + ["-std=c11", "-DNDEBUG"]
-            if is_release:
-                cflags += ["-flto=thin"]
             compiler = "clang"
         for src in sources:
             # TegraGM20BMetalDevice is the bundle's principal class; its TU puts all helpers in an anonymous namespace.
@@ -160,29 +166,27 @@ def _metal_plugin_impl(ctx):
             ctx.bin_dir.path,
         ))
     objects_root = "@PWD@/" + ctx.bin_dir.path
+    lto_dir = ctx.actions.declare_directory(ctx.attr.name + "/lto")
     link_flags = [
         "-bundle",
-        "-O2",
+        "-O3",
+        "-flto=thin",
+        "-Wl,-object_path_lto," + lto_dir.path,
         "-Wl,-deduplicate",
         "-Wl,-dead_strip",
         "-Wl,-oso_prefix,{}/".format(objects_root),
         "-lobjc",
     ]
     link_inputs = list(objects) + [ctx.file.translate, ctx.file.compile]
-    link_outputs = [out]
-    dsym_inputs = list(objects) + [ctx.file.translate, ctx.file.compile, out]
+    link_outputs = [out, lto_dir]
+    dsym_inputs = list(objects) + [ctx.file.translate, ctx.file.compile, out, lto_dir]
     if is_release:
         exports = ctx.actions.declare_file(ctx.attr.name + "/TegraGM20BMetal.exports")
         ctx.actions.write(exports, "".join([s + "\n" for s in _PLUGIN_EXPORTS]))
-        lto_dir = ctx.actions.declare_directory(ctx.attr.name + "/lto")
         link_flags += [
-            "-flto=thin",
-            "-Wl,-object_path_lto," + lto_dir.path,
             "-Wl,-exported_symbols_list," + exports.path,
         ]
         link_inputs.append(exports)
-        link_outputs.append(lto_dir)
-        dsym_inputs.append(lto_dir)
     _xcode_run(
         ctx,
         "MetalPluginLink",
@@ -214,6 +218,7 @@ _PLUGIN_ATTRS = _XCODE | PROFILE_ATTR | METAL_STATS_ATTR | {
     "include_markers": attr.label_list(allow_files = True, doc = "one file per -I directory, in order"),
     "frameworks": attr.string_list(default = ["Foundation", "Metal", "IOSurface"]),
     "linkopts": attr.string_list(doc = "added to the link"),
+    "_metal_probes": attr.label(default = "//gpu:metal_probes"),
     "_xcode_run": attr.label(default = "//tools/gpu:xcode_run", executable = True, cfg = "exec"),
 }
 

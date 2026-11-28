@@ -23,9 +23,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common
 
 
+CXX_SUFFIXES = ('.cpp', '.mm', '.cc', '.cxx')
+
+
+def optimize_flags(clang: list[str]) -> list[str]:
+    """Upgrade -O2 to -O3 while preserving explicit size/debug levels (-Os, -Oz, -O0, -O1)."""
+    out = ['-O3' if a == '-O2' else a for a in clang]
+    if not any(a.startswith('-O') for a in out):
+        out = ['-O3', *out]
+    return out
+
+
 def c_objects(clang: list[str], base: list[str], scratch: str, env: dict) -> list[str]:
-    """Return `clang` with each C source replaced by its object, when C++ sources set a C++ standard."""
-    if not any(a.startswith('-std=c++') for a in clang) or not any(a.endswith('.c') for a in clang):
+    """Return `clang` with each C source replaced by its object when C++ or Objective-C++ sources are present."""
+    has_cxx_std = any(a.startswith('-std=c++') for a in clang)
+    has_cxx_src = any(a.endswith(CXX_SUFFIXES) for a in clang)
+    if not (has_cxx_std or has_cxx_src) or not any(a.endswith('.c') for a in clang):
         return clang
     flags, at = [], 0
     while at < len(clang):
@@ -37,15 +50,25 @@ def c_objects(clang: list[str], base: list[str], scratch: str, env: dict) -> lis
         if a.startswith(('-I', '-D', '-O', '-flto')):
             flags.append(a)
         at += 1
+    c_extra = ['-std=c11', '-DNDEBUG'] if has_cxx_std else []
     out = []
     for a in clang:
         if not (a.endswith('.c') and os.path.exists(a)):
             out.append(a)
             continue
         obj = os.path.join(scratch, f'{len(out)}-{Path(a).stem}.o')
-        subprocess.run([*base, '-std=c11', '-DNDEBUG', *flags, '-c', a, '-o', obj], check=True, env=env)
+        subprocess.run([*base, *c_extra, *flags, '-c', a, '-o', obj], check=True, env=env)
         out.append(obj)
     return out
+
+
+def cxx_only_flags(clang: list[str]) -> list[str]:
+    """Return -fno-rtti when compiling C++/Objective-C++ sources without an explicit -frtti override."""
+    if not any(a.endswith(CXX_SUFFIXES) for a in clang):
+        return []
+    if '-frtti' in clang or '-fno-rtti' in clang:
+        return []
+    return ['-fno-rtti']
 
 
 def main() -> None:
@@ -76,10 +99,21 @@ def main() -> None:
         clang = ['-I', str(Path(scratch, 'H')), *clang]
     # Absolute paths, as the CMake flow gave them, mapped back to the path root.
     clang = [os.path.join(here, a) if (not a.startswith('-') and os.path.exists(a)) else a for a in clang]
-    base = ['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-mcpu=cortex-a57', '-isysroot', xcode['IPHONEOS_SDK']]
+    clang = optimize_flags(clang)
+    base = [
+        'xcrun',
+        'clang',
+        '-target',
+        'arm64-apple-ios17.0',
+        '-mcpu=cortex-a57',
+        '-isysroot',
+        xcode['IPHONEOS_SDK'],
+        '-fno-math-errno',
+        '-fno-trapping-math',
+    ]
     maps = common.prefix_maps(args.path_root, args.bin_dir, 'external/+http_archive+xnu')
     clang = c_objects(clang, base + maps, scratch, env)
-    command = [*base, *clang, *maps]
+    command = [*base, *cxx_only_flags(clang), *clang, *maps]
     command += ['-o', os.path.join(here, args.out)]
     subprocess.run(command, check=True, env=env)
     if args.strip:

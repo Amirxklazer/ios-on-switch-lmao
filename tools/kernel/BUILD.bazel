@@ -50,6 +50,16 @@ py_binary(
 )
 
 py_test(
+    name = "ios_binary_test",
+    size = "small",
+    srcs = ["ios_binary_test.py"],
+    deps = [
+        ":common",
+        ":ios_binary",
+    ],
+)
+
+py_test(
     name = "libpthread_test",
     size = "small",
     srcs = ["libpthread_test.py"],

@@ -10,6 +10,7 @@
 # Inputs: m2v's translator (third_party/m2v: steelbrain/metal2vulkan 720ef1ce and our patches as commits), its crates.io
 # crates (@rust_crates, bazel/rust), Rust 1.98.0 (a pinned download), Xcode and NAK's stage compile.
 
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_static_library", "rust_test")
 load("//bazel/lint:defs.bzl", "lint_files")
@@ -21,6 +22,12 @@ load(":defs.bzl", "gpu_stage", "gpu_tree", "metal_bundle", "metal_plugin", "stac
 package(default_visibility = ["//visibility:public"])
 
 lint_files()
+
+bool_flag(
+    name = "metal_probes",
+    build_setting_default = False,
+    scope = "target",
+)
 
 GM20B_METAL = "//drivers/TegraGM20BMetal"
 

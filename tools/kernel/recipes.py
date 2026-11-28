@@ -152,7 +152,27 @@ def filtered(arguments: list[str], options: Options) -> list[str]:
     return stripped
 
 
-def recipe(tables: Path, config: str, source: str, tail: list[str], options: Options) -> tuple[str, list[str]]:
+def drop_defines(arguments: list[str], names: set[str]) -> list[str]:
+    """Return `arguments` without `-D NAME[=...]` pairs or `-DNAME[=...]` tokens naming any entry in `names`."""
+    if not names:
+        return arguments
+    out, i = [], 0
+    while i < len(arguments):
+        value = arguments[i]
+        if value == '-D' and i + 1 < len(arguments) and arguments[i + 1].partition('=')[0] in names:
+            i += 2
+            continue
+        if value.startswith('-D') and len(value) > 2 and value[2:].partition('=')[0] in names:
+            i += 1
+            continue
+        out.append(value)
+        i += 1
+    return out
+
+
+def recipe(
+    tables: Path, config: str, source: str, tail: list[str], options: Options, release_drop_defines: set[str]
+) -> tuple[str, list[str]]:
     """Return (debug directory, arguments) of a driver compiled as XNU compiles `source`."""
     component, suffix = source.split('/', 1)[0], Path(source).suffix
     recipes = load_table(tables / 'config' / f'recipes_{config.lower()}.bzl')[f'{config}_RECIPES']
@@ -161,7 +181,10 @@ def recipe(tables: Path, config: str, source: str, tail: list[str], options: Opt
         sys.exit(f"{source} is not one of {component}'s {config} objects ({tables}/{component}/objects.bzl)")
     base = recipes[f'{component}_{LANGUAGES[suffix]}']
     arguments = base.flags + objects.copts.get(source, []) + base.includes + objects.includes.get(source, []) + tail
-    out = [place(value, config, component) for value in filtered(arguments, options)]
+    kept = filtered(arguments, options)
+    if config == 'RELEASE':
+        kept = drop_defines(kept, release_drop_defines)
+    out = [place(value, config, component) for value in kept]
     return f'{MAKE_OBJ}/{config}_ARM64_BCM2837/{component}/{config}', out
 
 
@@ -216,9 +239,11 @@ def main() -> None:
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--ios-min', default='17.0', help="the XNU's iOS deployment target")
     parser.add_argument('--recipe', action='append', required=True)
+    parser.add_argument('--release-drop-define', action='append', default=[])
     args = parser.parse_args()
     tables = Path(args.tables)
     tail = driver_tail(args.xcode_env, args.ios_min)
+    release_drop_defines = set(args.release_drop_define)
     specs = []
     for spec in args.recipe:
         name, _, rest = spec.partition('=')
@@ -232,7 +257,9 @@ def main() -> None:
     stale = []
     for target in args.out:
         config, _, name = target.partition('=')
-        recipes = {n: recipe(tables, config, source, tail, options) for n, source, options in specs}
+        recipes = {
+            n: recipe(tables, config, source, tail, options, release_drop_defines) for n, source, options in specs
+        }
         text = render(recipes, args.tables, config)
         out = Path(name)
         if args.check:

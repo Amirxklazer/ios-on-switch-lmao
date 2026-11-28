@@ -3,11 +3,13 @@
 # kernel_driver's transition (kernel/rules/kernel.bzl).
 #
 #   bazel run //bazel/toolchains/kernel:update_recipes    regenerate recipes.bzl from the native XNU build's tables
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_cc//cc/toolchains:cc_toolchain.bzl", "cc_toolchain")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load(":config.bzl", "kernel_cc_toolchain_config")
+load(":toolchain_flags_test.bzl", "toolchain_flags_tests")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -18,6 +20,20 @@ lint_files(exclude = [
     "recipes_12377_release.bzl",
     "recipes_release.bzl",
 ])
+
+# Opt-in signed-integer-overflow UBSan on DEVELOPMENT kernel driver builds (off by default in debug and release).
+bool_flag(
+    name = "signed_overflow_ubsan",
+    build_setting_default = False,
+    scope = "target",
+)
+
+# Opt-in -ftrivial-auto-var-init=zero on kernel driver builds (off by default to avoid stack zeroing on hot kext paths).
+bool_flag(
+    name = "auto_var_init_zero",
+    build_setting_default = False,
+    scope = "target",
+)
 
 kernel_cc_toolchain_config(
     name = "config",
@@ -73,6 +89,8 @@ RECIPES = [
     "--recipe=bsd_c=bsd/kern/bsd_init.c:keep_warnings",
     "--recipe=mockfs_c=bsd/vfs/vfs_conf.c:keep_warnings:drop=-DMOCKFS=:drop=-UMOCKFS",
     "--recipe=freestanding_c=osfmk/arm/arm_init.c:strip_includes",
+    "--release-drop-define=IOMATCHDEBUG",
+    "--release-drop-define=IOALLOCDEBUG",
 ]
 
 RECIPE_TABLES = [
@@ -165,4 +183,10 @@ py_binary(
     data = RECIPE_TABLES_12377,
     main = "//tools/kernel:recipes.py",
     deps = ["//tools/kernel:common"],
+)
+
+toolchain_flags_tests(
+    name = "toolchain_flags_test",
+    c_source = "//kits/SwitchRefusal:SwitchRefusal.c",
+    cxx_source = "//drivers/SwitchNVRAM:SwitchNVRAM.cpp",
 )
