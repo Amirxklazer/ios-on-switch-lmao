@@ -167,6 +167,7 @@ host_test(
         "//drivers/NativeSwitchBlock:SwitchSdBus.h",
         "//drivers/NativeSwitchBlock:SwitchSdCard.h",
         "//drivers/NativeSwitchBlock:SwitchSdPipeline.h",
+        "//drivers/NativeSwitchBlock:SwitchSdWait.h",
     ],
 )
 

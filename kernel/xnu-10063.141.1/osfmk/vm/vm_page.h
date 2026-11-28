@@ -1656,6 +1656,14 @@ extern wait_result_t    vm_page_sleep(
 
 extern void vm_pressure_response(void);
 
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+extern unsigned int     switch_vm_contig64_reserve_pages(void);
+extern unsigned int     switch_vm_contig64_reclaim(unsigned int target_free);
+#define SWITCH_VM_CONTIG64_RESERVE_PAGES()      switch_vm_contig64_reserve_pages()
+#else
+#define SWITCH_VM_CONTIG64_RESERVE_PAGES()      (0u)
+#endif
+
 #if CONFIG_JETSAM
 extern void memorystatus_pages_update(unsigned int pages_avail);
 
@@ -1663,6 +1671,7 @@ extern void memorystatus_pages_update(unsigned int pages_avail);
 	memorystatus_pages_update(              \
 	        vm_page_pageable_external_count + \
 	        vm_page_free_count +            \
+	        SWITCH_VM_CONTIG64_RESERVE_PAGES() + \
 	        VM_PAGE_SECLUDED_COUNT_OVER_TARGET() + \
 	        (VM_DYNAMIC_PAGING_ENABLED() ? 0 : vm_page_purgeable_count) \
 	        ); \

@@ -183,6 +183,9 @@ def _impl(ctx):
         feature(name = "no_legacy_features", enabled = True),
         feature(name = "apple_clang_only", enabled = True),
         feature(name = "kernel_env", enabled = True, env_sets = env),
+        # Default-on guard keeping Mach-O objects for SwitchABI/late-checked targets; non-ABI kexts disable it
+        # (`-kernel_nolto`) to keep XNU's release -flto=full bitcode. Present in DEVELOPMENT as a no-op feature.
+        feature(name = "kernel_nolto", enabled = True),
     ]
 
     # Another config's recipes on the SDK's headers would compile drivers against that kernel's structure layouts.
@@ -223,12 +226,12 @@ def _impl(ctx):
         has_built_lto = any([f.startswith("BUILT_LTO") or f.startswith("-DBUILT_LTO") for f in recipe_flags + recipe_apple])
         nolto_flags = (["-fno-lto"] if has_lto else []) + (["-UBUILT_LTO"] if has_lto or has_built_lto else [])
         if nolto_flags and name not in _RELEASE_LTO_RECIPES:
-            # Objects of iokit_cxx/osfmk_c drivers stay Mach-O: SwitchABI bindings/vtable checks and late-object
-            # llvm-objcopy require Mach-O. Undefine BUILT_LTO so macros match the non-LTO objects.
+            # Objects of iokit_cxx/osfmk_c/freestanding_c drivers stay Mach-O unless the target opts into release LTO
+            # with `-kernel_nolto`: SwitchABI bindings/vtable checks and late-object llvm-objcopy require Mach-O.
             features.append(feature(
                 name = "kernel_{}_nolto".format(name),
                 enabled = True,
-                requires = [feature_set(features = ["kernel_" + name])],
+                requires = [feature_set(features = ["kernel_" + name, "kernel_nolto"])],
                 flag_sets = [flag_set(actions = actions, flag_groups = _flags(nolto_flags))],
             ))
 

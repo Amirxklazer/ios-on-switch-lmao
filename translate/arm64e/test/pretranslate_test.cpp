@@ -1027,4 +1027,28 @@ TEST(Pretranslate, TheVerifierCatchesCorruptedInlineWindows)
     EXPECT_LT(a64x_pt_verify(&em, x.out.data(), &v, x.err, sizeof(x.err)), 0);
 }
 
+TEST(Pretranslate, AStubCanSplitAcrossMixedFiveAndThreeWordHoles)
+{
+    Spec s;
+    s.code.assign((kSeg - kTextOff) / 4, kAdd);
+    s.code[0] = kLdaddal;
+    s.code[1] = kRet;
+    // One 6-word dead check (5-word hole) + one 4-word dead check (3-word hole): neither stack alone fits a 6-word
+    // LDADDAL stub, so mixed splitting across h5 and h3 is required.
+    const uint32_t check6[] = {0xDAC11230, 0xAA1003F1, 0xDAC143F1, 0xEB11021F, 0x54000040, 0xD4388E00};
+    const uint32_t check4[] = {kAutibsp, 0xCA1E07D0, 0xB6F00050, 0xD4388E20};
+    memcpy(&s.code[4], check4, sizeof(check4));
+    s.code[8] = kRet;
+    memcpy(&s.code[10], check6, sizeof(check6));
+    s.code[16] = kRet;
+    s.code.back() = kRet;
+    s.starts = {0, 4, 10};
+    Result x;
+    run(s, x);
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    EXPECT_EQ(x.verified, 1) << x.err;
+    EXPECT_EQ(x.r.tail_words, 0u);
+    EXPECT_EQ(text(x, 0) & 0xFC000000u, 0x14000000u);
+}
+
 }  // namespace

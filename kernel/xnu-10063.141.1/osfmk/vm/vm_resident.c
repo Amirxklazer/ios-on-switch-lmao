@@ -1250,6 +1250,9 @@ vm_page_bootstrap(
 #if CONFIG_SECLUDED_MEMORY
 	vm_page_wire_count -= vm_page_secluded_count;
 #endif
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	vm_page_wire_count -= switch_vm_contig64_reserve_pages();
+#endif
 	vm_page_wire_count_initial = vm_page_wire_count;
 
 	/* capture this for later use */
@@ -1894,6 +1897,32 @@ switch_contig64_split_locked(unsigned int max_blocks)
 	}
 }
 
+unsigned int
+switch_vm_contig64_reserve_pages(void)
+{
+	return os_atomic_load(&switch_contig64_blocks, relaxed) * SWITCH_CONTIG64_PAGES;
+}
+
+unsigned int
+switch_vm_contig64_reclaim(unsigned int target_free)
+{
+	if (os_atomic_load(&switch_contig64_blocks, relaxed) == 0 ||
+	    vm_page_free_count >= target_free) {
+		return 0;
+	}
+	vm_free_page_lock_spin();
+	unsigned int reclaimed = 0;
+	if (switch_contig64_blocks > 0 && vm_page_free_count < target_free) {
+		unsigned int deficit = target_free - vm_page_free_count;
+		unsigned int need = (deficit + SWITCH_CONTIG64_PAGES - 1u) / SWITCH_CONTIG64_PAGES;
+		unsigned int before = switch_contig64_blocks;
+		switch_contig64_split_locked(need);
+		reclaimed = (before - switch_contig64_blocks) * SWITCH_CONTIG64_PAGES;
+	}
+	vm_free_page_unlock();
+	return reclaimed;
+}
+
 static bool
 switch_contig64_pop_block(vm_page_t out[SWITCH_CONTIG64_PAGES])
 {
@@ -1927,15 +1956,19 @@ switch_contig64_release_unused(vm_page_t pages[SWITCH_CONTIG64_PAGES])
 		}
 	}
 	if (all_present) {
-		vm_page_t m0 = pages[0];
-		for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
-			pages[k] = VM_PAGE_NULL;
-		}
 		vm_free_page_lock_spin();
-		vm_page_queue_enter(&switch_contig64_queue, m0, vmp_pageq);
-		switch_contig64_blocks++;
+		if (vm_page_free_count > vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN &&
+		    switch_contig64_blocks < switch_contig64_target_blocks) {
+			vm_page_t m0 = pages[0];
+			for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+				pages[k] = VM_PAGE_NULL;
+			}
+			vm_page_queue_enter(&switch_contig64_queue, m0, vmp_pageq);
+			switch_contig64_blocks++;
+			vm_free_page_unlock();
+			return;
+		}
 		vm_free_page_unlock();
-		return;
 	}
 	for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
 		if (pages[k] != VM_PAGE_NULL) {
@@ -3709,9 +3742,9 @@ restart:
 	    vm_page_free_count <= vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN)) {
 		unsigned int burst = SWITCH_CONTIG64_SPLIT_BURST;
 		if (vm_page_free_count <= vm_page_free_reserved) {
-			unsigned int need = (vm_page_free_reserved - vm_page_free_count) / SWITCH_CONTIG64_PAGES + 4u;
+			unsigned int need = (vm_page_free_reserved - vm_page_free_count + SWITCH_CONTIG64_PAGES) / SWITCH_CONTIG64_PAGES;
 			if (need > burst) {
-				burst = MIN(need, 32u);
+				burst = need;
 			}
 		}
 		switch_contig64_split_locked(burst);
@@ -4414,6 +4447,14 @@ vm_page_wait(
 	event_t         wait_event = NULL;
 
 	vm_free_page_lock_spin();
+
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	if (__improbable(switch_contig64_blocks > 0 &&
+	    vm_page_free_count < vm_page_free_target)) {
+		unsigned int need = (vm_page_free_target - vm_page_free_count + SWITCH_CONTIG64_PAGES - 1u) / SWITCH_CONTIG64_PAGES;
+		switch_contig64_split_locked(need);
+	}
+#endif
 
 	if (is_privileged && vm_page_free_count) {
 		vm_free_page_unlock();
@@ -6483,9 +6524,15 @@ full_scan_again:
 	vm_free_page_lock();
 
 #if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
-	if (switch_contig64_blocks > 0 &&
-	    vm_page_free_count <= vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN) {
-		switch_contig64_split_locked(SWITCH_CONTIG64_SPLIT_BURST);
+	if (switch_contig64_blocks > 0) {
+		unsigned int want = vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN;
+		if (vm_page_free_reserved + contig_pages > want) {
+			want = vm_page_free_reserved + contig_pages;
+		}
+		if (vm_page_free_count < want) {
+			unsigned int need = (want - vm_page_free_count + SWITCH_CONTIG64_PAGES - 1u) / SWITCH_CONTIG64_PAGES;
+			switch_contig64_split_locked(need);
+		}
 	}
 #endif
 

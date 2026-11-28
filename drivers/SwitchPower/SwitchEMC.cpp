@@ -70,7 +70,8 @@ class SwitchEMC : public OSObject {
     volatile uint8_t *car = nullptr;
     uint32_t khz[SWITCH_EMC_MAX_RATES] = {};
     unsigned count = 0, cur = 0, curPublished = 0;
-    bool governing = false, refusalLogged = false, planRefusalLogged = false, thermalBoostAllowed = true;
+    bool governing = false, refusalLogged = false, planRefusalLogged = false, thermalBoostAllowed = true,
+         batteryBoostAllowed = true;
     // From SC7 entry's pause to the resume's govern: no rate change, so none of this loop's MRQs is still out when
     // SwitchSuspend later sends the BPMP its SC7 request. Shut Down's pause (switch_thermal_shutdown) sets it too, and
     // nothing clears it then.
@@ -119,8 +120,18 @@ class SwitchEMC : public OSObject {
 #endif
     unsigned activeCount() const
     {
-        return switch_emc_active_count(khz, count, thermalBoostAllowed);
+        return switch_emc_active_count(khz, count,
+                                       switch_emc_boost_allowed(thermalBoostAllowed, batteryBoostAllowed,
+                                                                __atomic_load_n(&displayOn, __ATOMIC_ACQUIRE),
+                                                                __atomic_load_n(&lpmMode, __ATOMIC_ACQUIRE)));
     }
+
+    bool hasBoostRates() const
+    {
+        return !fixed && count > 1 && khz[count - 1] > SWITCH_EMC_STOCK_MAX_KHZ + SWITCH_EMC_STOCK_MAX_KHZ / 1000u;
+    }
+
+    void applyBoostCapLocked();
 
     unsigned topRow() const
     {
@@ -158,6 +169,8 @@ class SwitchEMC : public OSObject {
     static IOReturn memoryAction(OSObject *owner, void *request, void *result, void *, void *);
     static IOReturn displayAction(OSObject *owner, void *bytes, void *result, void *, void *);
     static IOReturn thermalAction(OSObject *owner, void *millic, void *, void *, void *);
+    static IOReturn batteryBoostAction(OSObject *owner, void *allowed, void *, void *, void *);
+    static IOReturn boostCapAction(OSObject *owner, void *, void *, void *, void *);
     bool setup(char *why, size_t size);
     void startActmon();
     void stopActmon();
@@ -178,6 +191,7 @@ public:
     void tick(uint64_t now, uint64_t busy);
     void retick();
     void thermalUpdate(int socMillic);
+    void setBatteryBoostAllowed(bool allowed);
     int reserveDisplay(uint64_t bytes);
     int reserveMemory(const switch_display_memory_head &request);
 
@@ -489,6 +503,26 @@ void SwitchEMC::signalFired(OSObject *owner, IOInterruptEventSource *, int)
     }
 }
 
+void SwitchEMC::applyBoostCapLocked()
+{
+    if (!governing)
+        return;
+    const unsigned target = topRow();
+    if (cur > target)
+        moveTo(target, SWITCH_EMC_REASON_ACTMON);
+    else if (cur < target && held(mach_absolute_time()))
+        moveTo(target, SWITCH_EMC_REASON_HINT);
+    program();
+}
+
+IOReturn SwitchEMC::boostCapAction(OSObject *owner, void *, void *, void *, void *)
+{
+    auto *self = static_cast<SwitchEMC *>(owner);
+    if (!self->fixed)
+        self->applyBoostCapLocked();
+    return kIOReturnSuccess;
+}
+
 IOReturn SwitchEMC::thermalAction(OSObject *owner, void *millicArg, void *, void *, void *)
 {
     auto *self = static_cast<SwitchEMC *>(owner);
@@ -497,21 +531,31 @@ IOReturn SwitchEMC::thermalAction(OSObject *owner, void *millicArg, void *, void
     if (allow == self->thermalBoostAllowed || self->fixed)
         return kIOReturnSuccess;
     self->thermalBoostAllowed = allow;
-    if (!self->governing)
-        return kIOReturnSuccess;
-    const unsigned target = self->topRow();
-    if (!allow && self->cur > target)
-        self->moveTo(target, SWITCH_EMC_REASON_ACTMON);
-    else if (allow && self->cur < target && self->held(mach_absolute_time()))
-        self->moveTo(target, SWITCH_EMC_REASON_HINT);
-    self->program();
+    self->applyBoostCapLocked();
     return kIOReturnSuccess;
 }
 
 void SwitchEMC::thermalUpdate(int socMillic)
 {
-    if (!fixed && count > 1 && khz[count - 1] > SWITCH_EMC_STOCK_MAX_KHZ + SWITCH_EMC_STOCK_MAX_KHZ / 1000u)
+    if (hasBoostRates())
         loop->runAction(&SwitchEMC::thermalAction, this, &socMillic);
+}
+
+IOReturn SwitchEMC::batteryBoostAction(OSObject *owner, void *allowedArg, void *, void *, void *)
+{
+    auto *self = static_cast<SwitchEMC *>(owner);
+    const bool allow = *static_cast<const bool *>(allowedArg);
+    if (allow == self->batteryBoostAllowed || self->fixed)
+        return kIOReturnSuccess;
+    self->batteryBoostAllowed = allow;
+    self->applyBoostCapLocked();
+    return kIOReturnSuccess;
+}
+
+void SwitchEMC::setBatteryBoostAllowed(bool allowed)
+{
+    if (hasBoostRates())
+        loop->runAction(&SwitchEMC::batteryBoostAction, this, &allowed);
 }
 
 #include "SwitchEMCHints.h"
@@ -651,6 +695,12 @@ extern "C" void switch_emc_thermal_update(int soc_millic)
 {
     if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE))
         emc->thermalUpdate(soc_millic);
+}
+
+extern "C" void switch_emc_set_battery_boost_allowed(bool allowed)
+{
+    if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE))
+        emc->setBatteryBoostAllowed(allowed);
 }
 
 #if SWITCH_STATS_POWER

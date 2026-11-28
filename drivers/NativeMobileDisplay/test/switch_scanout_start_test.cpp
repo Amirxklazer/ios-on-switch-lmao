@@ -555,17 +555,18 @@ TEST(ScanoutStart, WindowAsMemoryPlanAtEachFirstLatch)
 {
     Display d;
     d.presentEntry(Display::kSlot0);
-    EXPECT_EQ(d.memoryPlans, 0u);
+    // startRotation() programs the UI memory plan before switching the scanout surface to block-linear.
+    EXPECT_EQ(d.memoryPlans, 1u);
     d.frameEnd(true);
-    EXPECT_EQ(d.memoryPlans, 1u);
+    EXPECT_EQ(d.memoryPlans, 2u);
     d.frameEnd(false);
     d.frameEnd(false);
-    EXPECT_EQ(d.memoryPlans, 1u);
+    EXPECT_EQ(d.memoryPlans, 2u);
     // SC7's resume (SwitchDisplayResume.h): window A latches the restored state again.
     d.rotationLatched = false;
     d.rotationRequested = d.frameEnds;
     d.frameEnd(true);
-    EXPECT_EQ(d.memoryPlans, 2u);
+    EXPECT_EQ(d.memoryPlans, 3u);
 }
 
 TEST(ScanoutStart, LatchedUnderflowAfterTheRotationIsNotedForTheFrame)

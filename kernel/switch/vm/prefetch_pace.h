@@ -177,6 +177,17 @@ static inline bool switch_pace_stop_replay(struct switch_prefetch_pace *p, uint3
     return __atomic_load_n(&p->waiting, __ATOMIC_ACQUIRE) != 0u;
 }
 
+/* Post-boot list save deferral: wait at least min_delay_s, then wait until disk/VM demand activity stays below
+ * idle_delta_max for quiet_checks consecutive polls, or until max_delay_s elapses. */
+static inline bool switch_pace_save_ready(uint32_t elapsed_s, uint32_t min_delay_s, uint32_t max_delay_s,
+                                          uint32_t quiet_streak, uint32_t quiet_needed)
+{
+    if (elapsed_s < min_delay_s) {
+        return false;
+    }
+    return quiet_streak >= quiet_needed || elapsed_s >= max_delay_s;
+}
+
 static inline bool switch_pace_stop_boot(struct switch_prefetch_pace *p, uint32_t reason, uint32_t *first_out)
 {
     uint32_t replay_expected = 0u;

@@ -72,15 +72,19 @@ void SwitchEMC::updateHoldTicks()
 
 void SwitchEMC::setDisplayPower(bool on)
 {
-    __atomic_store_n(&displayOn, on, __ATOMIC_RELEASE);
+    const bool prev = __atomic_exchange_n(&displayOn, on, __ATOMIC_RELEASE);
     updateHoldTicks();
+    if (prev != on && hasBoostRates())
+        loop->runAction(&SwitchEMC::boostCapAction, this);
 }
 
 void SwitchEMC::setPowerMode(bool lpm, bool game)
 {
-    __atomic_store_n(&lpmMode, lpm, __ATOMIC_RELEASE);
+    const bool prevLpm = __atomic_exchange_n(&lpmMode, lpm, __ATOMIC_RELEASE);
     __atomic_store_n(&gameMode, game, __ATOMIC_RELEASE);
     updateHoldTicks();
+    if (prevLpm != lpm && hasBoostRates())
+        loop->runAction(&SwitchEMC::boostCapAction, this);
 }
 
 // The CPU governor's tick (interrupts masked, one CPU at a time), ending a window with `busy` of CPU time: the loop woken

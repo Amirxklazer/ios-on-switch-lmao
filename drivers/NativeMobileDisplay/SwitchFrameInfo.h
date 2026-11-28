@@ -75,7 +75,7 @@ inline Answer supported(uint32_t index, uint32_t *count, char *key, uint32_t *fl
 
 inline uint64_t continuousTime(uint64_t absolute, uint64_t nowAbsolute, uint64_t nowContinuous)
 {
-    return absolute + (nowContinuous - nowAbsolute);
+    return nowContinuous > nowAbsolute ? absolute + (nowContinuous - nowAbsolute) : absolute;
 }
 
 // What a present hands every client through the family (frameInfo_notify passes it unchanged to sendFrameInfo); times

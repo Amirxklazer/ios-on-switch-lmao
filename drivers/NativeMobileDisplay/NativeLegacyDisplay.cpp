@@ -4798,8 +4798,8 @@ public:
     // taken as seq, on screen from shownAt (mach_absolute_time).
     void frameShown(uint64_t seq, uint64_t shownAt)
     {
-        const uint64_t nowContinuous = mach_continuous_time();
         const uint64_t nowAbsolute = mach_absolute_time();
+        const uint64_t nowContinuous = mach_continuous_time();
         const uint64_t continuous = switch_frame_info::continuousTime(shownAt, nowAbsolute, nowContinuous);
 #if SWITCH_FRAME_TIMELINE
         bool first = false;

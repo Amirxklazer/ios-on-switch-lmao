@@ -478,6 +478,16 @@ TEST(SwitchPrefetchPace, RunsWaitUntilTheirRecordedUseIsNear)
     EXPECT_EQ(switch_pace_run_due_s(255, 15), 239u);
 }
 
+TEST(SwitchPrefetchPace, SaveDelayWaitsForMinimumAndQuietWindowOrCeiling)
+{
+    EXPECT_FALSE(switch_pace_save_ready(0u, 15u, 45u, 2u, 2u));
+    EXPECT_FALSE(switch_pace_save_ready(14u, 15u, 45u, 5u, 2u));
+    EXPECT_FALSE(switch_pace_save_ready(15u, 15u, 45u, 0u, 2u));
+    EXPECT_FALSE(switch_pace_save_ready(17u, 15u, 45u, 1u, 2u));
+    EXPECT_TRUE(switch_pace_save_ready(19u, 15u, 45u, 2u, 2u));
+    EXPECT_TRUE(switch_pace_save_ready(45u, 15u, 45u, 0u, 2u));
+}
+
 // The replay waits for each run's due time before it reads it, releasing its vnode first, and a stop ends the wait. Its
 // I/O is passive, so it opens no throttle window for lower tiers.
 TEST(SwitchPrefetchSource, ReplayWaitsForEachRunsDueTime)

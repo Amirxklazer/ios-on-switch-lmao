@@ -289,9 +289,9 @@ TEST(SwitchAudioSource, HdaReturnsDmaOwnershipBeforeReusingMemoryOrResetting)
     ordered(stop, "coreWrite(stream,", "switch_mmio_wait32");
     ordered(stop, "switch_mmio_wait32", "control->state = 0;");
     const std::string commands = body("bool SwitchHDA::stopCommands()");
-    EXPECT_THAT(commands, HasSubstr("kBar + CORBCTL, kRun, 0, 1000"));
-    EXPECT_THAT(commands, HasSubstr("kBar + RIRBCTL, kRun, 0, 1000"));
-    ordered(commands, "field(RIRBCTL,", "switch_mmio_wait32");
+    EXPECT_THAT(commands, HasSubstr("waitCoreBit(CORBCTL, kRun, 0, 1000, gen)"));
+    EXPECT_THAT(commands, HasSubstr("waitCoreBit(RIRBCTL, kRun, 0, 1000, gen)"));
+    ordered(commands, "field(RIRBCTL,", "waitCoreBit(RIRBCTL, kRun, 0, 1000, gen)");
     ordered(body("bool SwitchHDA::reset()"), "if (!stop() || !stopCommands())", "coreWrite(GCTL, 0);");
     const std::string start = body("IOReturn SwitchHDA::start()");
     EXPECT_THAT(start, Not(HasSubstr("verb(")));

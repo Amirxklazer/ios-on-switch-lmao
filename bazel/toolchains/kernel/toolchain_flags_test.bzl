@@ -60,6 +60,19 @@ _bsd_c_release_lto_test = _make(
     forbidden_prefixes = ["-fsanitize", "-ftrivial-auto-var-init"],
 )
 
+_cxx_release_lto_test = _make(
+    "release",
+    expected = ["-flto=full"],
+    forbidden = ["-fno-lto", "-UBUILT_LTO", "IOMATCHDEBUG=1", "IOALLOCDEBUG=1"],
+    forbidden_prefixes = ["-fsanitize", "-ftrivial-auto-var-init"],
+)
+
+_cxx_debug_lto_optin_test = _make(
+    "debug",
+    forbidden = ["-flto=full", "-fno-lto"],
+    forbidden_prefixes = ["-fsanitize", "-ftrivial-auto-var-init"],
+)
+
 def toolchain_flags_tests(name, cxx_source, c_source):
     """Analysis test_suite verifying kernel toolchain codegen, sanitizer, and LTO flags.
 
@@ -71,6 +84,12 @@ def toolchain_flags_tests(name, cxx_source, c_source):
     cc_library(
         name = name + "_cxx",
         srcs = [cxx_source],
+        tags = ["manual"],
+    )
+    cc_library(
+        name = name + "_cxx_lto",
+        srcs = [cxx_source],
+        features = ["-kernel_nolto"],
         tags = ["manual"],
     )
     cc_library(
@@ -87,6 +106,8 @@ def toolchain_flags_tests(name, cxx_source, c_source):
         "_cxx_debug_ubsan": (_cxx_debug_ubsan_test, "_cxx"),
         "_cxx_debug_auto_var_init": (_cxx_debug_auto_var_init_test, "_cxx"),
         "_cxx_release": (_cxx_release_test, "_cxx"),
+        "_cxx_release_lto": (_cxx_release_lto_test, "_cxx_lto"),
+        "_cxx_debug_lto_optin": (_cxx_debug_lto_optin_test, "_cxx_lto"),
         "_bsd_c_release_lto": (_bsd_c_release_lto_test, "_bsd_c"),
     }
     for suffix, (test, target) in tests.items():

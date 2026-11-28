@@ -22,19 +22,23 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define SWITCH_EMC_SAMPLE_MS        4u
-#define SWITCH_EMC_TOP_SAMPLE_MS    40u /* 40 ms * 8 = 320 ms ACTMON down window at top rate */
-#define SWITCH_EMC_UP_PERCENT       60u
-#define SWITCH_EMC_DOWN_PERCENT     40u
-#define SWITCH_EMC_DOWN_SAMPLES     8u
-#define SWITCH_EMC_FRAME_HOLD_MS    400u
-#define SWITCH_EMC_HINT_HOLD_US     500000u
-#define SWITCH_EMC_MAX_RATES        16u
-#define SWITCH_EMC_STOCK_MAX_KHZ    1600000u
-#define SWITCH_EMC_UNLOCK_MAX_KHZ   2133000u
-#define SWITCH_EMC_UNLOCK_CORE_MV   725u
-#define SWITCH_EMC_THERMAL_CAP_MC   64000
-#define SWITCH_EMC_THERMAL_CLEAR_MC 60000
+#define SWITCH_EMC_SAMPLE_MS             4u
+#define SWITCH_EMC_TOP_SAMPLE_MS         40u /* 40 ms * 8 = 320 ms ACTMON down window at top rate */
+#define SWITCH_EMC_UP_PERCENT            60u
+#define SWITCH_EMC_DOWN_PERCENT          40u
+#define SWITCH_EMC_DOWN_SAMPLES          8u
+#define SWITCH_EMC_FRAME_HOLD_MS         400u
+#define SWITCH_EMC_HINT_HOLD_US          500000u
+#define SWITCH_EMC_MAX_RATES             16u
+#define SWITCH_EMC_STOCK_MAX_KHZ         1600000u
+#define SWITCH_EMC_UNLOCK_MAX_KHZ        2133000u
+#define SWITCH_EMC_UNLOCK_CORE_MV        725u
+#define SWITCH_EMC_THERMAL_CAP_MC        64000
+#define SWITCH_EMC_THERMAL_CLEAR_MC      60000
+#define SWITCH_EMC_BATTERY_CAP_PERCENT   15
+#define SWITCH_EMC_BATTERY_CLEAR_PERCENT 18
+#define SWITCH_EMC_BATTERY_CAP_MV        3550
+#define SWITCH_EMC_BATTERY_CLEAR_MV      3650
 /* The CPU time, summed over the CPUs, that makes one window of the CPU governor's tick (8 ms while anything runs) a
  * window of work: one raise's latency, hint to the top rate (674-718 us mean on 23 Nov). The EMC's own work loop and
  * the tick, which run when a hold ends, stay far below it, so they do not hold the top rate themselves. */
@@ -88,6 +92,25 @@ static inline bool switch_emc_thermal_safe(bool was_safe, int soc_millic)
         return true;
     }
     return was_safe;
+}
+
+static inline bool switch_emc_battery_boost_safe(bool was_safe, bool external, int percent, int millivolts)
+{
+    if (external) {
+        return true;
+    }
+    if (percent <= SWITCH_EMC_BATTERY_CAP_PERCENT || (millivolts > 0 && millivolts <= SWITCH_EMC_BATTERY_CAP_MV)) {
+        return false;
+    }
+    if (percent >= SWITCH_EMC_BATTERY_CLEAR_PERCENT && (millivolts <= 0 || millivolts >= SWITCH_EMC_BATTERY_CLEAR_MV)) {
+        return true;
+    }
+    return was_safe;
+}
+
+static inline bool switch_emc_boost_allowed(bool thermal_safe, bool battery_safe, bool display_on, bool lpm)
+{
+    return thermal_safe && battery_safe && display_on && !lpm;
 }
 
 static inline unsigned switch_emc_active_count(const uint32_t *khz, unsigned count, bool boost_allowed)

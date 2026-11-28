@@ -162,6 +162,7 @@ TEST(SwitchCacheHardeningSource, XnuCacheAndCoherencyBothTrees)
         const std::string start = SourceText(root + "/osfmk/arm64/start.s");
         const std::string cachesAsm = SourceText(root + "/osfmk/arm64/caches_asm.s");
         const std::string cachesC = SourceText(root + "/osfmk/arm/caches.c");
+        const std::string cpuCommonC = SourceText(root + "/osfmk/arm/cpu_common.c");
         const std::string pmapC = SourceText(root + "/osfmk/arm/pmap/pmap.c");
         const std::string iomd = SourceText(root + "/iokit/Kernel/IOMemoryDescriptor.cpp");
         const std::string iodma = SourceText(root + "/iokit/Kernel/IODMACommand.cpp");
@@ -173,8 +174,10 @@ TEST(SwitchCacheHardeningSource, XnuCacheAndCoherencyBothTrees)
         EXPECT_NE(cachesAsm.find("cbz\t\tx1, L_ipui_done"), std::string::npos);
         EXPECT_NE(cachesAsm.find("FlushPoC_DcacheRegion_nobarrier"), std::string::npos);
 
-        // Boot-time PIPT CTR_EL0 assertion in both platform_cache_init and pmap_bootstrap.
-        EXPECT_NE(cachesC.find("CTR_EL0_L1Ip_PIPT"), std::string::npos);
+        // Boot-time and secondary-core PIPT CTR_EL0 assertion runs unconditionally in cpu_machine_init and pmap_bootstrap.
+        EXPECT_EQ(cachesC.find("CTR_EL0_L1Ip_PIPT"), std::string::npos);
+        const std::string cpuInit = Between(cpuCommonC, "\ncpu_machine_init(", "\ncurrent_processor(");
+        EXPECT_NE(cpuInit.find("CTR_EL0_L1Ip_PIPT"), std::string::npos);
         EXPECT_NE(pmapC.find("CTR_EL0_L1Ip_PIPT"), std::string::npos);
 
         // dcache_incoherent_io_flush64 skips non-cacheable WIMG pages.
@@ -193,11 +196,15 @@ TEST(SwitchCacheHardeningSource, XnuCacheAndCoherencyBothTrees)
         EXPECT_EQ(writeBytes.find("cppvFsnk"), std::string::npos);
         EXPECT_NE(writeBytes.find("defined(ARM64_BOARD_CONFIG_BCM2837)"), std::string::npos);
 
-        // IODMACommand keeps cppvFsnk in segmentOp, drops it in transferSegment, and stores fCopyMD on SyncOut.
+        // IODMACommand drops cppvFsnk on kWalkSyncIn (keeps it on kWalkSyncOut), drops it in transferSegment,
+        // and stores fCopyMD on SyncOut.
         const std::string segOp = Between(iodma, "IODMACommand::segmentOp(", "IODMACommand::createCopyBuffer(");
+        const std::string syncIn = Between(segOp, "if (kWalkSyncIn & op)", "} else {");
+        const std::string syncOut = Between(segOp, "} else {", "address += chunk;");
         const std::string walkAll = Between(iodma, "IODMACommand::walkAll(", "\nIOReturn\nIODMACommand::");
         const std::string xfer = Between(iodma, "IODMACommand::transferSegment(", "IODMACommand::transfer(");
-        EXPECT_NE(segOp.find("cppvFsnk"), std::string::npos);
+        EXPECT_EQ(syncIn.find("cppvFsnk"), std::string::npos);
+        EXPECT_NE(syncOut.find("cppvFsnk"), std::string::npos);
         EXPECT_NE(walkAll.find("kIOMemoryIncoherentIOStore"), std::string::npos);
         EXPECT_EQ(xfer.find("cppvFsnk"), std::string::npos);
 
@@ -236,12 +243,18 @@ TEST(SwitchCacheHardeningSource, IcacheLoopVersionContained)
 
     EXPECT_NE(sleh27.find("#include <switch/icache_loop.h>"), std::string::npos);
     EXPECT_NE(sleh17.find("#include <switch/icache_loop.h>"), std::string::npos);
+    EXPECT_NE(sleh27.find("rt == SWITCH_ICACHE_LOOP_LINE_REG"), std::string::npos);
+    EXPECT_NE(sleh17.find("rt == SWITCH_ICACHE_LOOP_LINE_REG"), std::string::npos);
+    EXPECT_EQ(sleh27.find("rt == 9"), std::string::npos);
+    EXPECT_EQ(sleh17.find("rt == 9"), std::string::npos);
     EXPECT_EQ(sleh27.find("0xd50b7529"), std::string::npos);
     EXPECT_EQ(sleh17.find("0xd50b7529"), std::string::npos);
     EXPECT_NE(loopHdr.find("icache_loop_21H461.h"), std::string::npos);
     EXPECT_NE(loopHdr.find("icache_loop_24B119.h"), std::string::npos);
     EXPECT_NE(loop17.find("0xd50b7529"), std::string::npos);
     EXPECT_NE(loop27.find("0xd50b7529"), std::string::npos);
+    EXPECT_NE(loop27.find("0xf1000442"), std::string::npos);
+    EXPECT_NE(loop27.find("0x54ffff01"), std::string::npos);
 }
 
 TEST(SwitchCacheHardeningSource, PretranslatedLocksAndPrefetchAtomics)

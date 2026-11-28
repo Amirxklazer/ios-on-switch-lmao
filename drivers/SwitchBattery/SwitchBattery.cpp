@@ -65,6 +65,8 @@
 #include "SwitchChargePolicy.h"
 #include "SwitchBatteryPack.h"
 #include "SwitchBatteryStore.h"
+#include "../SwitchPower/SwitchEMC.h"
+#include "../SwitchPower/SwitchEMCGovernor.h"
 #include "../SwitchPower/SwitchPower.h"
 #include "../SwitchPower/SwitchSensors.h"
 #include "../SwitchSuspend/SwitchWake.h"
@@ -630,6 +632,7 @@ class SwitchBattery : public SWITCH_BATTERY_SUPER {
     bool wasExternal = false;  // power in (not ours) as of the last reading: an attach is a wake source
     int lastCentiCelsius = 0;  // the last reading's battery temperature
     unsigned lastPercent = 100, lastMilliVolts = 4000;
+    bool emcBoostAllowed = true, emcBoostPublished = false;
     bool appliedPd = false;  // PD owns the input limit or Hi-Z until its conservative budget is restored.
     bool boosting = false;   // this boot's OTG boost, as of the last reading
     bool statsDue = true;
@@ -953,6 +956,12 @@ bool SwitchBattery::refresh()
     const bool critical =
         !r.external && (r.percent <= kCriticalPercent || (r.millivolts > 0 && r.millivolts <= kCriticalMilliVolts));
     setAtCriticalLevel(critical);
+    const bool emcBoostOk = switch_emc_battery_boost_safe(emcBoostAllowed, r.external, r.percent, r.millivolts);
+    if (!emcBoostPublished || emcBoostOk != emcBoostAllowed) {
+        emcBoostAllowed = emcBoostOk;
+        emcBoostPublished = true;
+        switch_emc_set_battery_boost_allowed(emcBoostOk);
+    }
     setCurrentCapacity(r.percent);
     setMaxCapacity(100);
     setVoltage(r.millivolts);

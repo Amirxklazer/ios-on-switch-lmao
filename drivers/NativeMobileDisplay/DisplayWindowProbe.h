@@ -347,7 +347,7 @@ enum Check : uint8_t {
 
 struct Step {
     const char *name = "";
-    Window a, b;
+    Window a, b, c;
     const Extra *extra = nullptr;  // DisplayWindowProbeExtras.h
     unsigned extras = 0;
     Check check = kShown;
@@ -363,13 +363,13 @@ struct Plan {
     uint64_t bytes = 0;
 };
 
-// The plan's heaviest window B step (32-bit RGB over NV12) as the planes' bandwidth and memory admission take a layer:
-// what the run reserves for window B. False when no step shows window B.
-inline bool heaviestOverlay(const Step *steps, unsigned count, native_planes::Image &image)
+// The plan's heaviest window B or C step (32-bit RGB over NV12) as the planes' bandwidth and memory admission take a
+// layer: what the run reserves for that overlay window. False when no step shows that window.
+inline bool heaviestOverlay(const Step *steps, unsigned count, native_planes::Image &image, bool windowC = false)
 {
     bool found = false;
     for (unsigned i = 0; i < count; ++i) {
-        const Window &w = steps[i].b;
+        const Window &w = windowC ? steps[i].c : steps[i].b;
         const bool yuv = w.depth == native_planes::kDepthYCbCr420SP;
         if (!w.on() || (found && (yuv || !image.yuv)))
             continue;
@@ -400,12 +400,13 @@ inline unsigned addSurface(Plan &p, Surface s)
 }
 
 inline void addStep(Plan &p, const char *name, const Window &a, const Window &b, Check check = kShown,
-                    unsigned against = 0)
+                    unsigned against = 0, const Window &c = Window())
 {
     Step &s = p.step[p.steps++];
     s.name = name;
     s.a = a;
     s.b = b;
+    s.c = c;
     s.check = check;
     s.against = static_cast<uint8_t>(against);
 }
@@ -476,14 +477,16 @@ inline Plan columnScanBgraPlan()
     addStep(p, "turned_v", off, rowWindow(turnedV));
     addStep(p, "scan_v", off, columnWindowBgra(land, false, true), kEqual, 3);
     addStep(p, "scan_b_pixel", off, pixelStart, kReport, 0);
+    addStep(p, "scan_c", off, off, kEqual, 0, columnWindowBgra(land, true));
+    addStep(p, "scan_c_v", off, off, kEqual, 3, columnWindowBgra(land, false, true));
     return p;
 }
 
-// V7: the column-scan words V6 leaves, and a pitch-linear flip, on window B. Transform 6 (SCAN_COLUMN alone) and 5
-// (SCAN_COLUMN | H | V) are checked against the picture turned in memory. Word 6's picture, row-scanned from its last
-// byte and row (H and V, the directions of words 1 to 3 on a pitch surface), must equal word 5's. A start one whole
-// pixel in must differ from a start at the last pixel, so the window takes ADDR_H_OFFSET at all; both cross one column
-// fewer, so neither reads outside the surface.
+// V7: the column-scan words V6 leaves, and a pitch-linear flip, on windows B and C. Transform 6 (SCAN_COLUMN alone)
+// and 5 (SCAN_COLUMN | H | V) are checked against the picture turned in memory. Word 6's picture, row-scanned from its
+// last byte and row (H and V, the directions of words 1 to 3 on a pitch surface), must equal word 5's. A start one
+// whole pixel in must differ from a start at the last pixel, so the window takes ADDR_H_OFFSET at all; both cross one
+// column fewer, so neither reads outside the surface.
 inline Plan columnScanWordsPlan()
 {
     Plan p;
@@ -510,11 +513,12 @@ inline Plan columnScanWordsPlan()
     addStep(p, "flip_hv", off, flip, kEqual, 2);
     addStep(p, "last_in", off, lastIn);
     addStep(p, "pixel_in", off, pixelIn, kDiffer, 5);
+    addStep(p, "scan_c_hv", off, off, kEqual, 2, columnWindowBgra(land, true, true));
     return p;
 }
 
-// V8: words 1 and 2 alone, the flips window B takes at 1:1 without SCAN_COLUMN, on a pitch-linear surface and in the
-// GPU's 16-GOB blocks. Row-scanned, word 6's picture mirrored across is word 4's, and mirrored down is word 7's, so
+// V8: words 1 and 2 alone, the flips windows B and C take at 1:1 without SCAN_COLUMN, on a pitch-linear surface and in
+// the GPU's 16-GOB blocks. Row-scanned, word 6's picture mirrored across is word 4's, and mirrored down is word 7's, so
 // V6's references judge them; word 3 in blocks is checked against word 5's picture.
 inline Plan flipWordsPlan()
 {
@@ -534,7 +538,7 @@ inline Plan flipWordsPlan()
     addStep(p, "turned_b", off, rowWindow(down));
     addStep(p, "flip_v", off, flipWindow(plain, false, true), kEqual, 2);
     addStep(p, "flip_h_blocks", off, flipWindow(blocks, true, false), kEqual, 0);
-    addStep(p, "flip_v_blocks", off, flipWindow(blocks, false, true), kEqual, 2);
+    addStep(p, "flip_c_v_blocks", off, off, kEqual, 2, flipWindow(blocks, false, true));
     addStep(p, "turned_hv", off, rowWindow(half));
     addStep(p, "flip_hv_blocks", off, flipWindow(blocks, true, true), kEqual, 6);
     return p;

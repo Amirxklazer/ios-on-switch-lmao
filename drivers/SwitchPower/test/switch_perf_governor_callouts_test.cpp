@@ -243,8 +243,12 @@ unsigned int ml_get_cpu_count(void)
     return 4;
 }
 
+std::atomic<unsigned> gBootIoComplete{0};
+
 void switch_boot_io_complete(void)
-{}
+{
+    gBootIoComplete.fetch_add(1, std::memory_order_relaxed);
+}
 
 void tegra_dfll_cpu_status(unsigned long *target_hz, unsigned long *measured_hz, unsigned int *vdd_mv)
 {
@@ -551,6 +555,7 @@ TEST(SwitchPerfBootWindow, TheFallbackWakesTheOwnerWhenTheClockStays)
         REQUIRE(own() == kTop);
         REQUIRE(!switch_perf_boot_done());
         gEmcHint = 0;
+        gBootIoComplete = 0;
         gNow = uint64_t{switchperf::kBootFallbackSeconds} * 1000 * kMs + 8 * kMs;
         const unsigned signals = gSignals.load();
         tick(gNow);
@@ -558,6 +563,7 @@ TEST(SwitchPerfBootWindow, TheFallbackWakesTheOwnerWhenTheClockStays)
         EXPECT_EQ(own(), kTop);
         EXPECT_TRUE(switch_perf_boot_done());
         EXPECT_EQ(gEmcHint.load(), unsigned{SWITCH_PERF_HINT_BOOT_DONE});
+        EXPECT_GT(gBootIoComplete.load(), 0u);
         switchperf::stop();
     });
 }

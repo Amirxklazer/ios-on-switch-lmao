@@ -114,4 +114,16 @@ TEST(XnuA64xTrapsSource, EveryHandledTrapIsNoted)
     EXPECT_EQ(returns, 5u);
 }
 
+TEST(XnuA64xTrapsSource, TextMappingIsBoundedByExecVmsize)
+{
+    const std::string xnu = switch_ios::test::SourceText("../switch/translate/a64x_xnu.c");
+    EXPECT_THAT(xnu, HasSubstr("lay->exec_vmsize = sg->vmsize;"));
+    EXPECT_THAT(switch_ios::test::Body(xnu, "static int a64x_map_translation("),
+                HasSubstr("MIN(lay->exec_filesize, lay->exec_vmsize)"));
+    EXPECT_THAT(switch_ios::test::Body(xnu, "static int a64x_map_image("),
+                HasSubstr("vm_map_round_page(lay->exec_vmsize, vm_map_page_mask(map))"));
+    EXPECT_THAT(switch_ios::test::Body(xnu, "int a64x_mmap_exec("),
+                HasSubstr("MIN(lay->exec_filesize, lay->exec_vmsize) > size"));
+}
+
 }  // namespace

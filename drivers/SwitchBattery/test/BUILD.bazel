@@ -61,6 +61,8 @@ host_library(
         "//drivers/SwitchBattery:SwitchBatteryPack.h",
         "//drivers/SwitchBattery:SwitchBatteryStore.h",
         "//drivers/SwitchBattery:SwitchChargePolicy.h",
+        "//drivers/SwitchPower:SwitchEMC.h",
+        "//drivers/SwitchPower:SwitchEMCGovernor.h",
         "//drivers/SwitchPower:SwitchPower.h",
         "//drivers/SwitchPower:SwitchPowerBudget.h",
         "//drivers/SwitchPower:SwitchSensorModels.h",

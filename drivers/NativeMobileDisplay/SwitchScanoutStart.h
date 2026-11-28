@@ -40,6 +40,7 @@ void startRotation(int target = kNoBuffer)
         panic("SwitchDisplay: the first frame has no scanout surface (front %d pending %d replaced %d)", ring.front,
               ring.pending, ring.superseded);
     checkPitchWindow();
+    applyUiMemoryPlan();
     uint32_t kind = 0, stride = 0, hOffset = 0;
     layoutOf(target, kind, stride, hOffset);
     // Latch window A at the frame boundary: a layout change taken mid-frame would tear across the whole picture.

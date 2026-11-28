@@ -19,7 +19,8 @@
 #include <sys/vnode.h>
 #include <uuid/uuid.h>
 
-#define SWITCH_PREFETCH_SAVE_DELAY_S 10u
+#define SWITCH_PREFETCH_SAVE_DELAY_S     10u
+#define SWITCH_PREFETCH_SAVE_MAX_DELAY_S 60u
 
 extern uuid_string_t bootsessionuuid_string;
 extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
@@ -190,8 +191,9 @@ void switch_prefetch_save_next(struct switch_record_entry **log_p, size_t log_by
     if (entries == 0u) {
         return;
     }
-    /* Let SpringBoard finish its post-Boot-Complete settle before running vnode_iterate and writing the list. */
-    if (!switch_vm_prefetch_wait_save_delay(SWITCH_PREFETCH_SAVE_DELAY_S) || get_system_inshutdown()) {
+    /* Let SpringBoard and post-unlock settle finish before running vnode_iterate and writing the list. */
+    if (!switch_vm_prefetch_wait_save_delay(SWITCH_PREFETCH_SAVE_DELAY_S, SWITCH_PREFETCH_SAVE_MAX_DELAY_S) ||
+        get_system_inshutdown()) {
         return;
     }
 #if DEVELOPMENT || DEBUG

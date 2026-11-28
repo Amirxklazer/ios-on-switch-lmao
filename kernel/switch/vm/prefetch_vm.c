@@ -4,6 +4,7 @@
 #include "prefetch_pace.h"
 
 #include <kern/clock.h>
+#include <kern/host_statistics.h>
 #include <kern/sched.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -219,24 +220,49 @@ bool switch_vm_prefetch_wait_until(uint64_t deadline_abs)
     }
 }
 
-bool switch_vm_prefetch_wait_save_delay(uint32_t delay_s)
+bool switch_vm_prefetch_wait_save_delay(uint32_t min_delay_s, uint32_t max_delay_s)
 {
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(delay_s, NSEC_PER_SEC, &deadline);
+    uint64_t min_deadline = 0;
+    clock_interval_to_deadline(min_delay_s, NSEC_PER_SEC, &min_deadline);
     for (;;) {
         if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
             return false;
         }
-        if (mach_absolute_time() >= deadline) {
-            return true;
+        if (mach_absolute_time() >= min_deadline) {
+            break;
         }
-        assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, deadline);
+        assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, min_deadline);
         if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
             clear_wait(current_thread(), THREAD_AWAKENED);
             return false;
         }
         thread_block(THREAD_CONTINUE_NULL);
     }
+    if (max_delay_s <= min_delay_s) {
+        return __atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) == 0u;
+    }
+    uint32_t elapsed_s = min_delay_s;
+    uint32_t quiet_streak = 0u;
+    uint64_t prev_grabs = counter_load(&vm_page_grab_count);
+    while (!switch_pace_save_ready(elapsed_s, min_delay_s, max_delay_s, quiet_streak, 2u)) {
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
+        uint64_t poll_deadline = 0;
+        clock_interval_to_deadline(2u, NSEC_PER_SEC, &poll_deadline);
+        assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, poll_deadline);
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return false;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+        elapsed_s += 2u;
+        const uint64_t now_grabs = counter_load(&vm_page_grab_count);
+        const uint64_t delta = now_grabs >= prev_grabs ? now_grabs - prev_grabs : 0u;
+        prev_grabs = now_grabs;
+        quiet_streak = delta <= 256u ? quiet_streak + 1u : 0u;
+    }
+    return __atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) == 0u;
 }
 
 uint32_t switch_vm_prefetch_wait_stop(void)

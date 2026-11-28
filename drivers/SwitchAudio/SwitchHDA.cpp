@@ -442,12 +442,12 @@ bool SwitchHDA::stopCommands()
 {
     if (!powered)
         return true;
+    const uint32_t gen = stateGen;
     coreWrite(INTCTL, 0);
     field(CORBCTL, 0xff, 0);
     field(RIRBCTL, 0xff, 0);
     // Command engines have no stop interrupt; both RUN bits must read zero before CRST (Intel 3.3.7).
-    if (!switch_mmio_wait32(registers, kBar + CORBCTL, kRun, 0, 1000) ||
-        !switch_mmio_wait32(registers, kBar + RIRBCTL, kRun, 0, 1000)) {
+    if (!waitCoreBit(CORBCTL, kRun, 0, 1000, gen) || !waitCoreBit(RIRBCTL, kRun, 0, 1000, gen)) {
         IOLog("SwitchAudio: HDA command DMA did not stop\n");
         return false;
     }

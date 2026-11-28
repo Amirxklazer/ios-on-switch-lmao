@@ -282,7 +282,7 @@ struct a64x_cand {
 };
 
 struct a64x_layout {
-    uint64_t exec_fileoff, exec_filesize, exec_vmaddr;
+    uint64_t exec_fileoff, exec_filesize, exec_vmsize, exec_vmaddr;
     uint64_t vm_end;
     uint32_t nsect, ncand;
     bool marked;                               /* has the __TEXT,__a64x_target section: built for this core */
@@ -360,6 +360,7 @@ static int a64x_parse(const void *lcmds, size_t size, off_t slice_off, struct a6
                     return EBADMACHO;
                 }
                 lay->exec_filesize = sg->filesize;
+                lay->exec_vmsize = sg->vmsize;
                 lay->exec_vmaddr = sg->vmaddr;
                 const struct section_64 *sc = (const void *)(sg + 1);
                 for (uint32_t s = 0; s < sg->nsects; s++) {
@@ -789,7 +790,7 @@ __attribute__((noinline)) static bool a64x_build_cache_key(vnode_t vp, off_t sli
     key->map_flags = map_flags;
     key->slice_off = (int64_t)slice_off;
     key->text_off = lay->exec_fileoff;
-    key->text_size = lay->exec_filesize;
+    key->text_size = MIN(lay->exec_filesize, lay->exec_vmsize);
     key->stub_delta = stub_delta;
     key->file_size = va.va_data_size;
     key->mtime_sec = va.va_modify_time.tv_sec;
@@ -849,13 +850,19 @@ static int a64x_map_translation(vm_map_t map, struct vnode *vp, off_t slice_off,
     if (copy == NULLVP) {
         return ENOENT;
     }
+    const uint64_t exec_bytes = MIN(lay->exec_filesize, lay->exec_vmsize);
+    const vm_map_size_t map_size = MIN(vm_map_round_page(exec_bytes, vm_map_page_mask(map)),
+                                       vm_map_round_page(lay->exec_vmsize, vm_map_page_mask(map)));
+    if (map_size == 0) {
+        vnode_put(copy);
+        return 0;
+    }
     vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
     vmk_flags.vmkf_no_copy_on_read = 1;
     vm_map_offset_t va = exec_va;
     kern_return_t kr = vm_map_enter_mem_object_control(
-        map, &va, vm_map_round_page(lay->exec_filesize, vm_map_page_mask(map)), 0, vmk_flags,
-        ubc_getobject(copy, UBC_FLAGS_NONE), lay->exec_fileoff, TRUE, VM_PROT_READ | VM_PROT_EXECUTE,
-        VM_PROT_READ | VM_PROT_EXECUTE, VM_INHERIT_DEFAULT);
+        map, &va, map_size, 0, vmk_flags, ubc_getobject(copy, UBC_FLAGS_NONE), lay->exec_fileoff, TRUE,
+        VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE, VM_INHERIT_DEFAULT);
     vnode_put(copy);
     if (kr != KERN_SUCCESS) {
         printf("a64x: %s: the translation's text not mapped (kr %d)\n", vp->v_name ? vp->v_name : "?", kr);
@@ -907,13 +914,14 @@ static int a64x_map_image(vm_map_t map, struct vnode *vp, off_t slice_off, const
         if (!im) {
             return ENOMEM;
         }
+        const uint64_t exec_bytes = MIN(lay->exec_filesize, lay->exec_vmsize);
         im->map_flags = map_flags;
         im->refs = 1;
         im->text_off = lay->exec_fileoff;
-        im->text_size = lay->exec_filesize;
+        im->text_size = exec_bytes;
         im->stub_off = im->text_off & ~(uint64_t)PAGE_MASK;
         im->stub_delta = stub_delta;
-        im->npages = (uint32_t)((lay->exec_filesize + A64X_PAGE - 1) / A64X_PAGE);
+        im->npages = (uint32_t)((exec_bytes + A64X_PAGE - 1) / A64X_PAGE);
         im->cursor = kalloc_data((size_t)(im->npages + 1) * sizeof(uint32_t), Z_WAITOK | Z_ZERO);
         if (!im->cursor) {
             a64x_image_release(im);
@@ -961,7 +969,12 @@ static int a64x_map_image(vm_map_t map, struct vnode *vp, off_t slice_off, const
     }
 
     int error = 0;
-    vm_map_size_t text_map_size = vm_map_round_page(im->text_size, vm_map_page_mask(map));
+    vm_map_size_t text_map_size = MIN(vm_map_round_page(im->text_size, vm_map_page_mask(map)),
+                                      vm_map_round_page(lay->exec_vmsize, vm_map_page_mask(map)));
+    if (text_map_size == 0) {
+        a64x_image_release(im);
+        return 0;
+    }
     vm_map_offset_t text_end = 0;
     if (os_add_overflow(exec_va, text_map_size, &text_end)) {
         a64x_image_release(im);
@@ -1099,7 +1112,7 @@ int a64x_mmap_exec(vm_map_t map, struct vnode *vp, off_t file_pos, vm_map_offset
     if (!error) {
         error = a64x_parse(buf, lsize, file_pos, lay);
     }
-    if (!error && (lay->exec_fileoff != (uint64_t)file_pos || lay->exec_filesize > size)) {
+    if (!error && (lay->exec_fileoff != (uint64_t)file_pos || MIN(lay->exec_filesize, lay->exec_vmsize) > size)) {
         error = ENOTSUP; /* only a mapping of the whole __TEXT from its start is translated */
     }
     if (!error) {

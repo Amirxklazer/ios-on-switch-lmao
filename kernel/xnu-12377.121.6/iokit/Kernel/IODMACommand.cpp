@@ -602,7 +602,7 @@ IODMACommand::segmentOp(
 
 					if (kWalkSyncIn & op) { // cppvNoModSnk
 						copypv(remapAddr, cpuAddr, (unsigned int) chunk,
-						    cppvPsnk | cppvFsnk | cppvPsrc | cppvNoRefSrc );
+						    cppvPsnk | cppvPsrc | cppvNoRefSrc );
 					} else {
 						copypv(cpuAddr, remapAddr, (unsigned int) chunk,
 						    cppvPsnk | cppvFsnk | cppvPsrc | cppvNoRefSrc );

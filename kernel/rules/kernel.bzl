@@ -43,6 +43,24 @@ _C_RECIPES = ["osfmk_c", "bsd_c", "mockfs_c", "freestanding_c"]
 # Vendored code below a driver's directory: its own cc_library, which clang-tidy skips.
 FOREIGN_DIRS = ["linux/", "nouveau/"]
 
+# Libraries whose .o files are parsed as Mach-O by switch_abi_bindings (must stay non-LTO).
+_ABI_BINDINGS_LIBS = {
+    "NativeAES_cc": True,
+    "NativeLegacyDisplay_cc": True,
+    "NativeSwitchBlock_cc": True,
+    "NativeSwitchWatchdog_cc": True,
+    "ShengPlatformPower_cc": True,
+    "SwitchAccelStub_cc": True,
+    "SwitchBrightness_cc": True,
+    "SwitchDisplayPort_cc": True,
+    "SwitchJoyCon_cc": True,
+    "SwitchTouch_cc": True,
+    "SwitchUSB_cc": True,
+    "SwitchWLAN_cc": True,
+    "TegraGM20B_cc": True,
+    "TegraVIC_cc": True,
+}
+
 # Generated headers a driver's flags name ({build}/<dir>) -> the target in the tree package that brings them.
 GENERATED_HEADERS = {
     "storage-abi": "//{}:gen_storage_abi".format(KERNEL_PACKAGE),
@@ -193,6 +211,7 @@ def kernel_driver(
         prelink = [],
         prelink_cuts = [],
         prelink_deferred = [],
+        release_lto = None,
         xnu = None,  # @unused: the kernel SDK replaced the XNU build as a compile input
         visibility = None,
         tags = []):
@@ -266,6 +285,8 @@ def kernel_driver(
         groups[key].append(src)
         parts.append(order.index(key))
 
+    late_basenames = {b: True for b in late}
+    check_basenames = {spec.split(" ")[1]: True for spec in abi_checks.values()}
     cc_deps = []
     for key in order:
         group = groups[key]
@@ -293,13 +314,21 @@ def kernel_driver(
             lib = name + ("_foreign_cc" if key == "foreign" else ("_cc" if key == "own" else "_" + key.rpartition(".")[0] + "_cc"))
             flags = cxx_flags + c_copts + extra
             stats_opts = _stats_selects()
+            group_basenames = [_src_path(s)[1] for s in group]
+            needs_macho = (
+                lib in _ABI_BINDINGS_LIBS or
+                any([b in late_basenames for b in group_basenames]) or
+                any([b in check_basenames for b in group_basenames])
+            )
+            use_lto = (not needs_macho and (key == "foreign" or not abi)) if release_lto == None else bool(release_lto)
+            lib_features = features + (["-kernel_nolto"] if use_lto else [])
             cc_library(
                 name = lib,
                 srcs = group,
                 hdrs = hdrs,
                 cxxopts = _expand(cxx_flags + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + select(_RECORDER_FLAGS) + stats_opts,
                 conlyopts = _expand(c_copts + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + select(_RECORDER_FLAGS) + stats_opts,
-                features = features,
+                features = lib_features,
                 deps = header_deps + _generated(flags),
                 toolchains = [KERNEL_SDK],
                 target_compatible_with = _KERNEL_ONLY,

@@ -29,6 +29,7 @@ void switch_emc_resume(void);
 void switch_emc_display_power(bool on);
 void switch_emc_power_mode(bool lpm, bool game_mode);
 void switch_emc_thermal_update(int soc_millic);
+void switch_emc_set_battery_boost_allowed(bool allowed);
 
 // Thread context. Raise before arming a larger scanout; lower only after the old scanout retires.
 int switch_emc_display_reserve(uint64_t bytes_per_second);

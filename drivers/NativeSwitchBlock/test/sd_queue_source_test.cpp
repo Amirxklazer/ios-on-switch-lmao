@@ -118,7 +118,7 @@ TEST(SdQueueSource, ReplayReadsAreKnownByTheKernelsReplayThread)
               Index(io, "switchSdClassOf("));
     EXPECT_THAT(io, HasSubstr("switchSdClassOf(static_cast<uint8_t>(priority >> 6), replay)"));
     EXPECT_LT(Index(io, "switchSdClassOf("), Index(io, "owner->submit(spec)"));
-    EXPECT_TRUE(Search(io, R"(shared,\s*replay,\s*\*completion,)"));
+    EXPECT_TRUE(Search(io, R"(shared,\s*replay,\s*fua,\s*\*completion,)"));
     const std::string pick = body("Request *NativeSwitchBlock::pickLocked(");
     EXPECT_LT(Index(pick, "switchSdAgeReplay(head, pickNs, queuedReads, queuedReplay);"), Index(pick, "switchSdPick("));
     EXPECT_THAT(driver(), Not(HasSubstr("gPrefetchThread")));

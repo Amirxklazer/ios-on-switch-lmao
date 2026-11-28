@@ -370,6 +370,9 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
         const std::string pmapC = SourceText(root + "/osfmk/arm/pmap/pmap.c");
         const std::string pmapH = SourceText(root + "/osfmk/vm/pmap.h");
         const std::string vmRes = SourceText(root + "/osfmk/vm/vm_resident.c");
+        const std::string vmPageH = SourceText(root + "/osfmk/vm/vm_page.h");
+        const std::string vmPageout = SourceText(root + "/osfmk/vm/vm_pageout.c");
+        const std::string hostC = SourceText(root + "/osfmk/kern/host.c");
         const std::string vmFault = SourceText(root + "/osfmk/vm/vm_fault.c");
         const std::string vmSr = SourceText(root + "/osfmk/vm/vm_shared_region.c");
         const std::string iomd = SourceText(root + "/iokit/Kernel/IOMemoryDescriptor.cpp");
@@ -399,6 +402,15 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
         EXPECT_NE(vmRes.find("switch_contig64_queue"), std::string::npos);
         EXPECT_NE(vmRes.find("switch_vm_contig64_ctx_enter("), std::string::npos);
         EXPECT_NE(vmRes.find("switch_vm_contig64_ctx_leave("), std::string::npos);
+        EXPECT_NE(vmRes.find("vm_page_wire_count -= switch_vm_contig64_reserve_pages();"), std::string::npos);
+        EXPECT_NE(vmRes.find("switch_vm_contig64_reserve_pages(void)"), std::string::npos);
+        EXPECT_NE(vmRes.find("switch_vm_contig64_reclaim(unsigned int target_free)"), std::string::npos);
+        EXPECT_NE(vmPageH.find("SWITCH_VM_CONTIG64_RESERVE_PAGES()"), std::string::npos);
+        EXPECT_NE(vmPageout.find("switch_vm_contig64_reclaim("), std::string::npos);
+        EXPECT_NE(hostC.find("SWITCH_VM_CONTIG64_RESERVE_PAGES()"), std::string::npos);
+        const std::string availHeader =
+            root.find("12377") != std::string::npos ? vmPageH : SourceText(root + "/osfmk/vm/vm_compressor.h");
+        EXPECT_NE(availHeader.find("vm_page_free_count + SWITCH_VM_CONTIG64_RESERVE_PAGES()"), std::string::npos);
         EXPECT_NE(vmFault.find("vo_contig_eligible"), std::string::npos);
         EXPECT_NE(vmFault.find("switch_vm_contig64_ctx_enter("), std::string::npos);
         EXPECT_NE(vmSr.find("switch_sr_mark_contig_object("), std::string::npos);

@@ -84,6 +84,17 @@ int SwitchEMC::applyMemoryLocked(const switch_display_memory_head &request)
     if (request.head > 1)
         error = -22;
     if (!error && !memoryState.same(request)) {
+        if (!fixed && !governing && !memoryState.owned[0] && !memoryState.owned[1]) {
+            unsigned liveKhz = 0;
+            if (!tegra_bpmp_emc_get(&liveKhz)) {
+                const unsigned liveRow = reconcileRate(liveKhz);
+                if (liveRow < count && liveRow != cur) {
+                    cur = liveRow;
+                    __atomic_store_n(&curPublished, cur, __ATOMIC_RELEASE);
+                    programGpuMc(khz[cur]);
+                }
+            }
+        }
         const auto old = memoryState;
         auto next = old;
         next.heads[request.head] = request;

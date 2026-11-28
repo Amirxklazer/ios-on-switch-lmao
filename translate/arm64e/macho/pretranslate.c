@@ -348,6 +348,36 @@ static int pieces(const struct pt *p, uint32_t n, bool big, uint64_t *addr, uint
     return k == n ? used : 0;
 }
 
+static bool pieces_mixed(const struct pt *p, uint32_t n, uint64_t *addr, uint64_t *links, int *nlinks, size_t *used5,
+                         size_t *used3)
+{
+    size_t u5 = 0, u3 = 0;
+    uint32_t k = 0;
+    *nlinks = 0;
+    while (k < n) {
+        uint64_t off = 0;
+        uint32_t size = 0;
+        if (u5 < p->n5 && (u3 == p->n3 || p->h5[p->n5 - 1 - u5].off >= p->h3[p->n3 - 1 - u3].off)) {
+            off = p->h5[p->n5 - 1 - u5++].off;
+            size = 5;
+        } else if (u3 < p->n3) {
+            off = p->h3[p->n3 - 1 - u3++].off;
+            size = 3;
+        } else {
+            return false;
+        }
+        uint32_t room = n - k <= size ? n - k : size - 1;
+        for (uint32_t j = 0; j < room; j++)
+            addr[k + j] = off + 4ull * j;
+        k += room;
+        if (k < n)
+            links[(*nlinks)++] = off + 4ull * room;
+    }
+    *used5 = u5;
+    *used3 = u3;
+    return true;
+}
+
 /* st[0..n), laid out for `laid`, split over holes; returns where it starts and the words it took, or 0 */
 static uint64_t place_split(struct pt *p, const uint32_t *st, int n, uint64_t laid, uint64_t *words)
 {
@@ -363,6 +393,21 @@ static uint64_t place_split(struct pt *p, const uint32_t *st, int n, uint64_t la
         *(big ? &p->n5 : &p->n3) -= (size_t)used;
         *words = (uint64_t)np;
         return addr[0];
+    }
+    if (p->n5 && p->n3) {
+        int nlinks;
+        size_t u5 = 0, u3 = 0;
+        if (pieces_mixed(p, (uint32_t)n, addr, links, &nlinks, &u5, &u3)) {
+            int np = a64x_stub_split(st, n, laid, addr, links, nlinks, placed);
+            if (np >= 0) {
+                for (int i = 0; i < np; i++)
+                    wr32(p->out + placed[i].at, placed[i].word);
+                p->n5 -= u5;
+                p->n3 -= u3;
+                *words = (uint64_t)np;
+                return addr[0];
+            }
+        }
     }
     return 0;
 }

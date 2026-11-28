@@ -143,6 +143,24 @@ TEST(SwitchEmcGovernor, MarikoUnlockRequiresChipDramVoltageAndThermalSafety)
     EXPECT_FALSE(switch_emc_thermal_safe(true, SWITCH_EMC_THERMAL_CAP_MC));
     EXPECT_FALSE(switch_emc_thermal_safe(false, SWITCH_EMC_THERMAL_CAP_MC - 1000));
     EXPECT_TRUE(switch_emc_thermal_safe(false, SWITCH_EMC_THERMAL_CLEAR_MC));
+
+    EXPECT_FALSE(switch_emc_battery_boost_safe(true, false, 15, 3800));
+    EXPECT_FALSE(switch_emc_battery_boost_safe(true, false, 50, 3550));
+    EXPECT_FALSE(switch_emc_battery_boost_safe(false, false, 17, 3700));
+    EXPECT_FALSE(switch_emc_battery_boost_safe(false, false, 50, 3600));
+    EXPECT_TRUE(switch_emc_battery_boost_safe(false, false, 18, 3650));
+    EXPECT_TRUE(switch_emc_battery_boost_safe(false, true, 5, 3400));
+
+    EXPECT_TRUE(switch_emc_boost_allowed(true, true, true, false));
+    EXPECT_FALSE(switch_emc_boost_allowed(false, true, true, false));
+    EXPECT_FALSE(switch_emc_boost_allowed(true, false, true, false));
+    EXPECT_FALSE(switch_emc_boost_allowed(true, true, false, false));
+    EXPECT_FALSE(switch_emc_boost_allowed(true, true, true, true));
+    EXPECT_EQ(rates[switch_emc_active_count(rates, n, switch_emc_boost_allowed(true, false, true, false)) - 1],
+              1600000u);
+    EXPECT_EQ(rates[switch_emc_active_count(rates, n, switch_emc_boost_allowed(true, true, false, false)) - 1],
+              1600000u);
+    EXPECT_EQ(rates[switch_emc_active_count(rates, n, switch_emc_boost_allowed(true, true, true, true)) - 1], 1600000u);
 }
 
 }  // namespace

@@ -15,6 +15,15 @@
 #include <string>
 #include <vector>
 
+inline bool gEmcBatteryBoostAllowed = true;
+inline unsigned gEmcBatteryBoostCalls = 0;
+
+extern "C" inline void switch_emc_set_battery_boost_allowed(bool allowed)
+{
+    gEmcBatteryBoostAllowed = allowed;
+    ++gEmcBatteryBoostCalls;
+}
+
 #define LIBKERN_RETURNS_NOT_RETAINED
 
 using IOReturn = int;

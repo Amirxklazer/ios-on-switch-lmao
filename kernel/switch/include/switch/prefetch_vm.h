@@ -95,8 +95,9 @@ extern bool switch_vm_prefetch_can_issue_now(void);
 extern bool switch_vm_prefetch_wait_can_issue(void);
 /* Blocks the replay thread until deadline_abs (mach time); false when replay stopped first. */
 extern bool switch_vm_prefetch_wait_until(uint64_t deadline_abs);
-/* Delays list save past Boot Complete; returns false immediately if shutdown is requested. */
-extern bool switch_vm_prefetch_wait_save_delay(uint32_t delay_s);
+/* Delays list save past Boot Complete and until post-unlock page-in/frame I/O goes idle (bounded by max_delay_s);
+ * returns false immediately if shutdown is requested. */
+extern bool switch_vm_prefetch_wait_save_delay(uint32_t min_delay_s, uint32_t max_delay_s);
 extern uint32_t switch_vm_prefetch_wait_stop(void);
 extern uint32_t switch_vm_prefetch_stop(uint32_t reason);
 extern uint32_t switch_vm_prefetch_replay_stop_reason(void);

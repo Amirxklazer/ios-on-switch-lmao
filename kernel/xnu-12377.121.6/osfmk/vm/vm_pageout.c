@@ -3559,6 +3559,9 @@ vm_pageout_scan(void)
 
 	/* Ask the pmap layer to return any pages it no longer needs. */
 	pmap_release_pages_fast();
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	(void)switch_vm_contig64_reclaim(vm_page_free_target + 1024u);
+#endif
 
 	vm_page_lock_queues();
 

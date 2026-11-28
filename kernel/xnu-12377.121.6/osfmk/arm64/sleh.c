@@ -2953,7 +2953,7 @@ switch_user_cache_maintenance_trap(arm_saved_state_t *state, uint32_t esr)
 		return false;
 	}
 
-	if (op == SWITCH_UCM_SYNC_I && rt == 9 && switch_user_icache_loop(state)) {
+	if (op == SWITCH_UCM_SYNC_I && rt == SWITCH_ICACHE_LOOP_LINE_REG && switch_user_icache_loop(state)) {
 		return true;
 	}
 

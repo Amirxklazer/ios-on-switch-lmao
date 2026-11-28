@@ -51,13 +51,15 @@ TEST(SdPoolSource, SlabPoolAndLockDiscipline)
     EXPECT_THAT(submit, HasSubstr("IOMalloc(sizeof(Request))"));
     EXPECT_THAT(submit, HasSubstr("IOFree(request, sizeof(*request))"));
 
-    // completeBatch() clears b.first and delegates to switchSdPoolComplete() so pooled nodes return under queueLock
-    // while IOFree, buffer->release(), and completion.action run outside queueLock.
+    // completeBatch() clears b.first and delegates to completeRequestList() -> switchSdPoolComplete() so pooled nodes
+    // return under queueLock while IOFree, buffer->release(), and completion.action run outside queueLock.
     const std::string complete = body("void NativeSwitchBlock::completeBatch(");
-    EXPECT_LT(Index(complete, "b.first = nullptr;"), Index(complete, "switchSdPoolComplete<kCompleteChunk,"));
-    EXPECT_THAT(complete, HasSubstr("IOFree(r, sizeof(*r));"));
-    EXPECT_THAT(complete, HasSubstr("d.buffer->release();"));
-    EXPECT_THAT(complete, HasSubstr("d.completion.action("));
+    EXPECT_LT(Index(complete, "b.first = nullptr;"), Index(complete, "completeRequestList(first, b.result);"));
+    const std::string completeList = body("void NativeSwitchBlock::completeRequestList(");
+    EXPECT_THAT(completeList, HasSubstr("switchSdPoolComplete<kCompleteChunk,"));
+    EXPECT_THAT(completeList, HasSubstr("IOFree(r, sizeof(*r));"));
+    EXPECT_THAT(completeList, HasSubstr("d.buffer->release();"));
+    EXPECT_THAT(completeList, HasSubstr("d.completion.action("));
 }
 
 TEST(SdPoolSource, LifecycleAndTeardown)

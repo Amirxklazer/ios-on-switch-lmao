@@ -571,3 +571,24 @@ TEST_F(MemoryAdapter, SyncRaiseSupersedesPendingAsyncLower)
     EXPECT_TRUE(emc.memoryState.same(high));
     EXPECT_EQ(gDisplayBytes, 2000000000u);
 }
+
+TEST_F(MemoryAdapter, ReconcilesLiveBootRateBeforeApplyingFirstDisplayMemoryPlan)
+{
+    emc.cur = 2u;  // stale boot index claiming 1600 MHz while hardware is still at 204 MHz
+    getRate = 204000u;
+    ASSERT_EQ(emc.reserveMemory(request(2000000000)), 0);
+    ASSERT_EQ(requestedRates.size(), 1u);
+    EXPECT_EQ(requestedRates[0], 1331200u);
+    EXPECT_EQ(emc.cur, 1u);
+    EXPECT_EQ(emc.memoryAppliedKhz, 1331200u);
+}
+
+TEST_F(MemoryAdapter, ReconcilesHigherLiveBootRateWithoutUnnecessaryMove)
+{
+    emc.cur = 0u;  // stale boot index claiming 204 MHz while hardware is already at 1600 MHz
+    getRate = 1600000u;
+    ASSERT_EQ(emc.reserveMemory(request(312000000)), 0);
+    EXPECT_TRUE(requestedRates.empty());
+    EXPECT_EQ(emc.cur, 2u);
+    EXPECT_EQ(emc.memoryAppliedKhz, 1600000u);
+}

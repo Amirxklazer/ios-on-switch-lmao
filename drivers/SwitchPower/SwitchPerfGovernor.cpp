@@ -478,6 +478,8 @@ unsigned switchperf::take(char *line, size_t len)
 #endif
     const unsigned index = indexNow(now);
     if (fellBack) {
+        switch_boot_io_complete();
+        switch_emc_hint(SWITCH_PERF_HINT_BOOT_DONE);
         IOLog("SwitchPerf: boot done at %llu s of uptime (no System Boot Complete by then): the CPU governor (ceiling "
               "%u MHz) and the GPU's idle clock decide from here\n",
               static_cast<unsigned long long>(kBootFallbackSeconds), khzAt(ceiling()) / 1000);

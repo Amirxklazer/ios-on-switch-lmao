@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * libsystem_platform's _sys_icache_invalidate loop pattern for 24B119.
- * Retained in its own per-build table so 24B119 can diverge from 21H461 without
- * cross-version coupling; sleh.c memcmp-verifies every instruction word at runtime
- * and falls back to single-line IC IVAU trapping if the bytes do not match.
+ * libsystem_platform's _sys_icache_invalidate (24B119, dyld_shared_cache_arm64e.03 @ 0x18c8207bc),
+ * from its IC IVAU to the loop exit. x9 is the current 64-byte line and x10 the negated number of
+ * lines left, counted up to zero; x2/x3 pace extra DSBs for errata CPUs and are dead after exit.
  */
 #ifndef SWITCH_ICACHE_LOOP_24B119_H
 #define SWITCH_ICACHE_LOOP_24B119_H
