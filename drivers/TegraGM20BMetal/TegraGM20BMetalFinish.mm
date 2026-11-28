@@ -132,10 +132,22 @@ void retireRawRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
         gRM->inflight.wake();
 }
 
-// Its scheduled handlers, taken: run in its queue's order on the queue's handler queue, it scheduled once they ran
-static void dispatchScheduled(SwitchMetalCommandBuffer *cb, NSArray *handlers)
+static std::vector<SwitchMetalDeferredPresent> takeScheduledPresents(SwitchMetalCommandBuffer *cb)
 {
-    if (!handlers.count) {
+    if (!cb->_hasScheduledPresents.load(std::memory_order_seq_cst))
+        return {};
+    std::lock_guard<gm20b::UnfairMutex> l(cb->_lock);
+    cb->_hasScheduledPresents.store(false, std::memory_order_release);
+    std::vector<SwitchMetalDeferredPresent> taken;
+    taken.swap(cb->_scheduledPresents);
+    return taken;
+}
+
+// Its scheduled handlers, taken: run in its queue's order on the queue's handler queue, it scheduled once they ran
+static void dispatchScheduled(SwitchMetalCommandBuffer *cb, NSArray *handlers,
+                              std::vector<SwitchMetalDeferredPresent> scheduledPresents = {})
+{
+    if (!handlers.count && scheduledPresents.empty()) {
 #if SWITCH_FRAME_TIMELINE
         cb->_frame.mark(switch_frame::Scheduled);
 #endif
@@ -151,10 +163,13 @@ static void dispatchScheduled(SwitchMetalCommandBuffer *cb, NSArray *handlers)
     // takes the new owner at the change.
     cb->_submitOwner.setOwner(cb->_queue->_handlerExec.ownerPort());
     gm20bChanged(cb);
-    cb->_queue->_handlerExec.enqueue([cb, handlers] {
+    cb->_queue->_handlerExec.enqueue([cb, handlers, scheduledPresents = std::move(scheduledPresents)] {
         @autoreleasepool {
             for (MTLCommandBufferHandler h in handlers)
                 h((id<MTLCommandBuffer>)cb);
+            if (cb->_presents.load(std::memory_order_acquire))
+                for (const SwitchMetalDeferredPresent &p : scheduledPresents)
+                    gm20bRunDeferredPresent(p);
 #if SWITCH_FRAME_TIMELINE
             cb->_frame.mark(switch_frame::Scheduled);
 #endif
@@ -205,6 +220,8 @@ static void withholdPresents(SwitchMetalCommandBuffer *cb)
         std::lock_guard<gm20b::UnfairMutex> l(cb->_lock);
         error = cb->_segError;
         failedBy = SwitchMetalPred(cb->_failedBy);
+        cb->_scheduledPresents.clear();
+        cb->_hasScheduledPresents.store(false, std::memory_order_release);
     }
     cb->_presents = false;
     const char *cause = error.localizedDescription.UTF8String ?: "";
@@ -245,7 +262,11 @@ void scheduled(SwitchMetalCommandBuffer *cb)
     SWITCH_METAL_STAT(cb->_scheduleNotes.scheduledUs.store(nowUs(), std::memory_order_relaxed));
     // Core Animation's render thread waits for this every frame (waitUntilScheduled): with nothing to run, no hop through
     // the handler queue
-    dispatchScheduled(cb, gm20bTakeHandlers(cb, cb->_scheduledHandlers, cb->_hasScheduledHandlers));
+    std::vector<SwitchMetalDeferredPresent> scheduledPresents = takeScheduledPresents(cb);
+    if (!cb->_presents.load(std::memory_order_acquire))
+        scheduledPresents.clear();
+    dispatchScheduled(cb, gm20bTakeHandlers(cb, cb->_scheduledHandlers, cb->_hasScheduledHandlers),
+                      std::move(scheduledPresents));
     finishScheduledTurn(cb);
 #if SWITCH_METAL_STATS
     if (heldReturnUs)
@@ -341,6 +362,8 @@ static void completeBuffer(SwitchMetalCommandBuffer *cb)
         for (const SwitchMetalDeferredPresent &p : presents)
             gm20bRunDeferredPresent(p);
         presents.clear();
+        cur->_scheduledPresents.clear();
+        cur->_hasScheduledPresents.store(false, std::memory_order_relaxed);
         NSArray *handlers = cur->_doneHandlers;
         cur->_doneHandlers = nil;
         for (MTLCommandBufferHandler h in handlers)
@@ -395,7 +418,8 @@ static void scheduledEmpty(SwitchMetalCommandBuffer *cb)
     cb->_kernelEnd = now;
     cb->_gpuStart = now;
     SWITCH_METAL_STAT(cb->_scheduleNotes.scheduledUs.store(nowUs(), std::memory_order_relaxed));
-    dispatchScheduled(cb, gm20bTakeHandlers(cb, cb->_scheduledHandlers, cb->_hasScheduledHandlers));
+    dispatchScheduled(cb, gm20bTakeHandlers(cb, cb->_scheduledHandlers, cb->_hasScheduledHandlers),
+                      takeScheduledPresents(cb));
 }
 
 static void handEmptyToCompletion(SwitchMetalCommandBuffer *cb)
@@ -544,8 +568,12 @@ static void finished(SwitchMetalCommandBuffer *cb)
     // handler queue.
     const bool sendScheduled = !cb->_scheduledSent.exchange(true);
     NSArray *scheduledHandlers = nil;
+    std::vector<SwitchMetalDeferredPresent> scheduledPresents;
     if (sendScheduled) {
         scheduledHandlers = gm20bTakeHandlers(cb, cb->_scheduledHandlers, cb->_hasScheduledHandlers);
+        scheduledPresents = takeScheduledPresents(cb);
+        if (error || !cb->_presents.load(std::memory_order_acquire))
+            scheduledPresents.clear();
         cb->_kernelEnd = hostSeconds();
         SWITCH_METAL_STAT(cb->_scheduleNotes.scheduledUs.store(nowUs(), std::memory_order_relaxed));
 #if SWITCH_FRAME_TIMELINE
@@ -586,7 +614,7 @@ static void finished(SwitchMetalCommandBuffer *cb)
     const uint64_t heldReturnUs = cb->_heldReturnUs.exchange(0, std::memory_order_acq_rel);
 #endif
     if (sendScheduled) {
-        dispatchScheduled(cb, scheduledHandlers);
+        dispatchScheduled(cb, scheduledHandlers, std::move(scheduledPresents));
         finishScheduledTurn(cb);
     }
     const bool behindScheduled = cb->_handlersQueued;

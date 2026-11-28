@@ -213,6 +213,30 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
     SwitchMetalTexture *o = t->_levelsOwner;
     return t->_kind == SwitchMetalTextureView && t->_gm20bOk && !t->_raw.zeta && o && o != t && o->_gm20bOk ? o : nil;
 }
+
+void ensureCpuResident(SwitchMetalTexture *t)
+{
+    if (!gRM)
+        return;
+    if (t->_raw.volatileState || t->_raw.purged)
+        gRM->raw->ensureTextureResident(t->_raw);
+    if (t->_buffer && (t->_buffer->_raw.volatileState || t->_buffer->_raw.purged))
+        gRM->raw->ensureBufferResident(t->_buffer->_raw);
+}
+
+void noteTextureCpuWrite(SwitchMetalTexture *t)
+{
+    t->_raw.markCpuDirty();
+    if (t->_raw.import)
+        t->_raw.import->markCpuDirty();
+    if (t->_buffer) {
+        t->_buffer->_raw.markCpuDirty();
+        if (t->_buffer->_raw.import)
+            t->_buffer->_raw.import->markCpuDirty();
+    }
+    if (t->_heap && t->_heap->_members)
+        t->_heap->_members->markCpuDirty();
+}
 }  // namespace
 
 @implementation SwitchMetalTexture (CpuCopies)
@@ -237,6 +261,7 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
 {
     if (!r.size.width || !r.size.height || !r.size.depth || cpuReachesNothing(self))
         return;
+    ensureCpuResident(self);
     settleMovable(self);
     if (SwitchMetalTexture *owner = cpuOwner(self)) {
         [(id<MTLTexture>)owner replaceRegion:r
@@ -252,12 +277,17 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
     if (_surfaceWrites)
         noteSurfaceWrite(_surfaceWrites);
     freshBeforeTransfer(self);
-    if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, true))
+    if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, true)) {
+        noteTextureCpuWrite(self);
         return;
-    if (ycbcrLumaRows(self, r, level, slice, (uint8_t *)bytes, row, true))
+    }
+    if (ycbcrLumaRows(self, r, level, slice, (uint8_t *)bytes, row, true)) {
+        noteTextureCpuWrite(self);
         return;
+    }
     if (_cpuRows) {
         planeRows(self, r, level, slice, (uint8_t *)bytes, row, true);
+        noteTextureCpuWrite(self);
         return;
     }
     if (transferTexture(self, r, level, slice, const_cast<void *>(bytes), row, image, true) ||
@@ -265,10 +295,12 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
         return;
     if (_gm20bOk && _raw.blockW * _raw.blockH > 1 && _raw.blockLinear) {
         cpuBlocks(self, r, level, slice, (uint8_t *)bytes, row, image, true);
+        noteTextureCpuWrite(self);
         return;
     }
     if (_gm20bOk && _raw.samples > 1 && !_raw.zeta) {
         cpuSamples(self, r, (uint8_t *)bytes, row, true);
+        noteTextureCpuWrite(self);
         return;
     }
     TextureCpuAccess access(self, r, level, slice, true);
@@ -280,16 +312,19 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
         return;
     if (_gm20bOk && _raw.chain) {
         cpuLevel(self, r, level, slice, (uint8_t *)bytes, row, image, true);
+        noteTextureCpuWrite(self);
         return;
     }
     if (_gm20bOk && _raw.type == gm20b::fx::kTexThreeD && !level && !slice && r.origin.x + r.size.width <= _raw.width &&
         r.origin.y + r.size.height <= _raw.height && r.origin.z + r.size.depth <= _raw.depth) {
         cpuVolume(self, r, (uint8_t *)bytes, row, image, true);
+        noteTextureCpuWrite(self);
         return;
     }
     if (_gm20bOk && _raw.layers > 1 && !level && slice < _raw.layers && r.size.depth <= 1 &&
         r.origin.x + r.size.width <= _raw.width && r.origin.y + r.size.height <= _raw.height) {
         cpuLayer(self, r, slice, (uint8_t *)bytes, row, true);
+        noteTextureCpuWrite(self);
         return;
     }
     const MTLRegion e = elementRegion(_raw, r);
@@ -297,6 +332,7 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
         return;
     if (_raw.blockLinear) {
         cpuTiled(self, r, (uint8_t *)bytes, row, true);
+        noteTextureCpuWrite(self);
         return;
     }
     const size_t line = e.size.width * _raw.bpp;
@@ -304,8 +340,7 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
         uint8_t *to = _raw.cpu + (e.origin.y + y) * _raw.pitch + e.origin.x * _raw.bpp;
         memcpy(to, (const uint8_t *)bytes + y * row, line);
     }
-    if (_buffer)
-        _buffer->_raw.markCpuDirty();
+    noteTextureCpuWrite(self);
 }
 
 - (void)replaceRegion:(MTLRegion)r
@@ -336,6 +371,7 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
 {
     if (!r.size.width || !r.size.height || !r.size.depth || cpuReachesNothing(self))
         return;
+    ensureCpuResident(self);
     settleMovable(self);
     if (SwitchMetalTexture *owner = cpuOwner(self)) {
         [(id<MTLTexture>)owner getBytes:bytes

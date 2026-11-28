@@ -39,7 +39,7 @@ TEST(GM20BMetalFenceSource, EveryRawEncoderOpensWithADrainOrAnEngineChange)
     EXPECT_THAT(Body(SourceText("../pass_hazard.h"),
                      "constexpr DrainCause drainCause(const PassChain &chain, const PassUses &next)"),
                 HasSubstr("if (!next.known)\n        return DrainCause::Unknown;"));
-    EXPECT_THAT(SourceText("../TegraGM20BMetalPassUses.h"), HasSubstr("op == OpWaitFence"));
+    EXPECT_THAT(SourceText("../TegraGM20BMetalPassUses.h"), HasSubstr("header.hasWaitFence"));
     // a job's first encoder opens with nothing behind the job before's end, which waits for idle as it releases
     EXPECT_THAT(Body(SourceText("../event_release.h"),
                      "inline void emitEventRelease(Push &p, uint64_t va, uint32_t payload, bool publish)"),

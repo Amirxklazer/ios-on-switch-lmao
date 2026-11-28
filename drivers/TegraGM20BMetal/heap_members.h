@@ -5,6 +5,7 @@
 // holds when they are submitted.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -34,6 +35,30 @@ public:
         return hostVisible_;
     }
 
+    void markCpuDirty() const
+    {
+        cpuDirtyGen_.fetch_add(1, std::memory_order_release);
+    }
+
+    uint64_t cpuDirtyGen() const
+    {
+        return cpuDirtyGen_.load(std::memory_order_acquire);
+    }
+
+    bool cpuDirty(uint64_t &gen) const
+    {
+        gen = cpuDirtyGen_.load(std::memory_order_acquire);
+        return gen != cpuSeenGen_.load(std::memory_order_acquire);
+    }
+
+    void markCpuSeen(uint64_t gen) const
+    {
+        uint64_t seen = cpuSeenGen_.load(std::memory_order_relaxed);
+        while (seen < gen &&
+               !cpuSeenGen_.compare_exchange_weak(seen, gen, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+    }
+
     void add(const HeapMember &m)
     {
         if (!m.va || !m.bytes)
@@ -41,6 +66,8 @@ public:
         std::lock_guard<std::mutex> l(lock_);
         members_.push_back(m);
         generation_++;
+        if (m.hostVisible)
+            cpuDirtyGen_.fetch_add(1, std::memory_order_release);
     }
 
     void remove(uint64_t va)
@@ -82,6 +109,8 @@ private:
     mutable std::mutex lock_;
     std::vector<HeapMember> members_;
     uint64_t generation_ = 0;
+    mutable std::atomic<uint64_t> cpuDirtyGen_{1};
+    mutable std::atomic<uint64_t> cpuSeenGen_{0};
 };
 
 }  // namespace gm20b

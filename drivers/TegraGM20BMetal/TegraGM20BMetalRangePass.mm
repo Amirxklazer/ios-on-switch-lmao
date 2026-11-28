@@ -3,6 +3,7 @@
 #import "TegraGM20BMetalRangeEncode.h"
 #import "TegraGM20BMetalPassAttachments.h"
 #import "TegraGM20BMetalPassErrors.h"
+#import "TegraGM20BMetalPassFusion.h"
 #import "TegraGM20BMetalPassUses.h"
 #import "TegraGM20BMetalReach.h"
 #import "TegraGM20BMetalRotated.h"
@@ -99,10 +100,12 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     gm20b::PassDesc p;
     p.mayFetch = false;
     bool shaderTestsDepth = false, testsStencil = false;
-    for (size_t sub = at; sub == at || (sub < to_ && gm20bContinuesPass(cb, sub));
+    size_t sub = at;
+    for (; sub == at || (sub < to_ && gm20bContinuesPass(cb, sub));
          sub = (own ? cb->_plan.ownBegin(sub).end : cb->_plan.begin(sub).end)) {
         const SwitchMetalPass &subPass =
-            sub == at ? pass : (own ? cb->_passes.own(cb->_plan.ownBegin(sub).pass) : cb->_passes[cb->_plan.begin(sub).pass]);
+            sub == at ? pass
+                      : (own ? cb->_passes.own(cb->_plan.ownBegin(sub).pass) : cb->_passes[cb->_plan.begin(sub).pass]);
         if (sampledShadows_)
             refresh(sub);
         if (standIns_ && !standIns(sub))
@@ -113,6 +116,52 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         p.hiddenZeta |= subPass.testsHiddenZeta;
         shaderTestsDepth |= subPass.shaderTestsDepth;
         testsStencil |= subPass.testsStencil;
+    }
+    if (whole_ && !gm20bGroupedPass(cb, at)) {
+        const bool shadows = sampledShadows_ || standIns_;
+        bool havePrevFusion = false;
+        gm20b::FusionPass prevFusion;
+        size_t prevBegin = at;
+        size_t next = sub;
+        while (next < to_ && (own ? cb->_plan.ownOperation(next).op : cb->_plan.operation(next).op) == OpRender) {
+            const size_t prevEnd = (own ? cb->_plan.ownBegin(prevBegin).end : cb->_plan.begin(prevBegin).end) - 1;
+            if (gm20bGroupedPass(cb, next) || counters_->at(prevEnd) || counters_->at(next))
+                break;
+            const SwitchMetalPass &nextPass =
+                own ? cb->_passes.own(cb->_plan.ownBegin(next).pass) : cb->_passes[cb->_plan.begin(next).pass];
+            if (!canFusePassHeaders(pass, nextPass) || !fusionTestedLaidOut(cb, at, next, own))
+                break;
+            if (!havePrevFusion) {
+                prevFusion = fusionPass(cb, prevBegin, shadows, own);
+                havePrevFusion = true;
+            }
+            const gm20b::FusionPass nextFusion = fusionPass(cb, next, shadows, own);
+            if (!gm20b::canFusePasses(prevFusion, nextFusion))
+                break;
+            gm20b::PassDesc fused;
+            fused.mayFetch = false;
+            size_t nextEnd = next;
+            for (; nextEnd == next || (nextEnd < to_ && gm20bContinuesPass(cb, nextEnd));
+                 nextEnd = (own ? cb->_plan.ownBegin(nextEnd).end : cb->_plan.begin(nextEnd).end))
+                passStorageMasks(cb, nextEnd, fused, own);
+            bool linearArrayedConflict = false;
+            for (uint8_t m = fused.arrayedStorageMask; m; m &= uint8_t(m - 1)) {
+                const unsigned j = unsigned(__builtin_ctz(m));
+                if (j < 8 && pass.color[j].texture &&
+                    !((SwitchMetalTexture *)pass.color[j].texture)->_raw.blockLinear) {
+                    linearArrayedConflict = true;
+                    break;
+                }
+            }
+            if (linearArrayedConflict)
+                break;
+            p.storageMask |= fused.storageMask;
+            p.arrayedStorageMask |= fused.arrayedStorageMask;
+            p.mayFetch |= fused.mayFetch;
+            prevBegin = next;
+            prevFusion = nextFusion;
+            next = nextEnd;
+        }
     }
     const uint8_t colorMask = pass.colorMask ? pass.colorMask : 0xffu;
     for (uint8_t cm = colorMask; cm; cm &= uint8_t(cm - 1)) {

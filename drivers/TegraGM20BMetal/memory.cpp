@@ -8,6 +8,7 @@
 #include "grow_ahead.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach.h>
 #include <os/log.h>
 #include <pthread.h>
@@ -301,9 +302,9 @@ void Device::warm()
         }  // and of block-linear images: the first frames' memoryless backings find room before the grower runs
         if (closing_)
             return;
+        if (!grower_.joinable())
+            startGrower();
     }
-    if (!grower_.joinable())
-        startGrower();
 }
 
 void Device::poolFree(Span &s, DeferredFrees &deferred)
@@ -493,8 +494,14 @@ Import *Device::makeImport(uint64_t id, void *base, uint64_t bytes, const void *
     i->id = id;
     i->base = uintptr_t(base);
     i->bytes = bytes;
-    if (owner)
+    if (owner) {
         i->owner = CFRetain(owner);
+        if (id && CFGetTypeID(owner) == IOSurfaceGetTypeID()) {
+            i->lastSeed = IOSurfaceGetSeed(static_cast<IOSurfaceRef>(const_cast<void *>(owner)));
+            i->cpuDirtyGen = 0;
+            i->cpuSeenGen = 0;
+        }
+    }
     return i;
 }
 
@@ -795,7 +802,7 @@ bool Device::createBuffer(uint64_t length, Buffer &b, bool wc, bool hostVisible,
             if (!poolAlloc(l, length, b.span, &dirty))
                 return false;
             Chunk &chunk = chunks_[b.span.chunk];
-            cleaned = hostVisible || chunk.hostTouched;
+            cleaned = dirty && (hostVisible || chunk.hostTouched);
             chunk.hostTouched |= hostVisible;
         }
     }
@@ -1261,6 +1268,10 @@ void Device::destroyBuffer(Buffer &b)
     std::unique_lock<gm20b::Mutex> l(lock_);
     if (b.import)
         release(b.import, deferred);
+    if (!b.arena && !b.import && !b.lease && b.span.valid()) {
+        const ChunkVec vec = b.wc ? (b.gpuVolatile ? ChunkVec::VolatileWc : ChunkVec::Wc) : ChunkVec::Pool;
+        releaseVolatileSpanLocked(l, vec, 0, b.span, b.volatileState, deferred);
+    }
     freeSpan(l, b.span, memoryOf(b), b.lease, deferred);
     SWITCH_METAL_DIAGNOSTIC(stats.textureBytes -= b.keptBytes);
     b = {};

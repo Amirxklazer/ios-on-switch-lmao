@@ -49,6 +49,8 @@ uint64_t RenderEncoder::rootTable(const PackPipeline &r, uint32_t k, bool writes
         if (!(slots >> n & 1) || !b.va)
             continue;
         if (b.buffer) {
+            if (b.buffer->hostVisible && !b.buffer->wc && b.buffer->cpu && b.offset < b.buffer->length)
+                cb_->clean(b.buffer->cpu + b.offset, b.buffer->length - b.offset, writes);
             cb_->use(*b.buffer, true, writes);
             slot[n] = {b.buffer->va, b.buffer->length, b.offset};
         } else {
@@ -86,8 +88,11 @@ uint32_t RenderEncoder::guestBaseWords(const Pipeline &pl, uint32_t (&want)[32])
         if (g.word > 31 || g.stage > 1 || g.slot >= 31)
             continue;
         const Bound &b = bufs_[g.stage + 1][g.slot];
-        if (b.buffer)
+        if (b.buffer) {
+            if (b.buffer->hostVisible && !b.buffer->wc && b.buffer->cpu && b.offset < b.buffer->length)
+                cb_->clean(b.buffer->cpu + b.offset, b.buffer->length - b.offset, pl.writesMemory[g.stage]);
             cb_->use(*b.buffer, true, pl.writesMemory[g.stage]);
+        }
         want[g.word - 1] = uint32_t(b.va);
         want[g.word] = uint32_t(b.va >> 32);
         written |= 3u << (g.word - 1);

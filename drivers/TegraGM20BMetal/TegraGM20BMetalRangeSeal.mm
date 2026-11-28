@@ -93,26 +93,6 @@ static bool storageLaidOut(SwitchMetalCommandBuffer *cb, gm20b::RenderEncoder &o
     return !b.storageMask || open.takeStorage(b.storageMask, b.arrayedStorageMask);
 }
 
-// A Depth16Unorm a draw of the pass after `open` tests in its shader is the converted zeta only where `open` began it
-// so (TegraGM20BMetalRangeForms.mm depth16Tested), and a depth-only pass testing or writing stencil cannot fuse across
-// pass boundaries because Metal starts each pass's hidden stencil at 0
-static bool testedLaidOut(SwitchMetalCommandBuffer *cb, size_t open, size_t next, bool own)
-{
-    const SwitchMetalPass &first =
-        own ? cb->_passes.own(cb->_plan.ownBegin(open).pass) : cb->_passes[cb->_plan.begin(open).pass];
-    const SwitchMetalPass &pass =
-        own ? cb->_passes.own(cb->_plan.ownBegin(next).pass) : cb->_passes[cb->_plan.begin(next).pass];
-    __unsafe_unretained SwitchMetalTexture *depth = (SwitchMetalTexture *)pass.zeta[0].texture;
-    if (!depth)
-        return true;
-    if (depth->_raw.format == MTLPixelFormatDepth32Float ||
-        (depth->_raw.format == MTLPixelFormatDepth32Float_Stencil8 && !(pass.zetaAspects & 2)))
-        return !pass.testsStencil && !first.testsStencil;
-    if (depth->_raw.format == MTLPixelFormatDepth16Unorm)
-        return !pass.testsStencil && !first.testsStencil && (!pass.shaderTestsDepth || first.shaderTestsDepth);
-    return true;
-}
-
 bool SwitchMetalRangeEncode::endEncoder(size_t at)
 {
     SwitchMetalCommandBuffer *cb = cb_;
@@ -149,7 +129,7 @@ bool SwitchMetalRangeEncode::endEncoder(size_t at)
                 fusedAt_ == renderBegin_ ? fused_ : fusionPass(cb, renderBegin_, shadows, own);
             fused_ = fusionPass(cb, at + 1, shadows, own);
             fusedAt_ = at + 1;
-            if (gm20b::canFusePasses(first, fused_) && testedLaidOut(cb, renderBegin_, at + 1, own) &&
+            if (gm20b::canFusePasses(first, fused_) && fusionTestedLaidOut(cb, renderBegin_, at + 1, own) &&
                 storageLaidOut(cb, *re_, at + 1, own)) {
                 continuing_ = true;
                 return true;

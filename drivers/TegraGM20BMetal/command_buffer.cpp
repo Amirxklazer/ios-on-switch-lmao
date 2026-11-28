@@ -40,10 +40,12 @@ void Device::growRing(Ring &r, uint64_t most)
 
 void Device::reapAtBegin()
 {
-    if (!trimmedPending_.load(std::memory_order_acquire) && !nativeStale_.load(std::memory_order_acquire))
+    if (!trimmedPending_.load(std::memory_order_acquire) && !nativeStale_.load(std::memory_order_acquire) &&
+        !retiredTextureDirtyPending_.load(std::memory_order_acquire))
         return;
     DeferredFrees deferred(*this);
     std::vector<Backing *> trimmed;
+    std::vector<uint64_t> retiredDirtyIds;
     {
         SWITCH_METAL_ENCODE_LOCK(l, lock_);
         std::vector<Bo> nativeBos;
@@ -57,7 +59,11 @@ void Device::reapAtBegin()
                            std::memory_order_relaxed);
         trimmed.swap(trimmedBackings_);
         trimmedPending_.store(false, std::memory_order_relaxed);
+        retiredDirtyIds.swap(retiredTextureDirtyIds_);
+        retiredTextureDirtyPending_.store(false, std::memory_order_relaxed);
     }
+    for (uint64_t id : retiredDirtyIds)
+        textureCpuSeen_.erase(id);
     for (Backing *b : trimmed)
         delete b;
 }
@@ -108,6 +114,9 @@ CommandBuffer *Device::begin()
     cb.memberRemovals_ = setView_.removals;
     cb.memberHostWritten_ = false;
     cb.dirtyBuffers_.clear();
+    cb.dirtyTextures_.clear();
+    cb.dirtyImports_.clear();
+    cb.dirtyHeaps_.clear();
     cb.arenaKindInvalidate_ = false;
     cb.pendingKindSwitch_ = false;
     cb.kindSwitchGen_ = 0;
@@ -208,9 +217,8 @@ CommandBuffer *Device::begin()
     const EntryForm askedEntry = cb.barrierForms().entry;
     if (const EntryForm entry = entryFormFor(askedEntry); relaxed(entry)) {
         const bool gateHeaders = askedEntry == EntryForm::Rule;
-        cb.shaderInvalidate_ =
-            entryOpening(p, entry, gateHeaders ? &cb.samplerInvalidate_ : nullptr,
-                         gateHeaders ? &cb.headerInvalidate_ : nullptr);
+        cb.shaderInvalidate_ = entryOpening(p, entry, gateHeaders ? &cb.samplerInvalidate_ : nullptr,
+                                            gateHeaders ? &cb.headerInvalidate_ : nullptr);
         SWITCH_METAL_DIAGNOSTIC(cb.taken_.entries++);
     } else {
         p.m(INVALIDATE_SAMPLER_CACHE_NO_WFI, 0);
@@ -354,8 +362,7 @@ static void logNotSubmitted(const CommandBuffer &cb)
         return;
     char why[192];
     cb.describeRefusal(why, sizeof why);
-    os_log_error(gm20b::log(),
-                 "SwitchMetal: a command buffer not submitted: %{public}s (#%u)", why, n);
+    os_log_error(gm20b::log(), "SwitchMetal: a command buffer not submitted: %{public}s (#%u)", why, n);
 }
 
 bool CommandBuffer::commit(uint32_t &seqno)
@@ -413,8 +420,16 @@ bool CommandBuffer::commit(uint32_t &seqno)
             if (tsc && !published)
                 device.tscInvalidated_ = tscBefore;
         }
-    } rollback{d, invalidates, published, invalidatedBefore, tablesInvalidate, tablesBefore,
-               ticInvalidate, tscInvalidate, ticBefore, tscBefore};
+    } rollback{d,
+               invalidates,
+               published,
+               invalidatedBefore,
+               tablesInvalidate,
+               tablesBefore,
+               ticInvalidate,
+               tscInvalidate,
+               ticBefore,
+               tscBefore};
 
     uint64_t slmGiven = 0, slmVa = 0;
     const uint64_t placed = d.heapEpoch_.load(std::memory_order_acquire);
@@ -612,12 +627,29 @@ bool CommandBuffer::commit(uint32_t &seqno)
     seqno = d.lastSubmitted();
     for (const DirtyBuffer &entry : dirtyBuffers_) {
         uint64_t seen = __atomic_load_n(&entry.buffer->cpuSeenGen, __ATOMIC_RELAXED);
-        while (seen < entry.gen &&
-               !__atomic_compare_exchange_n(&entry.buffer->cpuSeenGen, &seen, entry.gen, true, __ATOMIC_RELEASE,
-                                            __ATOMIC_RELAXED)) {
+        while (seen < entry.gen && !__atomic_compare_exchange_n(&entry.buffer->cpuSeenGen, &seen, entry.gen, true,
+                                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
         }
     }
     dirtyBuffers_.clear();
+    for (const DirtyTexture &entry : dirtyTextures_) {
+        uint64_t &seen = d.textureCpuSeen_[entry.id];
+        if (entry.gen > seen)
+            seen = entry.gen;
+    }
+    dirtyTextures_.clear();
+    for (const DirtyImport &entry : dirtyImports_) {
+        uint64_t seen = __atomic_load_n(&entry.import->cpuSeenGen, __ATOMIC_RELAXED);
+        while (seen < entry.gen && !__atomic_compare_exchange_n(&entry.import->cpuSeenGen, &seen, entry.gen, true,
+                                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        }
+        if (entry.updateSeed)
+            __atomic_store_n(&entry.import->lastSeed, entry.seed, __ATOMIC_RELEASE);
+    }
+    dirtyImports_.clear();
+    for (const DirtyHeap &entry : dirtyHeaps_)
+        entry.heap->markCpuSeen(entry.gen);
+    dirtyHeaps_.clear();
     d.scrubsSubmitted(*this, seqno);
     parkZcull();
     if (slmGiven)
@@ -768,6 +800,9 @@ void CommandBuffer::abandon()
     segments_.clear();
     dirty_.clear();
     dirtyBuffers_.clear();
+    dirtyTextures_.clear();
+    dirtyImports_.clear();
+    dirtyHeaps_.clear();
     surfaces_.clear();
     named_.clear();
     cbArenaKinds_.clear();

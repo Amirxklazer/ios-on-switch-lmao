@@ -140,6 +140,11 @@ bool rasterChanged(const RasterState &next, const RasterState *previous, RasterS
     return (next.set & field) && (!previous || !(previous->set & field) || next.*member != previous->*member);
 }
 
+inline bool rasterCleared(const RasterState &next, const RasterState *previous, RasterState::Field field)
+{
+    return previous && (previous->set & field) && !(next.set & field);
+}
+
 inline float stateFloat(uint32_t value)
 {
     float result;

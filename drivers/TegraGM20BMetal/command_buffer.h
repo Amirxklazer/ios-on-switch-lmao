@@ -343,11 +343,33 @@ private:
     std::vector<SetUse> memberUses_;
     uint32_t memberRemovals_ = 0;
     bool memberHostWritten_ = false;
+
     struct DirtyBuffer {
         const Buffer *buffer;
         uint64_t gen;
     };
+
+    struct DirtyTexture {
+        uint64_t id;
+        uint64_t gen;
+    };
+
+    struct DirtyImport {
+        const Import *import;
+        uint64_t gen;
+        uint32_t seed;
+        bool updateSeed;
+    };
+
+    struct DirtyHeap {
+        const HeapMembers *heap;
+        uint64_t gen;
+    };
+
     std::vector<DirtyBuffer> dirtyBuffers_;
+    std::vector<DirtyTexture> dirtyTextures_;
+    std::vector<DirtyImport> dirtyImports_;
+    std::vector<DirtyHeap> dirtyHeaps_;
     bool arenaKindInvalidate_ = false;
     bool pendingKindSwitch_ = false;
     uint32_t kindSwitchGen_ = 0;
@@ -441,10 +463,10 @@ private:
     uint64_t pushStart_ = 0, uploadStart_ = 0;
     uint32_t rootPush_[32] = {};
     uint32_t tiledCacheSize_ = kTiledCacheDefaultSize;
-    uint32_t restart_ = 0;                  // SET_DA_PRIMITIVE_RESTART_INDEX as the GPU will hold it
-    uint32_t rtLayer_ = ~0u;                // and SET_RT_LAYER (~0: not known)
-    uint32_t alphaHeld_ = ~0u;              // and SET_ANTI_ALIAS_ALPHA_CONTROL (~0: not known)
-    uint32_t sampleMaskHeld_ = ~0u;         // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
+    uint32_t restart_ = 0;           // SET_DA_PRIMITIVE_RESTART_INDEX as the GPU will hold it
+    uint32_t rtLayer_ = ~0u;         // and SET_RT_LAYER (~0: not known)
+    uint32_t alphaHeld_ = ~0u;       // and SET_ANTI_ALIAS_ALPHA_CONTROL (~0: not known)
+    uint32_t sampleMaskHeld_ = ~0u;  // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
     bool clampRangeHeld_ = false;
     uint32_t clampRange_[2] = {};
     DepthStencilRegs ds_;                   // and its depth/stencil registers

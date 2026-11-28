@@ -24,9 +24,8 @@ BandGrid RenderEncoder::drawBands(uint32_t vertices, uint32_t instances, uint64_
     if (!hasProgress && cb_->bands >= kBandsPerCommandBuffer)
         return {};
     const bool unmeasured = units >= kMeasureUnits && !measuredOnce(pl.bandRate);
-    const uint32_t staticInstructions = std::min(pl.fragmentInstructions, kMaxStaticInstructions);
     BandDraw d;
-    d.fragmentNs = estimatedNs(pl.bandRate, units, workNs(laneWork(units, staticInstructions)));
+    d.fragmentNs = estimatedNs(pl.bandRate, units, workNs(laneWork(units, pl.fragmentInstructions)));
     // what each band repeats: its vertices at their static price, or what its banded draws were measured to repeat
     d.vertexNs = std::max<uint64_t>(workNs(laneWork(laneWork(vertices, instances), pl.vertexInstructions)),
                                     pl.bandRate.nsPerBand.load(std::memory_order_relaxed));
@@ -40,7 +39,7 @@ BandGrid RenderEncoder::drawBands(uint32_t vertices, uint32_t instances, uint64_
     const uint32_t probed = probeBands(pl.bandRate, units, total, passDraws_ == 1);
     if (probed == total)
         return grid;
-    return bandGridFor(d, probed, left, unmeasured ? std::min(maxBands, kMaxUnmeasuredBands) : maxBands);
+    return bandGridFor(d, probed, left, maxBands);
 }
 
 // The pass's first draw, the one a pass of one draw measures at its end (measurePass): the render server is never banded,

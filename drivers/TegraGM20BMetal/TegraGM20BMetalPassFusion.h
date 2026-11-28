@@ -37,9 +37,8 @@ inline bool canFusePassHeaders(const SwitchMetalPass &first, const SwitchMetalPa
 // The pass's attachments and resources from what its recording kept (SwitchMetalPass, the plan's range facts): no message to
 // its descriptor or its objects, and nothing retained. `shadows`: the command buffer binds a texture sampled through a pool
 // image or a stand-in (as of the encode)
-__attribute__((objc_externally_retained)) inline gm20b::FusionPass fusionPass(SwitchMetalCommandBuffer *cb,
-                                                                              size_t begin, bool shadows,
-                                                                              bool own = false)
+__attribute__((objc_externally_retained)) inline gm20b::FusionPass
+fusionPass(SwitchMetalCommandBuffer *cb, size_t begin, bool shadows, bool own = false)
 {
     SWITCH_METAL_ENCODE_SPAN(Fusion);
     const auto &header = own ? cb->_plan.ownBegin(begin) : cb->_plan.begin(begin);
@@ -49,8 +48,8 @@ __attribute__((objc_externally_retained)) inline gm20b::FusionPass fusionPass(Sw
     result.height = pass.height;
     result.layers = pass.layers;
     // a fused pass's draws take the first pass's sample layout; each Metal pass's hidden depth starts at 1.0
-    result.bodySafe = !shadows && !pass.positions.count && (pass.depth || !pass.testsHiddenZeta) && !header.hasNonDraw &&
-                      !header.unfinalDraws;
+    result.bodySafe = !shadows && !pass.positions.count && (pass.depth || !pass.testsHiddenZeta) &&
+                      !header.hasNonDraw && !header.unfinalDraws;
     std::array<__unsafe_unretained SwitchMetalTexture *, 10> targets{};
     auto attachment = [&](size_t slot, __unsafe_unretained id object, NSUInteger level, NSUInteger slice,
                           MTLLoadAction load, MTLStoreAction store, bool resolve) {
@@ -124,4 +123,22 @@ __attribute__((objc_externally_retained)) inline gm20b::FusionPass fusionPass(Sw
     if (!cached)
         result.bodySafe = false;
     return result;
+}
+
+__attribute__((objc_externally_retained)) inline bool fusionTestedLaidOut(SwitchMetalCommandBuffer *cb, size_t open,
+                                                                          size_t next, bool own = false)
+{
+    const SwitchMetalPass &first =
+        own ? cb->_passes.own(cb->_plan.ownBegin(open).pass) : cb->_passes[cb->_plan.begin(open).pass];
+    const SwitchMetalPass &pass =
+        own ? cb->_passes.own(cb->_plan.ownBegin(next).pass) : cb->_passes[cb->_plan.begin(next).pass];
+    __unsafe_unretained SwitchMetalTexture *depth = (SwitchMetalTexture *)pass.zeta[0].texture;
+    if (!depth)
+        return true;
+    if (depth->_raw.format == MTLPixelFormatDepth32Float ||
+        (depth->_raw.format == MTLPixelFormatDepth32Float_Stencil8 && !(pass.zetaAspects & 2)))
+        return !pass.testsStencil && !first.testsStencil;
+    if (depth->_raw.format == MTLPixelFormatDepth16Unorm)
+        return !pass.testsStencil && !first.testsStencil && (!pass.shaderTestsDepth || first.shaderTestsDepth);
+    return true;
 }

@@ -180,8 +180,7 @@ bool Device::rebindKernelArguments(const ComputeState &placed)
     bindKernelArguments(c, *c.rec);
     const bool bound = !__atomic_load_n(&c.heapMissing, __ATOMIC_ACQUIRE);
     if (!bound)
-        os_log_error(gm20b::log(),
-                     "SwitchMetal: no memory for a kernel's argument tables: this dispatch is refused");
+        os_log_error(gm20b::log(), "SwitchMetal: no memory for a kernel's argument tables: this dispatch is refused");
     return bound;
 }
 
@@ -451,8 +450,7 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
     curReadCount_ = 0;
     curWriteCount_ = 0;
     const PackKernel &r = *state_->rec;
-    curUnknownRead_ = curUnknownWrite_ =
-        r.heapArrays || r.rootSlots || r.rootTableWord || r.statusWord;
+    curUnknownRead_ = curUnknownWrite_ = r.heapArrays || r.rootSlots || r.rootTableWord || r.statusWord;
     const auto noteAccess = [&](bool writes, uint64_t lo, uint64_t bytes) {
         if (!lo || !bytes)
             return;
@@ -874,19 +872,16 @@ bool ComputeEncoder::dispatchRegion(const ComputeRegion &part, const std::array<
     const bool looping = cb_.loops_.open();
     const uint64_t progressVa = dev_.channelProgressVa();
     const bool unmeasured = units >= kMeasureUnits && !measuredOnce(state_->rate);
-    const uint32_t staticInstructions = std::min(state_->instructions, kMaxStaticInstructions);
     const uint32_t maxPieces = progressVa ? kMaxTileBands : kMaxBands;
     const uint32_t left =
         progressVa ? kMaxTileBands : (cb_.bands < kBandsPerCommandBuffer ? kBandsPerCommandBuffer - cb_.bands : 0);
-    uint32_t pieces =
-        dev_.compositorClass() || looping
-            ? 1
-            : pieceCount(estimatedNs(state_->rate, units, workNs(laneWork(units, staticInstructions))),
-                         dev_.bandBudgetNs(), grid[axis], left, maxPieces, unmeasured,
-                         state_->rate.nsPerBand.load(std::memory_order_relaxed));
+    uint32_t pieces = dev_.compositorClass() || looping
+                          ? 1
+                          : pieceCount(estimatedNs(state_->rate, units, workNs(laneWork(units, state_->instructions))),
+                                       dev_.bandBudgetNs(), grid[axis], left, maxPieces, unmeasured,
+                                       state_->rate.nsPerBand.load(std::memory_order_relaxed));
     if (pieces > 1) {
-        const uint32_t pieceCap =
-            std::min<uint32_t>({grid[axis], left, unmeasured ? std::min(maxPieces, kMaxUnmeasuredBands) : maxPieces});
+        const uint32_t pieceCap = std::min<uint32_t>({grid[axis], left, maxPieces});
         pieces = std::min(probeBands(state_->rate, units, pieces, first && last && dispatches_ == 0), pieceCap);
     }
     emitKindSwitch();

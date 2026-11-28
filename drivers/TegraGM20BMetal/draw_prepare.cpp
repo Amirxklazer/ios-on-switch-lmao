@@ -403,7 +403,8 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             g = geometry(*pl, primitive, first, indexed ? drawIndexCount_ : count, limit);
         else
             g.limit = limit;
-        geometryAnalysis.emplace(geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->geometryPool_));
+        geometryAnalysis.emplace(
+            geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->geometryPool_));
     }
     SWITCH_METAL_ENCODE_BEGIN(variantSpan, Variant);
     // a turned draw of a turned variant's state takes the variant over the generic program's split twin
@@ -686,10 +687,11 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
                 p.m(CT_SELECT, targetSelect(narrow ? 1 : targets));
                 narrowed_ = narrow;
             }
-            bindState(p, *pl);
+            const bool stateEmitted = bindState(p, *pl);
             streamFormatKnown_ = 0;
             clipHeld_ = pl->viewportClip;
-            cb_->clampRangeHeld_ = cb_->clampRangeHeld_ && !pl->namesViewportClipRange;
+            if (stateEmitted)
+                cb_->clampRangeHeld_ = cb_->clampRangeHeld_ && !pl->namesViewportClipRange;
             // a vertex program's Layer selects the slice where it writes one (NVK: the last pre-rasterization stage's)
             if (const uint32_t rtLayer = pl->writesLayer ? kRtLayerFromShader : 0; rtLayer != cb_->rtLayer_) {
                 p.m(NVB197_SET_RT_LAYER, rtLayer);
@@ -807,7 +809,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             p.m(LOAD_CB_OFFSET, 0x48);
             p.nonInc(LOAD_CB, h, 4);
         }
-        if ((pl->heapSlot[0] || pl->heapSlot[1] || pl->heapSlot[2] || pl->heapSlot[3]) &&
+        if (heap && (pl->heapSlot[0] || pl->heapSlot[1] || pl->heapSlot[2] || pl->heapSlot[3]) &&
             descriptorBinding_.heapBindChanged(pl, heapVa, r.heapBytes)) {
             p.inc(CB_SELECTOR_A, {cbufBindBytes(r.heapBytes), uint32_t(heapVa >> 32), uint32_t(heapVa)});
             for (uint32_t k = 0; k < 4; k++)

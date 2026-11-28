@@ -525,6 +525,18 @@ public:
     // The memory no resource holds goes back to the kernel: empty chunks of the pool, of images and of buffers, the kept
     // dedicated ones (the kernel keeps their pages until the work submitted before has completed) and the kept surface
     // imports, which it counts
+    enum class PurgeState : uint8_t {
+        KeepCurrent = 1,
+        NonVolatile = 2,
+        Volatile = 3,
+        Empty = 4,
+    };
+
+    PurgeState setBufferPurgeable(Buffer &b, PurgeState state, bool allowImmediatePark = false);
+    PurgeState setTexturePurgeable(Texture &t, PurgeState state, bool allowImmediatePark = false);
+    bool ensureBufferResident(Buffer &b);
+    bool ensureTextureResident(Texture &t);
+
     struct Trimmed {
         size_t keptImports = 0;
         uint64_t keptImportBytes = 0;
@@ -1409,6 +1421,9 @@ private:
         bool hostTouched = false;
         ChunkPark park = ChunkPark::Live;
         uint64_t parkedVa = 0;
+        uint64_t volatileUsed = 0;
+        uint64_t purgeEpoch = 0;
+        bool volatileParked = false;
     };
 
     struct ParkCandidate {
@@ -1417,11 +1432,16 @@ private:
         uint32_t index = 0;
         Bo bo;
         uint64_t bytes = 0;
+        uint64_t used = 0;
         uint64_t pitchVa = 0;
         uint64_t mapped = 0;
         bool dedicated = false;
+        bool hostTouched = false;
+        bool volatileLive = false;
         bool parked = false;
     };
+
+    class DeferredFrees;
 
     static bool chunkSlotOccupied(const Chunk &ch)
     {
@@ -1429,12 +1449,19 @@ private:
     }
 
     std::vector<Chunk> &chunkVec(ChunkVec vec, uint32_t zetaIndex = 0);
+    static uint32_t chunkPteKind(ChunkVec vec, uint32_t zetaIndex);
+    static uint32_t chunkSetAccess(ChunkVec vec);
     bool hasTransientChunksLocked() const;
     void collectParkableChunksLocked(std::vector<ParkCandidate> &out);
     void finishParkChunks(std::vector<ParkCandidate> &candidates);
     bool tryUnparkChunk(std::unique_lock<gm20b::Mutex> &l, ChunkVec vec, uint32_t zetaIndex, uint64_t bytes,
                         bool dedicated, uint64_t align, uint32_t setAccess, uint32_t &index, bool &resident,
                         uint64_t maxBytes = 0);
+    bool unparkVolatileChunkLocked(std::unique_lock<gm20b::Mutex> &l, ChunkVec vec, uint32_t zetaIndex, uint32_t index);
+    PurgeState setSpanPurgeable(ChunkVec vec, uint32_t zetaIndex, const Span &span, bool &volatileState, bool &purged,
+                                uint64_t &volatileEpoch, PurgeState state, bool allowImmediatePark);
+    bool releaseVolatileSpanLocked(std::unique_lock<gm20b::Mutex> &l, ChunkVec vec, uint32_t zetaIndex, Span &span,
+                                   bool &volatileState, DeferredFrees &deferred);
     void releaseParkedChunksOnClose();
 
     // A role's memory steps: the shared pool chunk (a span over half of one gets its own), a chunk of block-linear images, a
@@ -1546,6 +1573,7 @@ private:
     {
         tscWritten_.fetch_add(1, std::memory_order_release);
     }
+
     HeapHolds heapHolds_ = nullptr;
     bool heapMemory();
     const HeapSet *heapSet(const HeapLayout &layout);
@@ -1877,7 +1905,7 @@ private:
     uint32_t sampleMaskHeld_ = ~0u;  // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
     bool clampRangeHeld_ = false;
     uint32_t clampRange_[2] = {};
-    DepthStencilRegs ds_;            // and its depth/stencil registers
+    DepthStencilRegs ds_;  // and its depth/stencil registers
     uint32_t tiledCacheSize_ = kTiledCacheDefaultSize;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, Import *> surfaces_;
     // The surfaces being imported with lock_ released (importSurface), each owned by its importing thread until it is
@@ -2064,6 +2092,10 @@ private:
     uint64_t l2InvalidatedBeforeCb_ = 0;
     std::map<uint64_t, KindRanges> arenaKindUses_;
     std::map<uint64_t, uint64_t> arenaCrossSeen_;
+    std::atomic<uint64_t> nextTextureDirtyId_{1};
+    std::unordered_map<uint64_t, uint64_t> textureCpuSeen_;
+    std::vector<uint64_t> retiredTextureDirtyIds_;
+    std::atomic<bool> retiredTextureDirtyPending_{false};
 
     uint64_t arenaCrossSeen(uint64_t arenaId) const
     {

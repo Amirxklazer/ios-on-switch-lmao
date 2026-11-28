@@ -24,12 +24,12 @@ bool RenderEncoder::bindsBySegment() const
     return !measuringInline() && cb_->segmentBinds_ < segmentBindBudget(dev_->k_.maxPushes());
 }
 
-void RenderEncoder::bindState(Push &p, const Pipeline &pl)
+bool RenderEncoder::bindState(Push &p, const Pipeline &pl)
 {
     HeldSegment &held = cb_->heldSegment_;
     if (held.holds(pl.segment) && !measuringInline()) {
         SWITCH_METAL_DIAGNOSTIC(cb_->counts_.segmentSkips++);
-        return;
+        return false;
     }
     rasterHeld_.units = Raster::Units::Unknown;
     const auto reselectRoot = [&] {
@@ -47,7 +47,7 @@ void RenderEncoder::bindState(Push &p, const Pipeline &pl)
             held.bound(pl.segment);
         else
             held.lose();
-        return;
+        return true;
     }
     bindSegment(bodies_, bodyStart_, p.at, pl.segment);
     reselectRoot();
@@ -55,6 +55,7 @@ void RenderEncoder::bindState(Push &p, const Pipeline &pl)
     cb_->segmentBinds_++;
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.segmentBinds++);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.segmentWords += pl.segment.words);
+    return true;
 }
 
 void RenderEncoder::writeRaster(Push &p, const Raster &want)

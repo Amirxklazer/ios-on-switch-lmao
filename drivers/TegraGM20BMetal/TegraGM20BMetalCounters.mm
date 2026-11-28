@@ -129,9 +129,6 @@ static id<MTLCounterSampleBuffer> newSamples(SwitchMetalDevice *device, NSUInteg
         (SwitchMetalBuffer *)[(id<MTLDevice>)device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (![(id)storage isKindOfClass:[SwitchMetalBuffer class]] || !storage->_raw.cpu)
         return failed(error, MTLCounterSampleBufferErrorOutOfMemory, "Cannot allocate sample buffer");
-    memset(storage->_raw.cpu, 0, bytes);
-    if (!storage->_raw.wc)
-        cacheLines(storage->_raw.cpu, bytes, false);
     SwitchMetalCounterSampleBuffer *b = [SwitchMetalCounterSampleBuffer new];
     b->_device = device;
     b->_storage = storage;

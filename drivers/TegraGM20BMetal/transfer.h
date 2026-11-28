@@ -64,6 +64,7 @@ public:
 private:
     struct Slot {
         Bo memory;
+        Bo readback;
         uint32_t sequence = 0;
         bool pending = false;
         std::shared_ptr<void> owner;
@@ -85,7 +86,7 @@ private:
     void reset(Kernel &kernel);
     Claim claim();
     Claim open(Kernel &kernel, std::unique_lock<gm20b::UnfairMutex> &serial, gm20b::Mutex &allocationLock,
-               uint64_t bytes);
+               uint64_t bytes, uint64_t readbackBytes = 0);
     bool name(Kernel &kernel, ResourceSet &set, SurfaceList &uses, uint64_t va, uint64_t bytes, bool write,
               uint32_t flags);
     bool submit(Kernel &kernel, ResourceSet &set, Slot &slot, uint64_t offset, const uint32_t *start,

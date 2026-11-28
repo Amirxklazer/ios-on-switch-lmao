@@ -580,4 +580,98 @@ TEST(ClientChunkMemory, ModelEnforcesCpuLeaseParkRefusalAndParkedVmBindOverlap)
               kIOReturnNotReady);
 }
 
+TEST(ClientChunkMemory, StandaloneVolatileBuffersAndTexturesParkOnTrimAndUnparkResidentOrReclaimed)
+{
+    kernel_model::model = {};
+    kernel_model::model.infoFlags |= TegraGM20BInfoBoPark;
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+
+    gm20b::Buffer buf;
+    gm20b::Texture tex;
+    ASSERT_TRUE(dev.createBuffer(128 << 10, buf, false, true));
+    ASSERT_TRUE(dev.createTexture(512, 512, kBgra8, tex, false, true));
+    const uint64_t bufVa = buf.va, texVa = tex.va;
+    uint8_t *const bufCpu = buf.cpu;
+    uint8_t *const texCpu = tex.cpu;
+    ASSERT_NE(bufCpu, nullptr);
+    ASSERT_NE(texCpu, nullptr);
+    bufCpu[0] = 0x42;
+
+    using P = gm20b::Device::PurgeState;
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::KeepCurrent), P::NonVolatile);
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::Volatile), P::NonVolatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::Volatile), P::NonVolatile);
+
+    const unsigned parksBefore = model.parkCalls;
+    dev.trim();
+    EXPECT_GE(model.parkCalls, parksBefore + 2u);
+    gm20b::Device::Held h = {};
+    ASSERT_TRUE(dev.held(h, false));
+    EXPECT_EQ(h.chunks, 0u);
+    EXPECT_EQ(pageProtection(bufCpu), VM_PROT_READ | VM_PROT_WRITE);
+
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::KeepCurrent), P::Empty);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::KeepCurrent), P::Empty);
+
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::NonVolatile), P::Empty);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::NonVolatile), P::Empty);
+    EXPECT_EQ(buf.va, bufVa);
+    EXPECT_EQ(buf.cpu, bufCpu);
+    EXPECT_EQ(tex.va, texVa);
+    EXPECT_EQ(tex.cpu, texCpu);
+    EXPECT_EQ(bufCpu[0], 0x42);
+
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::Volatile), P::NonVolatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::Volatile), P::NonVolatile);
+    dev.trim();
+    const std::vector<uint64_t> parkedHandles = model.parkedOrder;
+    ASSERT_GE(parkedHandles.size(), 2u);
+    ASSERT_EQ(model.reclaimAllParked(), parkedHandles.size());
+
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::NonVolatile), P::Empty);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::NonVolatile), P::Empty);
+    EXPECT_GE(model.unparkReclaimed, 2u);
+    for (uint64_t handle : parkedHandles)
+        EXPECT_EQ(model.bos.count(handle), 0u);
+    EXPECT_EQ(buf.va, bufVa);
+    EXPECT_EQ(buf.cpu, bufCpu);
+    bufCpu[0] = 0x77;
+    EXPECT_EQ(bufCpu[0], 0x77);
+    EXPECT_EQ(model.badUnmaps, 0u);
+
+    const unsigned parksBeforeEmpty = model.parkCalls;
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::Empty, true), P::NonVolatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::Empty, true), P::NonVolatile);
+    EXPECT_GE(model.parkCalls, parksBeforeEmpty + 2u);
+    dev.destroyBuffer(buf);
+    dev.destroyTexture(tex);
+    EXPECT_TRUE(model.parkedOrder.empty());
+    EXPECT_EQ(model.badUnmaps, 0u);
+}
+
+TEST(ClientChunkMemory, ClientBaselineChunkSizesAreBounded)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    gm20b::Buffer small;
+    ASSERT_TRUE(dev.createBuffer(16 << 10, small, false, true));
+    gm20b::Device::Held h = {};
+    ASSERT_TRUE(dev.held(h, false));
+    EXPECT_EQ(h.chunks, 256u << 10);
+
+    std::vector<gm20b::Buffer> many(10);
+    for (gm20b::Buffer &b : many)
+        ASSERT_TRUE(dev.createBuffer(256 << 10, b, false, true));
+    ASSERT_TRUE(dev.held(h, false));
+    EXPECT_LE(h.chunks, 4u << 20);
+
+    for (gm20b::Buffer &b : many)
+        dev.destroyBuffer(b);
+    dev.destroyBuffer(small);
+}
+
 }  // namespace

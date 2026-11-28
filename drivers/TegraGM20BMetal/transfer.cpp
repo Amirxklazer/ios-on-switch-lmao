@@ -141,21 +141,25 @@ bool TextureTransfers::copy(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allo
     if (plane > UINT64_MAX / region.planes)
         return false;
     const uint64_t dataBytes = plane * region.planes;
-    const uint64_t commandOffset = (dataBytes + 255) & ~uint64_t(255);
+    const uint64_t commandOffset = write ? ((dataBytes + 255) & ~uint64_t(255)) : 0;
     const uint64_t commandBytes = uint64_t(region.planes) * 32 * sizeof(uint32_t);
-    if (commandOffset < dataBytes || commandOffset > UINT64_MAX - commandBytes || commandBytes / 4 >= (1u << 21))
+    if ((write && commandOffset < dataBytes) || commandOffset > UINT64_MAX - commandBytes ||
+        commandBytes / 4 >= (1u << 21))
         return false;
     std::unique_lock<gm20b::UnfairMutex> serial(lock_);
-    const Claim opened = open(kernel, serial, allocationLock, commandOffset + commandBytes);
+    const Claim opened = open(kernel, serial, allocationLock, commandOffset + commandBytes, write ? 0 : dataBytes);
     if (!opened)
         return false;
     Slot &slot = *opened;
+    const Bo &stagingBo = write ? slot.memory : slot.readback;
     if (write)
-        moveRows(region, static_cast<uint8_t *>(bytes), row, image, slot.memory.cpu, pitch, plane, true);
+        moveRows(region, static_cast<uint8_t *>(bytes), row, image, stagingBo.cpu, pitch, plane, true);
     auto *start = reinterpret_cast<uint32_t *>(slot.memory.cpu + commandOffset);
     Push push{start, start + commandBytes / sizeof(uint32_t)};
     SurfaceList uses;
-    uses.add(slot.memory.handle, !write);
+    uses.add(slot.memory.handle, false);
+    if (!write)
+        uses.add(stagingBo.handle, true);
     set.view(view_);
     const uint32_t removals = view_.removals;
     recorded_.clear();
@@ -165,7 +169,7 @@ bool TextureTransfers::copy(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allo
             texture.va += z * region.layerBytes;
         else
             texture.layer += z;
-        const CopySurface staging{slot.memory.va + z * plane, uint32_t(pitch)};
+        const CopySurface staging{stagingBo.va + z * plane, uint32_t(pitch)};
         name(kernel, set, uses, texture.va, 1, write, 0);
         const uint32_t remap = write ? region.remapIn : region.remapOut;
         emitCopy(push, write ? staging : texture, write ? texture : staging, gridWidth, gridHeight,
@@ -186,8 +190,16 @@ bool TextureTransfers::copy(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allo
     if (!retire(kernel, serial, slot))
         return false;
     serial.unlock();
+#if defined(__aarch64__)
+    const uintptr_t begin = uintptr_t(stagingBo.cpu) & ~uintptr_t(63);
+    const uintptr_t end = (uintptr_t(stagingBo.cpu) + dataBytes + 63) & ~uintptr_t(63);
+    for (uintptr_t address = begin; address < end; address += 64)
+        __asm__ volatile("dc civac, %0" ::"r"(address) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
     std::atomic_thread_fence(std::memory_order_acquire);
-    moveRows(region, static_cast<uint8_t *>(bytes), row, image, slot.memory.cpu, pitch, plane, false);
+#endif
+    moveRows(region, static_cast<uint8_t *>(bytes), row, image, stagingBo.cpu, pitch, plane, false);
     return true;
 }
 
@@ -238,7 +250,7 @@ TextureTransfers::Claim TextureTransfers::claim()
 // lock_ held through `serial`: the next slot, claimed, its last copy retired, with `bytes` of memory, on a live channel;
 // null: none
 TextureTransfers::Claim TextureTransfers::open(Kernel &kernel, std::unique_lock<gm20b::UnfairMutex> &serial,
-                                               gm20b::Mutex &allocationLock, uint64_t bytes)
+                                               gm20b::Mutex &allocationLock, uint64_t bytes, uint64_t readbackBytes)
 {
     Claim slot = claim();
     const bool killed =
@@ -262,6 +274,14 @@ TextureTransfers::Claim TextureTransfers::open(Kernel &kernel, std::unique_lock<
             return nullptr;
         kernel.free(slot->memory);
         slot->memory = replacement;
+    }
+    if (readbackBytes && slot->readback.bytes < readbackBytes) {
+        std::lock_guard<gm20b::Mutex> allocate(allocationLock);
+        Bo replacement;
+        if (!kernel.alloc(std::max<uint64_t>(0x10000, readbackBytes), false, replacement, 0, 0x10000, false, false))
+            return nullptr;
+        kernel.free(slot->readback);
+        slot->readback = replacement;
     }
     return slot;
 }
@@ -310,6 +330,7 @@ void TextureTransfers::close(Kernel &kernel, gm20b::Mutex &allocationLock)
     for (auto &slot : slots_) {
         std::lock_guard<gm20b::Mutex> allocate(allocationLock);
         kernel.free(slot.memory);
+        kernel.free(slot.readback);
     }
 }
 

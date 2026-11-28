@@ -126,6 +126,13 @@ static std::string currentThreadName()
 
 @end
 
+@interface SurfaceDrawable : RecordingDrawable
+@property (nonatomic, strong) id<MTLTexture> texture;
+@end
+
+@implementation SurfaceDrawable
+@end
+
 namespace {
 
 using namespace drawn;
@@ -1330,6 +1337,58 @@ void compositorEarlyPromisesCoverSurfaceBufferAndTextureBufferWrites()
         EXPECT_EQ(m.imports.count(h), 1u);
 }
 
+void clientSurfaceDrawablePresentsAtScheduledTimeWithWriterPromise()
+{
+    const Opened o = openPacked(false);
+    ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
+    id<MTLTexture> frame = surfaceTarget(o.device);
+    ASSERT_TRUE(frame != nil);
+    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+
+    kernel_model::Model &m = kernel_model::model;
+    FenceGate gate;
+    const kernel_model::HooksCleared cleared;
+    gate.install(m);
+
+    SurfaceDrawable *drawable = [SurfaceDrawable new];
+    drawable.texture = frame;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    drawInto(cb, frame, o.state);
+    [cb presentDrawable:drawable];
+    [cb presentDrawable:drawable atTime:123.5];
+    [cb presentDrawable:drawable afterMinimumDuration:0.032];
+    [cb commit];
+    [cb waitUntilScheduled];
+
+    EXPECT_EQ(drawable.presents, 3) << "IOSurface-backed client drawable must present at scheduled time";
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        ASSERT_EQ(m.promiseCalls.size(), 1u);
+        EXPECT_EQ(m.promiseCalls[0].op, uint32_t(TegraGM20BPromiseMake));
+        ASSERT_EQ(m.promiseCalls[0].handles.size(), 1u);
+        EXPECT_EQ(m.imports.count(m.promiseCalls[0].handles[0]), 1u);
+    }
+
+    const std::vector<RecordedPresent> events = [drawable recorded];
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_EQ(events[0].kind, RecordedPresent::Kind::Immediate);
+    EXPECT_EQ(events[1].kind, RecordedPresent::Kind::AtTime);
+    EXPECT_DOUBLE_EQ(events[1].value, 123.5);
+    EXPECT_EQ(events[2].kind, RecordedPresent::Kind::AfterMinimumDuration);
+    EXPECT_DOUBLE_EQ(events[2].value, 0.032);
+
+    ASSERT_TRUE(gate.waitKernelWait()) << "scheduled client frame must still submit and wait on GPU fence";
+    gate.completeAll(m);
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(drawable.presents, 3);
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        EXPECT_NE(m.jobs.back().flags & TegraGM20BJobFulfills, 0u);
+    }
+}
+
 }  // namespace
 
 TEST(GM20BFacadePresent, TheRenderServersFailedFrameEndsItsProcessWithTheCause)
@@ -1423,4 +1482,9 @@ TEST(GM20BFacadePresent, CompositorSerializesEarlyPromisesOnSameSurface)
 TEST(GM20BFacadePresent, CompositorEarlyPromisesCoverSurfaceBufferAndTextureBufferWrites)
 {
     switch_ios::test::ExpectPassesInFreshProcess(compositorEarlyPromisesCoverSurfaceBufferAndTextureBufferWrites);
+}
+
+TEST(GM20BFacadePresent, ClientSurfaceDrawablePresentsAtScheduledTimeWithWriterPromise)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(clientSurfaceDrawablePresentsAtScheduledTimeWithWriterPromise);
 }

@@ -41,7 +41,7 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
         break;
     case OpKernelClockAnchors:
         if (stage < 3 && c.index < 31)
-            changed = buffers[stage].update([&](auto &bindings) {
+            changed = buffers[stage].update(c.index, [&](auto &bindings) {
                 gm20b::BufferBinding value;
                 value.source = gm20b::BufferBinding::Source::ClockAnchors;
                 value.offset = c.c;

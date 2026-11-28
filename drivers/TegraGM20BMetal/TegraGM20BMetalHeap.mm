@@ -26,8 +26,14 @@ bool arenaKind(MTLStorageMode mode, bool &blockLinear)
 // the device's lock: arena.cpp)
 bool resident(SwitchMetalHeap *h)
 {
-    if (!h || !h->_arena || gRM->raw->restoreArena(h->_arena - 1))
+    if (!h || !h->_arena)
         return true;
+    const bool wasPurged = gRM->raw->arenaPurged(h->_arena - 1);
+    if (gRM->raw->restoreArena(h->_arena - 1)) {
+        if (wasPurged && h->_members && h->_members->hostVisible())
+            h->_members->markCpuDirty();
+        return true;
+    }
     os_log_error(gm20bLog(), "SwitchMetal: a purged heap's pages were not made again (%llu bytes)",
                  (unsigned long long)h->_descriptor.size);
     return false;
@@ -55,6 +61,8 @@ id<MTLBuffer> makeArenaBuffer(SwitchMetalHeap *h, NSUInteger length, MTLResource
         gm20b::HostAccess access;
         if (!gRM->raw->hostAccess(b->_raw, true, access) || !access.finish())
             return nil;
+        if (h->_members)
+            h->_members->markCpuDirty();
     }
     b->_aliasable = offset.has_value();
     return (id<MTLBuffer>)b;
@@ -105,6 +113,8 @@ id<MTLTexture> makeArenaTexture(SwitchMetalHeap *h, MTLTextureDescriptor *d, con
     t->_gm20bOk = true;
     t->_heap = h;
     t->_aliasable = offset.has_value();
+    if (h->_descriptor.storageMode != MTLStorageModePrivate && h->_members)
+        h->_members->markCpuDirty();
     return swizzled((id<MTLTexture>)t, d.swizzle);
 }
 

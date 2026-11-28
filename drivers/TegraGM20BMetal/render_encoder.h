@@ -194,7 +194,7 @@ struct RenderEncoderPass {
     const DepthStencilState *dsState_ = &DepthStencilState::metalDefault();
     uint32_t stencilRef_[2] = {};
     bool dsDirty_ = true;
-    ZcullPass zcull_;  // zcull.h
+    ZcullPass zcull_;                         // zcull.h
     const Pipeline *zcullProgram_ = nullptr;  // the state zcull_ last saw
     Texture *shaderDepth_ = nullptr, *shaderStencil_ = nullptr, *shaderStencilTemp_ = nullptr;
     uint8_t shaderTestsActive_ = 0;
@@ -209,7 +209,7 @@ struct RenderEncoderPass {
     Raster raster_, rasterHeld_;
     bool depthClamp_ = false;
     bool clipDirty_ = true;
-    uint32_t clipHeld_ = 0;  // the channel's SET_VIEWPORT_CLIP_CONTROL since the encoder's first bind
+    uint32_t clipHeld_ = 0;        // the channel's SET_VIEWPORT_CLIP_CONTROL since the encoder's first bind
     uint32_t blendColor_[4] = {};  // Metal's default, (0, 0, 0, 0), until the encoder sets one
     bool blendColorDirty_ = true;
     uint32_t topology_ = ~0u, restart_ = ~0u;
@@ -332,6 +332,16 @@ public:
         return mayFetch_;
     }
 
+    uint32_t areaWidth() const
+    {
+        return areaW_;
+    }
+
+    uint32_t areaHeight() const
+    {
+        return areaH_;
+    }
+
     void setTexture(uint32_t slot, const Texture *t)
     {
         setTexture(2, slot, t);
@@ -351,16 +361,6 @@ public:
     bool turned() const
     {
         return rot_.turned();
-    }
-
-    uint32_t areaWidth() const
-    {
-        return areaW_;
-    }
-
-    uint32_t areaHeight() const
-    {
-        return areaH_;
     }
 
     void setSampler(int stage, uint32_t slot, const Sampler *s)
@@ -641,7 +641,7 @@ private:
     bool drawnWhole(const Pipeline &pl) const;
     void wholeDraw(const Pipeline &pl, bool indexed, uint32_t first, uint32_t count, uint32_t instances,
                    uint32_t baseVertex, uint32_t baseInstance);
-    void bindState(Push &p, const Pipeline &pl);
+    bool bindState(Push &p, const Pipeline &pl);
     bool measuringInline() const;
     bool bindsBySegment() const;
 

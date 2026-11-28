@@ -94,7 +94,7 @@ constexpr uint32_t kEngines =
     TegraGM20BEngine3D | TegraGM20BEngineCompute | TegraGM20BEngineCopy | TegraGM20BEngine2D | TegraGM20BEngineM2MF;
 // A client's first chunk of a kind, and its first heap part, as a share of the role's size: a widget's few surfaces and states
 // fit, and jetsam limits of a few tens of MB leave nothing for a render server's steps.
-constexpr uint64_t kClientFirstShare = 16, kClientHeapFirstShare = 4;
+constexpr uint64_t kClientFirstShare = 4, kClientHeapFirstShare = 4;
 constexpr uint32_t kInvalidateInstruction = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, INSTRUCTION, TRUE),
                    kFlushData = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE),
                    kInvalidateData = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, DATA, TRUE),

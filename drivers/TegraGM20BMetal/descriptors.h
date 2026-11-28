@@ -175,8 +175,12 @@ public:
 
     bool changed(const void *pipeline, uint64_t address)
     {
-        if (pipeline_ != pipeline)
+        if (pipeline_ != pipeline) {
             ubosBound_ = 0;
+            heapBindPipeline_ = nullptr;
+            heapBindVa_ = 0;
+            heapBindBytes_ = 0;
+        }
         if (pipeline_ == pipeline && address_ == address)
             return false;
         pipeline_ = pipeline;
@@ -220,6 +224,12 @@ public:
     {
         pipeline_ = nullptr;
         address_ = 0;
+        heapBound_ = false;
+        heapVa_ = 0;
+        heapBytes_ = 0;
+        heapBindPipeline_ = nullptr;
+        heapBindVa_ = 0;
+        heapBindBytes_ = 0;
         ubosBound_ = 0;
     }
 

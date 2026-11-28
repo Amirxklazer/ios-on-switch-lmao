@@ -45,9 +45,8 @@ struct NativePlanSink {
             if (stage == 3) {
                 compute->setBytesAt(slot, chunk.va + binding.offset, binding.length, &chunk);
             } else {
-                const uint8_t *cpu = binding.shadow
-                                         ? shadowData + binding.shadow - 1
-                                         : (stage == 1 && chunk.wc ? nullptr : chunk.cpu + binding.offset);
+                const uint8_t *cpu = binding.shadow ? shadowData + binding.shadow - 1
+                                                    : (stage == 1 && chunk.wc ? nullptr : chunk.cpu + binding.offset);
                 if (!namedBytesChunk || *namedBytesChunk != binding.chunk) {
                     commands.use(chunk, false);
                     if (namedBytesChunk)
@@ -95,12 +94,14 @@ struct NativePlanSink {
         SWITCH_METAL_ENCODE_COUNT(Applied);
         using R = gm20b::RasterState;
         using gm20b::rasterChanged;
+        using gm20b::rasterCleared;
         if (rasterChanged(next, previous, R::Pipeline, &R::pipeline) ||
             rasterChanged(next, previous, R::Pipeline, &R::nativePipeline) ||
-            rasterChanged(next, previous, R::Pipeline, &R::nativeVariant)) {
+            rasterChanged(next, previous, R::Pipeline, &R::nativeVariant) ||
+            rasterCleared(next, previous, R::Pipeline)) {
             __unsafe_unretained SwitchMetalPipeline *pipeline = (__bridge SwitchMetalPipeline *)next.pipeline;
-            render->setPipeline(nativeOf(next));
-            render->setAlphaControl(pipeline ? pipeline->_alphaControl : 0);
+            render->setPipeline((next.set & R::Pipeline) ? nativeOf(next) : nullptr);
+            render->setAlphaControl((next.set & R::Pipeline) && pipeline ? pipeline->_alphaControl : 0);
         }
         if (rasterChanged(next, previous, R::Scissor, &R::scissor) ||
             rasterChanged(next, previous, R::Scissor, &R::scissors) ||
@@ -115,12 +116,16 @@ struct NativePlanSink {
             } else {
                 render->setScissor(next.scissor[0], next.scissor[1], next.scissor[2], next.scissor[3]);
             }
+        } else if (rasterCleared(next, previous, R::Scissor)) {
+            render->setScissor(0, 0, render->areaWidth(), render->areaHeight());
         }
-        if (!(next.set & ~(R::Pipeline | R::Scissor)))
+        const uint32_t active = next.set | (previous ? previous->set : 0u);
+        if (!(active & ~(R::Pipeline | R::Scissor)))
             return;
-        if (rasterChanged(next, previous, R::DepthStencil, &R::depthStencil)) {
+        if (rasterChanged(next, previous, R::DepthStencil, &R::depthStencil) ||
+            rasterCleared(next, previous, R::DepthStencil)) {
             __unsafe_unretained SwitchMetalDepthStencil *depth = (__bridge SwitchMetalDepthStencil *)next.depthStencil;
-            render->setDepthStencil(depth ? &depth->_raw : nullptr);
+            render->setDepthStencil((next.set & R::DepthStencil) && depth ? &depth->_raw : nullptr);
         }
         if (rasterChanged(next, previous, R::Viewport, &R::viewport) ||
             rasterChanged(next, previous, R::Viewport, &R::viewports) ||
@@ -137,26 +142,29 @@ struct NativePlanSink {
                                     gm20b::stateDouble(next.viewport[2]), gm20b::stateDouble(next.viewport[3]),
                                     gm20b::stateDouble(next.viewport[4]), gm20b::stateDouble(next.viewport[5]));
             }
+        } else if (rasterCleared(next, previous, R::Viewport)) {
+            render->setViewport(0, 0, double(render->areaWidth()), double(render->areaHeight()), 0, 1);
         }
-        if (rasterChanged(next, previous, R::Cull, &R::cull))
+        if (rasterChanged(next, previous, R::Cull, &R::cull) || rasterCleared(next, previous, R::Cull))
             render->setCullMode(uint8_t(next.cull));
-        if (rasterChanged(next, previous, R::Winding, &R::winding))
+        if (rasterChanged(next, previous, R::Winding, &R::winding) || rasterCleared(next, previous, R::Winding))
             render->setWinding(uint8_t(next.winding));
-        if (rasterChanged(next, previous, R::Fill, &R::fill))
+        if (rasterChanged(next, previous, R::Fill, &R::fill) || rasterCleared(next, previous, R::Fill))
             render->setFillMode(uint8_t(next.fill));
-        if (rasterChanged(next, previous, R::DepthClip, &R::depthClip))
+        if (rasterChanged(next, previous, R::DepthClip, &R::depthClip) || rasterCleared(next, previous, R::DepthClip))
             render->setDepthClamp(next.depthClip == MTLDepthClipModeClamp);
-        if (rasterChanged(next, previous, R::Blend, &R::blend)) {
+        if (rasterChanged(next, previous, R::Blend, &R::blend) || rasterCleared(next, previous, R::Blend)) {
             const float values[4] = {gm20b::stateFloat(next.blend[0]), gm20b::stateFloat(next.blend[1]),
                                      gm20b::stateFloat(next.blend[2]), gm20b::stateFloat(next.blend[3])};
             render->setBlendColor(values);
         }
-        if (rasterChanged(next, previous, R::Stencil, &R::stencil))
+        if (rasterChanged(next, previous, R::Stencil, &R::stencil) || rasterCleared(next, previous, R::Stencil))
             render->setStencilReference(next.stencil[0], next.stencil[1]);
-        if (rasterChanged(next, previous, R::DepthBias, &R::depthBias))
+        if (rasterChanged(next, previous, R::DepthBias, &R::depthBias) || rasterCleared(next, previous, R::DepthBias))
             render->setDepthBias(gm20b::stateFloat(next.depthBias[0]), gm20b::stateFloat(next.depthBias[1]),
                                  gm20b::stateFloat(next.depthBias[2]));
-        if (rasterChanged(next, previous, R::Amplification, &R::amplification)) {
+        if (rasterChanged(next, previous, R::Amplification, &R::amplification) ||
+            rasterCleared(next, previous, R::Amplification)) {
             uint32_t viewports[kAmplificationMappings], layers[kAmplificationMappings];
             for (uint32_t k = 0; k < kAmplificationMappings; k++) {
                 viewports[k] = next.amplification[1 + 2 * k];

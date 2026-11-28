@@ -246,8 +246,11 @@ static bool refused(const char *call, gm20b::ArgumentRefusal why, NSUInteger ind
 
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    refused("setBuffer",
-            _encoder.writeBuffer(buffer ? buffer.gpuAddress : 0, buffer ? buffer.length : 0, offset, index), index);
+    if (!refused("setBuffer",
+                 _encoder.writeBuffer(buffer ? buffer.gpuAddress : 0, buffer ? buffer.length : 0, offset, index),
+                 index) &&
+        _buffer)
+        ((SwitchMetalBuffer *)_buffer)->_raw.markCpuDirty();
 }
 
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained[])buffers
@@ -267,7 +270,8 @@ static bool refused(const char *call, gm20b::ArgumentRefusal why, NSUInteger ind
 
 - (void)object:(id)object index:(NSUInteger)index kind:(gm20b::ArgumentKind)kind call:(const char *)call
 {
-    refused(call, _encoder.write(resourceWord(object), index, kind), index);
+    if (!refused(call, _encoder.write(resourceWord(object), index, kind), index) && _buffer)
+        ((SwitchMetalBuffer *)_buffer)->_raw.markCpuDirty();
 }
 
 - (void)objects:(const id __unsafe_unretained[])objects
@@ -381,7 +385,8 @@ static bool refused(const char *call, gm20b::ArgumentRefusal why, NSUInteger ind
 {
     gm20b::ArgumentRefusal why;
     void *at = _encoder.constantData(index, why);
-    refused("constantDataAtIndex", why, index);
+    if (!refused("constantDataAtIndex", why, index) && at && _buffer)
+        ((SwitchMetalBuffer *)_buffer)->_raw.markCpuDirty();
     return at;
 }
 

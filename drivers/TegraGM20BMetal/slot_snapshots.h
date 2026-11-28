@@ -19,6 +19,7 @@ public:
     using Table = std::array<Slot, N>;
     using Chunk = std::array<Slot, K>;
     using Mask = SlotMask<N>;
+    static constexpr Mask kAllSlots = firstSlots<Mask>(N);
     static constexpr size_t kChunks = (N + K - 1) / K;
     static_assert(kChunks <= 32 && 32 % K == 0, "a capture's chunks are one word, a mask word's slots whole chunks");
     using Header = std::array<uint32_t, kChunks>;
@@ -125,17 +126,17 @@ public:
         if (!edit(current_))
             return false;
         ++generation_;
-        pending_ = edited_ = everySlot<Mask>();
+        pending_ = edited_ = kAllSlots;
         return true;
     }
 
     // An edit of slot `slot` alone
     template <typename Edit> bool update(uint32_t slot, Edit edit)
     {
-        if (!edit(current_))
+        if (slot >= N || !edit(current_))
             return false;
         ++generation_;
-        const Mask bit = slot < kMaskSlots<Mask> ? oneSlot<Mask>(slot) : everySlot<Mask>();
+        const Mask bit = oneSlot<Mask>(slot);
         pending_ |= bit;
         edited_ |= bit;
         return true;
@@ -143,9 +144,11 @@ public:
 
     template <typename Edit> void setUnchecked(uint32_t slot, Edit edit)
     {
+        if (slot >= N)
+            return;
         edit(current_[slot]);
         ++generation_;
-        const Mask bit = slot < kMaskSlots<Mask> ? oneSlot<Mask>(slot) : everySlot<Mask>();
+        const Mask bit = oneSlot<Mask>(slot);
         pending_ |= bit;
         edited_ |= bit;
     }
@@ -172,7 +175,7 @@ public:
         }
         index_ = static_cast<uint32_t>(headers_.size());
         headers_.push_back(header);
-        changed_.push_back(pending_);
+        changed_.push_back(pending_ & kAllSlots);
         pending_ = Mask{};
         captured_ = generation_;
         return index_;
@@ -182,19 +185,21 @@ public:
     // next after `from`, every slot otherwise
     Mask changedFrom(uint32_t from, uint32_t index, bool own = false) const
     {
-        return index == from + 1 ? (own ? changed_.own(index) : changed_[index]) : everySlot<Mask>();
+        return index == from + 1 ? (own ? changed_.own(index) : changed_[index]) : kAllSlots;
     }
 
     // Only the slots edited since the last reset differ from the empty table
     void resetCurrent()
     {
-        if (!anySlot(edited_))
+        const Mask edited = edited_ & kAllSlots;
+        if (!anySlot(edited))
             return;
-        forEachSlot(edited_, [&](uint32_t slot) {
-            current_[slot] = Slot{};
+        forEachSlot(edited, [&](uint32_t slot) {
+            if (slot < N)
+                current_[slot] = Slot{};
         });
         ++generation_;
-        pending_ |= edited_;
+        pending_ = (pending_ | edited) & kAllSlots;
         edited_ = Mask{};
     }
 
@@ -203,7 +208,7 @@ public:
         headers_.clear();
         chunks_.clear();
         changed_.clear();
-        pending_ = everySlot<Mask>();
+        pending_ = kAllSlots;
         edited_ = Mask{};
         if (generation_)
             current_ = {};
@@ -260,7 +265,7 @@ private:
     GrowList<Header> headers_;
     GrowList<Chunk> chunks_;
     GrowList<Mask> changed_;
-    Mask pending_ = everySlot<Mask>();
+    Mask pending_ = kAllSlots;
     Mask edited_{};
 };
 

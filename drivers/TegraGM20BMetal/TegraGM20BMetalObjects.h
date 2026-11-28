@@ -637,8 +637,8 @@ struct SwitchMetalRenderSlots {
     NSArray *_doneHandlers;     // its completed handlers, from finish() until they ran
     bool _doneBehindScheduled;  // they run behind its scheduled handlers on the queue's handler queue
     bool _emptyPendingCompletion;
-    std::vector<SwitchMetalDeferredPresent> _deferredPresents, _donePresents;
-    std::atomic<bool> _hasDeferredPresents;
+    std::vector<SwitchMetalDeferredPresent> _deferredPresents, _donePresents, _scheduledPresents;
+    std::atomic<bool> _hasDeferredPresents, _hasScheduledPresents;
     bool _latePresent;
     gm20b::HandlerTurn _scheduledTurn, _turn;
     std::atomic<MTLCommandBufferStatus> _status;
@@ -651,7 +651,8 @@ struct SwitchMetalRenderSlots {
     std::atomic<uint8_t> _enqueueState;  // 0: none, 1: commit claimed queue slot, 2: explicit enqueue pushed to worker
     gm20b::SubmitQueue<void *, SwitchMetalCommandBuffer *>::Reservation _reservation;
     bool _reserved;  // the submit worker's: its reservation made
-    bool _countedUnscheduled, _earlyPromised;
+    bool _countedUnscheduled;
+    std::atomic<bool> _earlyPromised;
     std::vector<size_t> _eventWaits;
     gm20b::EventDeadline::Time _eventStart;
     std::unordered_set<void *> _variantObserved;

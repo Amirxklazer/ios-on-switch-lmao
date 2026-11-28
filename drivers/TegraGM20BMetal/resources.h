@@ -105,6 +105,15 @@ struct Import {
     {
         return kind != 0 && layout.bytes;
     }
+
+    mutable uint64_t cpuDirtyGen = 1;
+    mutable uint64_t cpuSeenGen = 0;
+    mutable uint32_t lastSeed = 0;
+
+    void markCpuDirty() const
+    {
+        __atomic_add_fetch(&cpuDirtyGen, uint64_t(1), __ATOMIC_RELEASE);
+    }
 };
 
 // The first texture's shape a new import asks the kernel the surface's layout with (kernel.h surfaceLayout)
@@ -373,6 +382,16 @@ struct Texture {
     // Metal's rotation of a texture over a surface plane (rotation.h): width and height are the plane's, the frame a pass
     // draws is turned from them
     uint8_t rotation = 0;
+    uint64_t dirtyId = 0;
+    mutable uint64_t cpuDirtyGen = 1;
+    bool volatileState = false;
+    bool purged = false;
+    uint64_t volatileEpoch = 0;
+
+    void markCpuDirty() const
+    {
+        __atomic_add_fetch(&cpuDirtyGen, uint64_t(1), __ATOMIC_RELEASE);
+    }
 };
 
 struct NativeSurface {
@@ -432,6 +451,9 @@ struct Buffer {
     // Bumped on CPU access/uploads; cleared per job once L2_SYSMEM_INVALIDATE covers it.
     mutable uint64_t cpuDirtyGen = 1;
     mutable uint64_t cpuSeenGen = 0;
+    bool volatileState = false;
+    bool purged = false;
+    uint64_t volatileEpoch = 0;
 
     void markCpuDirty() const
     {

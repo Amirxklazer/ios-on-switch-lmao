@@ -420,8 +420,16 @@ void Device::destroyTexture(Texture &t)
     } else if (t.tic) {
         freeTic(t.tic);
     }
-    if (t.zeta)
+    if (t.zeta) {
+        if (!t.arena && !t.import && !t.view) {
+            if (const auto it = ownedZeta_.find(t.va); it != ownedZeta_.end()) {
+                if (releaseVolatileSpanLocked(l, ChunkVec::Zeta, it->second.first, it->second.second, t.volatileState,
+                                              deferred))
+                    ownedZeta_.erase(it);
+            }
+        }
         freeOwnedZeta(t.va, deferred);
+    }
     if (t.chain) {
         for (const uint32_t *tics : {t.chain->levelTic, t.chain->levelCodesTic})
             for (uint32_t level = 0; level < fx::kMaxLevels; level++)
@@ -444,7 +452,15 @@ void Device::destroyTexture(Texture &t)
         probeCompressed.erase(it);
     }
 #endif
+    if (t.dirtyId) {
+        retiredTextureDirtyIds_.push_back(t.dirtyId);
+        retiredTextureDirtyPending_.store(true, std::memory_order_release);
+    }
     releasePrivateCompressed(t, deferred);
+    if (!t.arena && !t.import && !t.view && !t.lease && t.span.valid()) {
+        const ChunkVec vec = t.blockLinear ? ChunkVec::Bl : t.wc ? ChunkVec::Wc : ChunkVec::Pool;
+        releaseVolatileSpanLocked(l, vec, 0, t.span, t.volatileState, deferred);
+    }
     freeSpan(l, t.span, memoryOf(t), t.lease, deferred);
     SWITCH_METAL_DIAGNOSTIC(stats.textureBytes -= t.heldBytes);
     t = {};

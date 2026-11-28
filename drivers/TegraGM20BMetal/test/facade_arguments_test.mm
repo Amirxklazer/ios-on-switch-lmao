@@ -246,4 +246,26 @@ TEST(FacadeResourceIds, AnEncodersSetAndAHeapsTextureAskToo)
     EXPECT_EQ(tables.textureEntryAt(placed).element, 0u) << "a heap's texture is forgotten with it";
 }
 
+TEST(FacadeArgumentEncoder, EncoderWritesMarkArgumentBufferCpuDirty)
+{
+    @autoreleasepool {
+        id<MTLArgumentEncoder> encoder = [facade::device() newArgumentEncoderWithArguments:descriptors()];
+        ASSERT_NE(encoder, nil);
+        id<MTLBuffer> arguments = shared(256), data = shared(64);
+        id<MTLTexture> t = texture();
+        SwitchMetalBuffer *rawBuf = (SwitchMetalBuffer *)arguments;
+        [encoder setArgumentBuffer:arguments offset:0];
+        const uint64_t afterBind = __atomic_load_n(&rawBuf->_raw.cpuDirtyGen, __ATOMIC_ACQUIRE);
+        [encoder setBuffer:data offset:0 atIndex:0];
+        const uint64_t afterBuffer = __atomic_load_n(&rawBuf->_raw.cpuDirtyGen, __ATOMIC_ACQUIRE);
+        EXPECT_GT(afterBuffer, afterBind);
+        [encoder setTexture:t atIndex:1];
+        const uint64_t afterTexture = __atomic_load_n(&rawBuf->_raw.cpuDirtyGen, __ATOMIC_ACQUIRE);
+        EXPECT_GT(afterTexture, afterBuffer);
+        EXPECT_NE([encoder constantDataAtIndex:6], nullptr);
+        const uint64_t afterConstant = __atomic_load_n(&rawBuf->_raw.cpuDirtyGen, __ATOMIC_ACQUIRE);
+        EXPECT_GT(afterConstant, afterTexture);
+    }
+}
+
 }  // namespace

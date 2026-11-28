@@ -116,6 +116,9 @@ static void commandBufferDropped(void *object)
     b->_active = nil;
     if (!completed) {
         b->_deferredPresents.clear();
+        b->_scheduledPresents.clear();
+        b->_hasDeferredPresents.store(false, std::memory_order_relaxed);
+        b->_hasScheduledPresents.store(false, std::memory_order_relaxed);
         b->_residencySets = nil;
         b->_residencySnapshots.clear();
         gm20bRecordingDone(b);
@@ -193,9 +196,8 @@ static void resolveDrawUses(__unsafe_unretained SwitchMetalCommandBuffer *cb, co
                 const auto &binding = plan.buffers[entry.stage - 1].current()[entry.slot];
                 if (binding.source == gm20b::BufferBinding::Source::Buffer)
                     bound.push_back(
-                        {binding.object,
-                         uint8_t(gm20b::ResourceUse::Read |
-                                 (gm20b::bufferStorage(entry) ? gm20b::ResourceUse::Write : 0))});
+                        {binding.object, uint8_t(gm20b::ResourceUse::Read |
+                                                 (gm20b::bufferStorage(entry) ? gm20b::ResourceUse::Write : 0))});
             } else if ((entry.kind == gm20b::EntryTexture || entry.kind == gm20b::EntryTexture3d) &&
                        entry.slot < gm20b::kStageTextures) {
                 const uint32_t at = gm20b::handleStage(entry);
@@ -245,8 +247,9 @@ void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb,
     const SwitchMetalPass &facts = cb->_passes.own(passAt);
     for (uint8_t mask = facts.colorMask; mask; mask &= uint8_t(mask - 1)) {
         const SwitchMetalPass::Color &a = facts.color[__builtin_ctz(mask)];
-        uses.push_back({(__bridge void *)a.texture,
-                        uint8_t(gm20b::ResourceUse::Write | (a.load == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0))});
+        uses.push_back(
+            {(__bridge void *)a.texture,
+             uint8_t(gm20b::ResourceUse::Write | (a.load == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0))});
         if (a.resolve)
             uses.push_back({(__bridge void *)a.resolve, gm20b::ResourceUse::Write});
     }
@@ -583,43 +586,61 @@ static void deferPresent(SwitchMetalCommandBuffer *cb, id<MTLDrawable> drawable,
     }
 }
 
-- (void)presentDrawable:(id<MTLDrawable>)drawable
+static uint64_t drawableSurfaceHandle(id<MTLDrawable> drawable)
 {
+    if (!drawable || ![drawable respondsToSelector:@selector(texture)])
+        return 0;
+    SwitchMetalTexture *tex = gm20bAsTexture([(id)drawable texture]);
+    if (!tex)
+        return 0;
+    while (tex->_kind == SwitchMetalTextureView && tex->_parent)
+        tex = tex->_parent;
+    if (tex->_levelsOwner && tex->_levelsOwner != tex)
+        tex = tex->_levelsOwner;
+    if (!tex->_surface)
+        return 0;
+    if (tex->_raw.import && tex->_raw.import->id && tex->_raw.import->bo.handle)
+        return tex->_raw.import->bo.handle;
+    if (tex->_raw.luma && tex->_raw.luma->import && tex->_raw.luma->import->id && tex->_raw.luma->import->bo.handle)
+        return tex->_raw.luma->import->bo.handle;
+    return 0;
+}
+
+static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable> drawable,
+                                    SwitchMetalDeferredPresent::Kind kind, CFTimeInterval value)
+{
+    if (!drawable)
+        return;
     if (gRM->raw->role() == gm20b::Device::Role::RenderServer) {
-        _presents = true;
-        [self addScheduledHandler:^(id<MTLCommandBuffer> cb) {
-            if (presents(cb))
-                [drawable present];
+        cb->_presents = true;
+        [cb addScheduledHandler:^(id<MTLCommandBuffer> c) {
+            if (presents(c))
+                gm20bRunDeferredPresent({drawable, kind, value});
         }];
         return;
     }
-    deferPresent(self, drawable, SwitchMetalDeferredPresent::Kind::Immediate, 0);
+    if (!cb->_committed.load(std::memory_order_relaxed) && drawableSurfaceHandle(drawable) != 0) {
+        cb->_presents.store(true, std::memory_order_relaxed);
+        cb->_scheduledPresents.push_back({drawable, kind, value});
+        cb->_hasScheduledPresents.store(true, std::memory_order_relaxed);
+        return;
+    }
+    deferPresent(cb, drawable, kind, value);
+}
+
+- (void)presentDrawable:(id<MTLDrawable>)drawable
+{
+    presentDrawableWithKind(self, drawable, SwitchMetalDeferredPresent::Kind::Immediate, 0);
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t
 {
-    if (gRM->raw->role() == gm20b::Device::Role::RenderServer) {
-        _presents = true;
-        [self addScheduledHandler:^(id<MTLCommandBuffer> cb) {
-            if (presents(cb))
-                [drawable presentAtTime:t];
-        }];
-        return;
-    }
-    deferPresent(self, drawable, SwitchMetalDeferredPresent::Kind::AtTime, t);
+    presentDrawableWithKind(self, drawable, SwitchMetalDeferredPresent::Kind::AtTime, t);
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d
 {
-    if (gRM->raw->role() == gm20b::Device::Role::RenderServer) {
-        _presents = true;
-        [self addScheduledHandler:^(id<MTLCommandBuffer> cb) {
-            if (presents(cb))
-                [drawable presentAfterMinimumDuration:d];
-        }];
-        return;
-    }
-    deferPresent(self, drawable, SwitchMetalDeferredPresent::Kind::AfterMinimumDuration, d);
+    presentDrawableWithKind(self, drawable, SwitchMetalDeferredPresent::Kind::AfterMinimumDuration, d);
 }
 
 - (void)enqueue

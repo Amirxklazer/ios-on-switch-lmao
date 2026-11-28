@@ -182,7 +182,8 @@ TEST_F(GM20BTransfer, WhenEverySlotIsHeldACopyTakesANewOne)
     held.join();
     EXPECT_TRUE(uploaded) << "the copy waited for a held slot";
     EXPECT_TRUE(upload.get());
-    EXPECT_EQ(gpu.allocations, 5u);
+    // 4 held readbacks each allocate a WC command BO and a cached readback BO; the 5th upload allocates its WC BO.
+    EXPECT_EQ(gpu.allocations, 9u);
     for (uint32_t i = 0; i < 4; ++i) {
         EXPECT_TRUE(readBack[i]);
         EXPECT_EQ(reads[i], sources[i]);

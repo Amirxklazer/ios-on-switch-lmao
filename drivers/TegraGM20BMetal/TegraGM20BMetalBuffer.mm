@@ -40,9 +40,15 @@
 {
     if (!_raw.hostVisible)
         return nullptr;
+    if ((_raw.volatileState || _raw.purged) && gRM && !gRM->raw->ensureBufferResident(_raw))
+        return nullptr;
     if (![self invalidateForCpu])
         return nullptr;
     _raw.markCpuDirty();
+    if (_raw.import)
+        _raw.import->markCpuDirty();
+    if (_heap && _heap->_members)
+        _heap->_members->markCpuDirty();
     return _raw.cpu;
 }
 
@@ -90,14 +96,23 @@
 {
     (void)range;  // the draws that read it clean what they read (command_buffer.h CommandBuffer::clean)
     _raw.markCpuDirty();
+    if (_raw.import)
+        _raw.import->markCpuDirty();
+    if (_heap && _heap->_members)
+        _heap->_members->markCpuDirty();
 }
 
-// A buffer of its own keeps its pages while it lives: Volatile and Empty keep the contents (a later NonVolatile answers what
-// was asked before, never Empty), which is what a caller that refills on Empty needs. A heap's buffer is its heap's (SwitchMetalHeap).
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
     if (_heap)
         return [(id<MTLHeap>)_heap setPurgeableState:MTLPurgeableStateKeepCurrent];
+    if (gRM && !_raw.arena && !_raw.import && _raw.span.valid()) {
+        const bool idle = gRM->committed.load(std::memory_order_acquire) == 0;
+        const auto prev = gRM->raw->setBufferPurgeable(_raw, gm20b::Device::PurgeState(state), idle);
+        if (state != MTLPurgeableStateKeepCurrent)
+            _purgeable = state;
+        return MTLPurgeableState(prev);
+    }
     const MTLPurgeableState old = _purgeable ? _purgeable : MTLPurgeableStateNonVolatile;
     if (state != MTLPurgeableStateKeepCurrent)
         _purgeable = state == MTLPurgeableStateEmpty ? MTLPurgeableStateVolatile : state;

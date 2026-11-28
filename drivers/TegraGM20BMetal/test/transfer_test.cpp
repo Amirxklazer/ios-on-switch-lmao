@@ -68,6 +68,7 @@ TEST_F(GM20BTransfer, ReadbackWaitsAndPreservesCallerRowPadding)
     ASSERT_TRUE(copy(region, bytes.data(), 40, false));
     EXPECT_EQ(gpu.visibility, gm20b::JobVisibility::External);
     EXPECT_EQ(gpu.waits, 1u);
+    EXPECT_EQ(gpu.readbackAllocations, 1u);
     for (size_t i = 0; i < bytes.size(); ++i)
         EXPECT_EQ(bytes[i], i % 40 < 28 ? 0x49 : 0xab);
 }
