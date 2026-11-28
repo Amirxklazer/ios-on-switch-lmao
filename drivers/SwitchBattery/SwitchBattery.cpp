@@ -103,7 +103,11 @@ enum : uint8_t {
 };
 
 constexpr unsigned kStatusKeep = (1u << 1) | (1u << 3);  // POR, BST; the rest are alert flags
-constexpr uint16_t kConfigAen = 1u << 2;
+constexpr unsigned kStatusVmn = 1u << 8, kStatusSmn = 1u << 10;
+// MAX17047/MAX17050 datasheet, Config (1Dh): Vs (bit 12), Ts (13) and Ss (14) keep the voltage, temperature and SOC
+// alert flags until Status is written; with them clear, Vmn and Smn go again as the cell recovers, before a wake can
+// read why ALRT fell. Horizon leaves 0x7210 (hekate max17050.c), a gauge reset 0x2210. Config is a volatile register.
+constexpr unsigned kConfigAlerts = (1u << 2) | (1u << 12) | (1u << 13) | (1u << 14);  // Aen, Vs, Ts, Ss
 
 // Interrupt lines, all on TegraGPIO (OLED DTB, decompiled: i2c@7000c000 children):
 //   BQ24193 INT   PZ0  interrupts = <0xc8 0x00>; a 256 us active-low pulse per event (datasheet): falling edge.
@@ -187,13 +191,22 @@ int gaugeWrite(uint8_t reg, uint16_t value)
     return tegra_i2c_write(kBus, kGauge, reg, b, sizeof(b));
 }
 
+// The gauge's alerts on and sticky (kConfigAlerts), read-modify-write: a gauge reset since the last arming clears them.
+int gaugeAlertsOn()
+{
+    uint16_t config = 0;
+    int err = gaugeWord(Config, &config);
+    if (!err && (static_cast<unsigned>(config) & kConfigAlerts) != kConfigAlerts)
+        err = gaugeWrite(Config, static_cast<uint16_t>(static_cast<unsigned>(config) | kConfigAlerts));
+    return err;
+}
+
 // Alert on the next 1 % step of RepSOC either way and when the temperature leaves `temperatureWindow` (about a degree
 // around the reading for thermalmonitord, switch_max17050_talrt; within the charge zone's edges while the charger is
 // managed), the voltage window wide open (the DT's maxim,volt-alrt-threshold 0xff00), then clear the alert flags so
 // ALRT releases.
 int armGauge(unsigned percent, uint16_t temperatureWindow)
 {
-    uint16_t config = 0;
     uint16_t status = 0;
     int err = gaugeWrite(SAlrtTh, static_cast<uint16_t>((percent + 1) << 8 | (percent > 1 ? percent - 1 : 0)));
     if (!err)
@@ -201,9 +214,7 @@ int armGauge(unsigned percent, uint16_t temperatureWindow)
     if (!err)
         err = gaugeWrite(TAlrtTh, temperatureWindow);
     if (!err)
-        err = gaugeWord(Config, &config);
-    if (!err && !(config & kConfigAen))
-        err = gaugeWrite(Config, config | kConfigAen);
+        err = gaugeAlertsOn();
     if (!err)
         err = gaugeWord(Status, &status);
     if (!err && (status & ~kStatusKeep))
@@ -577,8 +588,14 @@ int readAll(Reading *r)
 // switch_battery_avg_ma: the last reading's AvgCurrent (mA) and whether external power was in.
 static int gBatteryAvgMa = INT32_MIN;
 static bool gBatteryExternal;
+static bool gPowerIn;
 class SwitchBattery;
 static SwitchBattery *gBatteryService;
+
+constexpr unsigned kCriticalPercent = 2;
+constexpr unsigned kCriticalMilliVolts = 3300;
+constexpr uint16_t kSleepVAlrtCritical = 0xff00u | (kCriticalMilliVolts / 20u);  // VMIN 20 mV/LSB, VMAX disabled
+constexpr uint16_t kSleepSAlrtCritical = 0xff00u | kCriticalPercent;             // SMIN 1 %/LSB, SMAX disabled
 
 extern "C" bool native_aks_device_digest(const char *label, uint8_t out[32]);
 
@@ -597,6 +614,7 @@ class SwitchBattery : public SWITCH_BATTERY_SUPER {
     IOTimerEventSource *timer = nullptr;
     IOInterruptEventSource *alerts[kAlertCount] = {};
     bool published = false;
+    bool asleep = false;  // SC7 entry to its wake: the gauge keeps its sleep windows, nothing re-reads it
     bool serialPublished = false;
     bool reportedFailure = false;
     unsigned alertCount[kAlertCount] = {};
@@ -611,8 +629,9 @@ class SwitchBattery : public SWITCH_BATTERY_SUPER {
     charge::Decision decision = charge::decide(charge::Zone::Cold, charge::Requests{});
     bool wasExternal = false;  // power in (not ours) as of the last reading: an attach is a wake source
     int lastCentiCelsius = 0;  // the last reading's battery temperature
-    bool appliedPd = false;    // PD owns the input limit or Hi-Z until its conservative budget is restored.
-    bool boosting = false;     // this boot's OTG boost, as of the last reading
+    unsigned lastPercent = 100, lastMilliVolts = 4000;
+    bool appliedPd = false;  // PD owns the input limit or Hi-Z until its conservative budget is restored.
+    bool boosting = false;   // this boot's OTG boost, as of the last reading
     bool statsDue = true;
     unsigned refreshes = 0, lostInARow = 0;
     uint64_t pdWord = 0;               // SwitchPD's last state (packPd), written on its work loop
@@ -903,6 +922,8 @@ bool SwitchBattery::refresh()
     reportedFailure = false;
     storeTemperature(true, r.milliCelsius);
     lastCentiCelsius = r.centiCelsius;
+    lastPercent = r.percent;
+    lastMilliVolts = r.millivolts;
     const PdSnapshot pd = unpackPd(__atomic_load_n(&pdWord, __ATOMIC_ACQUIRE));
     if (managed) {
         manage(r);
@@ -924,9 +945,14 @@ bool SwitchBattery::refresh()
     const bool charging = r.charging && !inflowOff;
     setBatteryInstalled(true);
     setExternalConnected(r.external && !inflowOff);
+    const bool powerIn = r.external && !inflowOff;
+    if (__atomic_exchange_n(&gPowerIn, powerIn, __ATOMIC_RELEASE) != powerIn)
+        switch_thermal_dock_changed();
     setExternalChargeCapable(r.external && !inflowOff);
     setIsCharging(charging);
-    setAtCriticalLevel(false);
+    const bool critical =
+        !r.external && (r.percent <= kCriticalPercent || (r.millivolts > 0 && r.millivolts <= kCriticalMilliVolts));
+    setAtCriticalLevel(critical);
     setCurrentCapacity(r.percent);
     setMaxCapacity(100);
     setVoltage(r.millivolts);
@@ -936,7 +962,10 @@ bool SwitchBattery::refresh()
     storeGauge(r.qh, r.avgMilliamps, r.milliamps, r.millivolts);
     setCycleCount(r.cycles);
     setKey(kIOPMFullyChargedKey, r.full ? kOSBooleanTrue : kOSBooleanFalse);
-    setKey("AppleRawExternalConnected", (r.external || (inflowOff && pd.plugged)) ? kOSBooleanTrue : kOSBooleanFalse);
+    // With the input off, a plugged partner is external power unless our boost feeds it: then the battery pays for the
+    // port and nothing comes in.
+    const bool rawExternal = r.external || (inflowOff && pd.plugged && !__atomic_load_n(&gBoosting, __ATOMIC_RELAXED));
+    setKey("AppleRawExternalConnected", rawExternal ? kOSBooleanTrue : kOSBooleanFalse);
     // What iPadOS reads back about the charge ([IOS-PS], [IOS-TLC], [IOS-CLTM]); nothing claimed without the decision.
     const uint32_t notCharging = zoneControl && r.external && !charging ? decision.notChargingReason : 0;
     setKeyNumber("NotChargingReason", notCharging);
@@ -1348,17 +1377,30 @@ IOReturn SwitchBattery::request(const OSDictionary *dict)
 // nvidia,pmc-wakeup event 27); switchroot's bq2419x keeps charging in suspend with its last settings.
 void SwitchBattery::sleep(bool entering)
 {
+    asleep = entering;
     if (!entering) {
+        for (auto *alert : alerts) {
+            if (alert)
+                alert->enable();
+        }
         if (published)
             timer->setTimeoutMS(kSettleMS);  // what changed while asleep, and the normal windows
         return;
     }
+    for (auto *alert : alerts) {
+        if (alert)
+            alert->disable();
+    }
     timer->cancelTimeout();
     const uint16_t window = zoneControl ? charge::temperatureWindow(zone, lastCentiCelsius) : 0x7f80;
+    const uint16_t sAlrt = (!wasExternal && lastPercent > kCriticalPercent) ? kSleepSAlrtCritical : 0xff00u;
+    const uint16_t vAlrt = (!wasExternal && lastMilliVolts > kCriticalMilliVolts + 40u) ? kSleepVAlrtCritical : 0xff00u;
     uint16_t status = 0;
-    int err = gaugeWrite(SAlrtTh, 0xff00);
+    int err = gaugeAlertsOn();
     if (!err)
-        err = gaugeWrite(VAlrtTh, 0xff00);
+        err = gaugeWrite(SAlrtTh, sAlrt);
+    if (!err)
+        err = gaugeWrite(VAlrtTh, vAlrt);
     if (!err)
         err = gaugeWrite(TAlrtTh, window);
     if (!err)
@@ -1531,7 +1573,7 @@ void SwitchBattery::restoreStored()
 void SwitchBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
 {
     auto *self = OSDynamicCast(SwitchBattery, owner);
-    if (!self)
+    if (!self || self->asleep)
         return;
     if (self->published) {
         ++self->refreshes;
@@ -1555,6 +1597,22 @@ extern "C" int switch_battery_avg_ma(bool *external)
     if (external)
         *external = __atomic_load_n(&gBatteryExternal, __ATOMIC_RELAXED);
     return __atomic_load_n(&gBatteryAvgMa, __ATOMIC_RELAXED);
+}
+
+extern "C" bool switch_battery_power_in(void)
+{
+    return __atomic_load_n(&gPowerIn, __ATOMIC_ACQUIRE);
+}
+
+// SC7 entry cleared the gauge's alert flags and left only the critical thresholds armed, sticky (sleep), so a
+// minimum-voltage or minimum-SOC flag set now is this sleep's.
+extern "C" bool switch_battery_wake_critical(void)
+{
+    uint16_t status = 0;
+    const int err = gaugeWord(Status, &status);
+    if (err)
+        IOLog("SwitchBattery: gauge status not read at wake (I2C %d)\n", err);
+    return err == 0 && (static_cast<unsigned>(status) & (kStatusVmn | kStatusSmn)) != 0u;
 }
 
 extern "C" int switch_battery_start(void)

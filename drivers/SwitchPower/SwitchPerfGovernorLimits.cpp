@@ -9,11 +9,22 @@
 #include "SwitchPerfGovernorState.h"
 #include "SwitchPower.h"
 
+extern "C" __attribute__((weak)) void switch_gpu_mode_notify(int game_mode, int lpm)
+{
+    (void)game_mode;
+    (void)lpm;
+}
+
+extern "C" __attribute__((weak)) void switch_thermal_dock_changed(void)
+{}
+
 namespace {
 constexpr uint64_t kBootFallbackUs = switchperf::kBootFallbackSeconds * 1000000ULL;  // uptime (SwitchPerfGovernor.h)
+constexpr uint32_t kLpmCpuMaxKhz = 1224000u;
 
 uint32_t gFloorMv, gCapMv;  // the DFLL's thermal floor and cap last given to limits() (0: none)
 uint32_t gCltm = 0x10000u;  // thermalmonitord's CPU ceiling, a 16.16 share of the top clock (atomic: set before start)
+uint32_t gBudgetKhz;        // unified sustained thermal budget ceiling in kHz (0: none)
 bool gClipNoted;            // a thermal limit clipped the boot window: one line
 
 struct Clip {
@@ -41,6 +52,16 @@ Clip publishLimits(uint64_t now)
     const unsigned cltm = switch_gov_index_at_fraction(in.khz, in.count, share);
     if (cltm < hi)
         hi = cltm;
+    uint32_t capKhz = __atomic_load_n(&gBudgetKhz, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&switchperf::gLowPowerMode, __ATOMIC_RELAXED) && (!capKhz || kLpmCpuMaxKhz < capKhz))
+        capKhz = kLpmCpuMaxKhz;
+    if (capKhz) {
+        unsigned budgetIdx = 0;
+        while (budgetIdx + 1 < in.count && in.khz[budgetIdx + 1] <= capKhz)
+            ++budgetIdx;
+        if (budgetIdx < hi)
+            hi = budgetIdx;
+    }
     Clip clip = {};
     if (hi < top && now < __atomic_load_n(&switchperf::gBootUntil, __ATOMIC_RELAXED) && !gClipNoted) {
         gClipNoted = true;
@@ -80,6 +101,8 @@ IOLock *gThreadLock;
 alignas(64) uint32_t gLimits;
 uint64_t gBootUntil;
 bool gBootDone;
+bool gLowPowerMode;
+bool gLowLatencyAudio;
 }  // namespace switchperf
 
 // start(), before it sets gRunning. gThreadLock and gBootDone are stored and loaded sequentially consistent here and in
@@ -151,6 +174,60 @@ extern "C" unsigned int switch_perf_cltm_ceiling(uint32_t fraction16)
     noteClip(clip);
     return khz;
 }
+
+static void republishLimits()
+{
+    IOLock *lock = __atomic_load_n(&switchperf::gThreadLock, __ATOMIC_SEQ_CST);
+    if (!lock || !switchperf::running())
+        return;
+    const uint64_t now = mach_absolute_time();
+    IOLockLock(lock);
+    const Clip clip = publishLimits(now);
+    IOLockUnlock(lock);
+    wakeIfMoved(now);
+    noteClip(clip);
+}
+
+extern "C" void switch_perf_thermal_budget_khz(uint32_t max_khz)
+{
+    if (__atomic_exchange_n(&gBudgetKhz, max_khz, __ATOMIC_SEQ_CST) != max_khz)
+        republishLimits();
+}
+
+extern "C" bool switch_perf_low_power_mode(void)
+{
+    return __atomic_load_n(&switchperf::gLowPowerMode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void switch_perf_set_low_power_mode(bool on)
+{
+    if (__atomic_exchange_n(&switchperf::gLowPowerMode, on, __ATOMIC_SEQ_CST) == on)
+        return;
+    republishLimits();
+    const bool game = __atomic_load_n(&switchperf::gGameModeActive, __ATOMIC_ACQUIRE);
+    switch_gpu_mode_notify(game ? 1 : 0, on ? 1 : 0);
+    switch_emc_power_mode(on, game);
+    switch_thermal_dock_changed();
+}
+
+extern "C" bool switch_perf_low_latency_audio(void)
+{
+    return __atomic_load_n(&switchperf::gLowLatencyAudio, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void switch_perf_set_low_latency_audio(bool on)
+{
+    __atomic_store_n(&switchperf::gLowLatencyAudio, on, __ATOMIC_RELEASE);
+}
+
+#if DEVELOPMENT || DEBUG
+extern "C" uint32_t switch_perf_cpu_cap_khz(void)
+{
+    if (!switchperf::running())
+        return 0;
+    return switchperf::khzAt(switchperf::ceiling());
+}
+#endif
 
 // System Boot Complete (XNU IOPMrootDomain, its thread): the boot window ends, once per boot, with one line.
 void switchperf::bootDone()

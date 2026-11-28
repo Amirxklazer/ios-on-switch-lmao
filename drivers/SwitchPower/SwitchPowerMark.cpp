@@ -19,6 +19,11 @@
 #include "SwitchMAX77620.h"
 #include "SwitchThermalRecord.h"
 
+// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
+extern "C" boolean_t preemption_enabled(void);
+// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
+extern "C" unsigned panic_active(void);
+
 namespace {
 uint64_t gQuietAt;  // mach_absolute_time() from which the RTC takes register writes and updates again (atomic)
 bool gThermalHeld;  // a thermal shutdown's record is in ALARM2: no mark replaces it (atomic)
@@ -220,13 +225,31 @@ extern "C" void switch_pmic_mark_now(uint8_t code)
         return;
     rtcQuiet(false);
     (void)writeMark(rawWrite, code);
+    rtcQuiet(false);  // wait out the 16 ms UDR latch before PSCI_SYSTEM_SUSPEND drops rails
 }
 
-// ALARM2_DATE alone (1 + the flags), then UDR: the code and the count stay as the last mark left them.
+// ALARM2_DATE alone (1 + the flags), then UDR: the code and the count stay as the last mark left them. In thread
+// context (the shutdown deadline) a mark being written finishes first: gLock's holders wait only for an RTC update and
+// I2C5 transfers, all bounded until SwitchPMIC's final transfers keep I2C5, and no mark is written after those.
 extern "C" void switch_pmic_flag_now(uint8_t flag)
 {
     if (!gCall || __atomic_load_n(&gThermalHeld, __ATOMIC_ACQUIRE))
         return;
+    if (preemption_enabled() && !panic_active()) {
+        IOLockLock(gLock);
+        if (!__atomic_load_n(&gThermalHeld, __ATOMIC_ACQUIRE)) {
+            gFlags = static_cast<uint8_t>((unsigned{gFlags} | flag) & 0x3u);
+            rtcQuiet(true);
+            int err = threadWrite(alarm2(DATE), static_cast<uint8_t>(1u + gFlags));
+            if (!err)
+                err = threadWrite(RTC_UPDATE0, gUpdate0 | kRtcWriteUpdate);
+            rtcUpdated();
+            if (err)
+                IOLog("SwitchPowerTrail: flag %u not written (I2C5 %d)\n", flag, err);
+        }
+        IOLockUnlock(gLock);
+        return;
+    }
     gFlags = static_cast<uint8_t>((unsigned{gFlags} | flag) & 0x3u);
     rtcQuiet(false);
     if (!rawWrite(alarm2(DATE), static_cast<uint8_t>(1u + gFlags)))

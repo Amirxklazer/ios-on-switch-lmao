@@ -36,6 +36,7 @@ struct Display {
     static constexpr uint32_t kGeneralUpdate = 1 << 8, kWinAUpdate = 1 << 9, kWinBUpdate = 1 << 10;
     static constexpr uint32_t kGeneralActReq = 1, kWinAActReq = 2, kWinBActReq = 4;
     static constexpr uint32_t kWinAUnderflowInt = 1 << 8, kWinBUnderflowInt = 1 << 9;
+    static constexpr uint32_t kWinbufMemfetchReset = 1u;
     static constexpr unsigned kLatchFrames = 6, kDirectUnderflowFrames = 3, kUnderflowFrames = 12;
 
     enum Reg {
@@ -47,6 +48,7 @@ struct Display {
         kWinbufHOffset,
         kWinOptions,
         kWinbufStartAddr,
+        kWinbufMemfetchControl,
         kDcIntStatus,
         kDcIntEnable,
         kDcStateControl,
@@ -116,7 +118,7 @@ struct Display {
     unsigned underflowRun = 0, pitchChecks = 0, hooks = 0, barriers = 0, deadlineArms = 0;
     unsigned marksWritten = 0, tapeStops = 0, presents = 0, latched = 0, planeStages = 0;
     uint32_t notedUnderflow = 0, underflowCounts[3] = {};
-    unsigned memoryPlans = 0;
+    unsigned memoryPlans = 0, windowUnderflowClears = 0;
 
     Display()
     {
@@ -279,6 +281,15 @@ struct Display {
         notedUnderflow |= latched;
     }
 
+    void clearWindowUnderflow(unsigned w)
+    {
+        if (w < 3) {
+            dc.values[kWinbufUnderflow] = 0;
+            underflowCounts[w] = 0;
+            ++windowUnderflowClears;
+        }
+    }
+
     void applyUiMemoryPlan()
     {
         ++memoryPlans;
@@ -322,6 +333,7 @@ TEST(ScanoutStart, FirstPitchDirectInitializesThenRetiresAtFrameEnd)
     EXPECT_FALSE(d.rotationLatched);
     EXPECT_EQ(d.ring.pending, Display::kSlot0);
     EXPECT_EQ(d.dc.values[Display::kWinbufStartAddr], 0x10000000u);
+    EXPECT_EQ(d.dc.values[Display::kWinbufMemfetchControl], Display::kWinbufMemfetchReset);
     EXPECT_EQ(d.dc.values[Display::kWinbufSurfaceKind], 0u);
     EXPECT_EQ(d.dc.values[Display::kWinLineStride], 2944u);
     EXPECT_EQ(d.dc.values[Display::kDcRegActControl], 0x40u);
@@ -335,9 +347,14 @@ TEST(ScanoutStart, FirstPitchDirectInitializesThenRetiresAtFrameEnd)
     EXPECT_EQ(d.marksWritten, 1u);
     EXPECT_EQ(d.retired, 0u);
     EXPECT_EQ(d.tapeStops, 0u);
+    d.dc.values[Display::kWinbufUnderflow] = 0x8u;
+    d.underflowCounts[0] = 0x8u;
     d.flipRequest = 999;
     d.frameEnd(true);
     EXPECT_TRUE(d.rotationLatched);
+    EXPECT_EQ(d.windowUnderflowClears, 1u);
+    EXPECT_EQ(d.dc.values[Display::kWinbufUnderflow], 0u);
+    EXPECT_EQ(d.underflowCounts[0], 0u);
     EXPECT_EQ(d.ring.front, Display::kSlot0);
     EXPECT_EQ(d.ring.pending, Display::kNoBuffer);
     EXPECT_EQ(d.retired, 41u);

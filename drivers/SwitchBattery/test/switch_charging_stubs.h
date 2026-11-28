@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#define LIBKERN_RETURNS_NOT_RETAINED
+
 using IOReturn = int;
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnNoResources = 0x2be;

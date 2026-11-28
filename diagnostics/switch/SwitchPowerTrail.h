@@ -83,7 +83,8 @@ void switch_power_trail_mark_flush(void);
 // suspended or not yet resumed): polled I2C5 (tegra_i2c_raw_write), about 0.5 ms, after up to 16 ms spun out while the
 // RTC finishes the previous update. Not while a thread-context mark is being written.
 void switch_power_trail_mark_now(unsigned code);
-// A SWITCH_MARK_FLAG_* on the mark in the RTC, as mark_now writes (and in the same contexts); the code stays.
+// A SWITCH_MARK_FLAG_* on the mark in the RTC; the code stays. Thread context (the shutdown deadline): after any mark
+// being written, through TegraI2C. Interrupts off (a panic): as mark_now writes.
 void switch_power_trail_flag_now(unsigned flag);
 
 // SwitchPanicSave.c: the region's trail slice, at its init (the last boot's lines are read before any is written);

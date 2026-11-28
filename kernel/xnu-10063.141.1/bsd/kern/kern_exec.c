@@ -416,6 +416,8 @@ static errno_t exec_handle_exception_port_actions(const struct image_params *img
     const struct exec_port_actions *port_actions);
 extern int switch_boot_band_classify(const char *path);
 extern void switch_boot_band_spawned(task_t task, int band_class);
+extern void switch_task_mark_ui_critical(task_t task);
+#include <switch/ui_critical_tg.h>
 #if DEVELOPMENT || DEBUG
 extern void switch_stall_exec(thread_t thread);
 #endif
@@ -2428,6 +2430,7 @@ encapsulated_binary:
 		 * band after this returns, find ip_strings NULL (r7p8: "0 processes held").
 		 */
 		imgp->ip_switch_band = switch_boot_band_classify(imgp->ip_strings + strlen(EXECUTABLE_KEY));
+		imgp->ip_switch_ui_critical = switch_ui_critical_exec_path(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 
 		/*
 		 * Switch: an app is starting (its executable sits in a .app bundle: /Applications, the containers'
@@ -4702,6 +4705,9 @@ bad:
 	 * the class was taken in exec_activate_image, which has freed the path by now). */
 	if (error == 0 && imgp->ip_new_thread != THREAD_NULL) {
 		switch_boot_band_spawned(get_threadtask(imgp->ip_new_thread), imgp->ip_switch_band);
+		if (imgp->ip_switch_ui_critical) {
+			switch_task_mark_ui_critical(get_threadtask(imgp->ip_new_thread));
+		}
 #if DEVELOPMENT || DEBUG
 		switch_stall_exec(imgp->ip_new_thread);
 #endif
@@ -5387,6 +5393,9 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
 	/* Switch: the boot band for execve() too (xpcproxy may exec the daemon in place; switch_boot_band.c). */
 	if (!error && imgp->ip_new_thread != THREAD_NULL) {
 		switch_boot_band_spawned(new_task, imgp->ip_switch_band);
+		if (imgp->ip_switch_ui_critical) {
+			switch_task_mark_ui_critical(new_task);
+		}
 #if DEVELOPMENT || DEBUG
 		switch_stall_exec(imgp->ip_new_thread);
 #endif

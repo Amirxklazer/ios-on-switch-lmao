@@ -25,6 +25,64 @@ using testing::Not;
 
 namespace {
 
+std::string stripComments(const std::string &src)
+{
+    std::string out = src;
+
+    enum {
+        kCode,
+        kLine,
+        kBlock,
+        kStr,
+        kChr
+    } st = kCode;
+
+    for (size_t i = 0; i < out.size(); ++i) {
+        const char c = out[i];
+        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
+        switch (st) {
+        case kCode:
+            if (c == '/' && next == '/') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kLine;
+            } else if (c == '/' && next == '*') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kBlock;
+            } else if (c == '"') {
+                st = kStr;
+            } else if (c == '\'') {
+                st = kChr;
+            }
+            break;
+        case kLine:
+            if (c == '\n')
+                st = kCode;
+            else
+                out[i] = ' ';
+            break;
+        case kBlock:
+            if (c == '*' && next == '/') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kCode;
+            } else if (c != '\n') {
+                out[i] = ' ';
+            }
+            break;
+        case kStr:
+        case kChr:
+            if (c == '\\')
+                ++i;
+            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
+                st = kCode;
+            break;
+        }
+    }
+    return out;
+}
+
 // Where `needle` starts in `text` (a failure and npos when it is not there).
 size_t at(const std::string &text, const std::string &needle)
 {
@@ -593,4 +651,36 @@ TEST(SwitchUsbHostSource, MapperHoldsNoDescriptor)
         EXPECT_THAT(body, Not(HasSubstr("->retain()"))) << function;
         EXPECT_THAT(body, Not(HasSubstr("->release()"))) << function;
     }
+}
+
+TEST(SwitchUsbHostSource, SleepAndHaltWaitOutTheRolePass)
+{
+    const std::string usb = stripComments(SourceText("../SwitchUSB.cpp"));
+    EXPECT_TRUE(Block(usb, "extern \"C\" void switch_usb_suspend(").startsWith("holdRoleThread(gSleeping,"));
+    EXPECT_TRUE(Block(usb, "extern \"C\" void switch_usb_shutdown(").startsWith("holdRoleThread(gShuttingDown,"));
+    const auto hold = Block(usb, "void holdRoleThread(bool &stop, const char *why)");
+    EXPECT_TRUE(hold.before("IOLockLock(gLock); __atomic_store_n(&stop, true, __ATOMIC_RELEASE); IOLockUnlock(gLock);",
+                            "thread_call_cancel(gRoleCall);"));
+    EXPECT_TRUE(hold.before("thread_call_cancel(gRoleCall);", "IOLockSleepDeadline(gLock, &gApplyingRole, deadline,"));
+    EXPECT_TRUE(hold.endsWith("if (running) IOLog(\"SwitchUSB: %s with a role pass still running after %u ms\\n\", "
+                              "why, kRolePassMS);"));
+    const auto apply = Block(usb, "void applyRole(thread_call_param_t, thread_call_param_t)");
+    EXPECT_TRUE(apply.startsWith("IOLockLock(gLock); if (gSleeping || gShuttingDown) { IOLockUnlock(gLock); return; } "
+                                 "gApplyingRole = true;"));
+    EXPECT_TRUE(
+        apply.before("} else { if (roleStopping()) return; char why[160]", "switchxhci_start(why, sizeof(why))"));
+    EXPECT_TRUE(apply.between("switchxhci_start(why, sizeof(why))", "applyLanes(attached);")
+                    .has("if (roleStopping()) return; if (gHostTeardown) {"));
+}
+
+TEST(SwitchUsbHostSource, HaltArmsNoRemoteWake)
+{
+    const auto shutdown =
+        Block(stripComments(SourceText("../SwitchUSB.cpp")), "extern \"C\" void switch_usb_shutdown(");
+    EXPECT_EQ(shutdown.count("switchxhci_halt();"), 1u);
+    EXPECT_EQ(shutdown.count("switchxhci_sleep("), 0u);
+    const auto halt = Block(stripComments(SourceText("../SwitchXHCIEvents.cpp")), "void switchxhci_halt()");
+    EXPECT_TRUE(halt.has("->systemSleep(true);"));
+    EXPECT_EQ(halt.count("armRemoteWake("), 0u);
+    EXPECT_EQ(halt.count("saveContext("), 0u);
 }

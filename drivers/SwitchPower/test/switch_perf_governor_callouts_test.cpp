@@ -110,6 +110,9 @@ protected:
         ASSERT_NE(gCallbacks.load(), nullptr);
         switch_perf_hint(SWITCH_PERF_HINT_BOOT_DONE);
         switch_perf_cltm_ceiling(0x10000);
+        switch_perf_thermal_budget_khz(0);
+        switch_perf_set_low_power_mode(false);
+        switch_perf_set_low_latency_audio(false);
         switchperf::limits(0, 0);
         own();
     }
@@ -272,6 +275,9 @@ void switch_emc_tick(uint64_t, uint64_t busy)
 void switch_emc_retick(void)
 {}
 
+void switch_emc_power_mode(bool, bool)
+{}
+
 int switch_battery_avg_ma(bool *)
 {
     return INT32_MIN;
@@ -398,14 +404,18 @@ TEST_F(SwitchPerfCallouts, ThermalLimitsApplyAtOnce)
 TEST_F(SwitchPerfCallouts, EveryContextAtOnce)
 {
     std::atomic<bool> stop{false};
+    std::atomic<uint64_t> maxAt{gNow.load()};
     std::vector<std::thread> threads;
     for (uint32_t cpu = 0; cpu < 4; ++cpu) {
-        threads.emplace_back([&stop, cpu] {
+        threads.emplace_back([&stop, &maxAt, cpu] {
             tCpu = static_cast<int>(cpu);
             uint64_t at = gNow.load();
             for (unsigned i = 0; !stop.load(std::memory_order_relaxed); ++i) {
                 at += 100'000 + cpu * 1000;
                 contextSwitch(cpu, i & 1, at);
+            }
+            uint64_t seen = maxAt.load(std::memory_order_relaxed);
+            while (at > seen && !maxAt.compare_exchange_weak(seen, at, std::memory_order_relaxed)) {
             }
         });
     }
@@ -436,6 +446,8 @@ TEST_F(SwitchPerfCallouts, EveryContextAtOnce)
     stop.store(true);
     for (std::thread &thread : threads)
         thread.join();
+    if (maxAt.load() > gNow.load())
+        gNow.store(maxAt.load() + kMs);
     EXPECT_EQ(outOfRange.load(), 0u);
 }
 
@@ -548,4 +560,74 @@ TEST(SwitchPerfBootWindow, TheFallbackWakesTheOwnerWhenTheClockStays)
         EXPECT_EQ(gEmcHint.load(), unsigned{SWITCH_PERF_HINT_BOOT_DONE});
         switchperf::stop();
     });
+}
+
+TEST_F(SwitchPerfCallouts, GameModeThreadGroupCallbacksAreLockFree)
+{
+    thread_group_data tg = {42, nullptr, 0, 0x800u};
+    tCounts = {};
+    const std::string blocked = asCallout([&] {
+        gCallbacks.load()->thread_group_flags_update(&tg);
+    });
+    EXPECT_EQ(blocked, "");
+    EXPECT_EQ(tCounts.locks, 0u);
+    EXPECT_TRUE(switch_perf_game_mode());
+
+    tg.thread_group_flags = 0;
+    EXPECT_EQ(asCallout([&] {
+                  gCallbacks.load()->thread_group_flags_update(&tg);
+              }),
+              "");
+    EXPECT_FALSE(switch_perf_game_mode());
+
+    tg.thread_group_flags = 0x800u;
+    gCallbacks.load()->thread_group_init(&tg);
+    EXPECT_TRUE(switch_perf_game_mode());
+    gCallbacks.load()->thread_group_deinit(&tg);
+    EXPECT_FALSE(switch_perf_game_mode());
+}
+
+TEST_F(SwitchPerfCallouts, LowPowerModeAndThermalBudgetClampCpuCeiling)
+{
+    load(100, 2);
+    ASSERT_EQ(own(), kTop);
+
+    switch_perf_thermal_budget_khz(1428000u);
+    EXPECT_EQ(kKhz[own()], 1428000u);
+
+    switch_perf_set_low_power_mode(true);
+    EXPECT_TRUE(switch_perf_low_power_mode());
+    EXPECT_EQ(kKhz[own()], 1224000u);
+
+    switch_perf_set_low_power_mode(false);
+    EXPECT_FALSE(switch_perf_low_power_mode());
+    load(100, 1);
+    EXPECT_EQ(kKhz[own()], 1428000u);
+
+    switch_perf_thermal_budget_khz(0);
+    load(100, 1);
+    EXPECT_EQ(own(), kTop);
+}
+
+TEST_F(SwitchPerfCallouts, LowLatencyAudioOverridesLowPowerHoldShortening)
+{
+    load(5, 45);
+    own();
+    switch_perf_set_low_power_mode(true);
+    switch_perf_set_low_latency_audio(false);
+    gNow += kMs;
+    switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+    EXPECT_EQ(kKhz[own()], 1224000u);
+    // In LPM without low-latency audio, touch hold is 300 ms + 280 ms down-hold = 580 ms: expires by 608 ms.
+    load(5, 76);
+    EXPECT_LT(kKhz[own()], 1224000u);
+
+    switch_perf_set_low_latency_audio(true);
+    EXPECT_TRUE(switch_perf_low_latency_audio());
+    gNow += kMs;
+    switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+    EXPECT_EQ(kKhz[own()], 1224000u);
+    // With low-latency audio, full 600 ms touch hold (+ 280 ms down-hold) remains active at 608 ms.
+    load(5, 76);
+    EXPECT_EQ(kKhz[own()], 1224000u);
 }

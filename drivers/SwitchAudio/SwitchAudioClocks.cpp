@@ -456,7 +456,7 @@ IOReturn SwitchAudio::rateGated(OSObject *owner, void *rateArg, void *, void *, 
     const bool linkChanged = wantLink != self->clock;
     self->clock = wantLink;
     self->clientRate = rate;
-    if (self->tegra && linkChanged && !self->hardwareLost && self->apeGate.powered())
+    if (self->tegra && linkChanged && !self->hardwareLost && !self->asleep && self->apeGate.powered())
         self->startClocks();
     self->noteClock();
     return kIOReturnSuccess;

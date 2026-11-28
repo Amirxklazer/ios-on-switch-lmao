@@ -66,8 +66,7 @@ void logIncomingVdm(const uint8_t *incoming, size_t maxLen)
     char words[96] = {};
     size_t used = 0;
     for (size_t i = 0; i + 4 <= avail && used + 1 < sizeof(words); i += 4) {
-        const uint32_t word = static_cast<uint32_t>(incoming[1 + i]) |
-                              (static_cast<uint32_t>(incoming[2 + i]) << 8U) |
+        const uint32_t word = static_cast<uint32_t>(incoming[1 + i]) | (static_cast<uint32_t>(incoming[2 + i]) << 8U) |
                               (static_cast<uint32_t>(incoming[3 + i]) << 16U) |
                               (static_cast<uint32_t>(incoming[4 + i]) << 24U);
         const int n = snprintf(words + used, sizeof(words) - used, "%s%#010x", i ? " " : "", word);
@@ -168,11 +167,9 @@ void switch_pd_alt_alert(IOService *pd, IOWorkLoop *loop, bool (*at_rest_of)(con
     const enum switch_pd_alt_step before = gAlt.step;
     const struct switch_pd_alt_out out = switch_pd_alt_event(&gAlt, &in);
 #if DEVELOPMENT || DEBUG
-    if (gAlt.step != before ||
-        (alert & (SWITCH_PD_ALT_ALERT_CMD_DONE | SWITCH_PD_ALT_ALERT_VDM_RECEIVED)) != 0) {
-        IOLog("SwitchPD: alt event %s -> %s (alert %#x status1 %#x dp %#x last %u)\n",
-              switch_pd_alt_step_name(before), switch_pd_alt_step_name(gAlt.step), alert, status1, dp_status,
-              switch_pd_alt_last_command(status1));
+    if (gAlt.step != before || (alert & (SWITCH_PD_ALT_ALERT_CMD_DONE | SWITCH_PD_ALT_ALERT_VDM_RECEIVED)) != 0) {
+        IOLog("SwitchPD: alt event %s -> %s (alert %#x status1 %#x dp %#x last %u)\n", switch_pd_alt_step_name(before),
+              switch_pd_alt_step_name(gAlt.step), alert, status1, dp_status, switch_pd_alt_last_command(status1));
     }
 #endif
     if (!port_session || (alert & SWITCH_PD_ALT_ALERT_PLUGPULL) != 0)
@@ -206,6 +203,11 @@ void switch_pd_alt_resume()
     }
     const enum switch_pd_alt_step before = gAlt.step;
     perform(switch_pd_alt_go(&gAlt, SWITCH_PD_ALT_DOCK_DP_SLEEP), before);
+}
+
+void switch_pd_alt_sleep()
+{
+    gResumePending = false;
 }
 
 void switch_pd_alt_leave()

@@ -24,7 +24,7 @@ void SwitchEMC::hint()
     if (cpu < switchperf::kSignalCpus) {
         HintSlot &slot = hints[cpu];
         const uint64_t now = mach_absolute_time();
-        __atomic_store_n(&slot.until, now + holdTicks, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot.until, now + __atomic_load_n(&activeHoldTicks, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
         if (!__atomic_load_n(&gTopHeld, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gRaisePending, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&gRaisePending, true, __ATOMIC_RELEASE);
 #if SWITCH_STATS_POWER
@@ -54,6 +54,34 @@ uint64_t SwitchEMC::takeAsked()
     return first;
 }
 #endif
+
+void SwitchEMC::updateHoldTicks()
+{
+    const bool disp = __atomic_load_n(&displayOn, __ATOMIC_ACQUIRE);
+    const bool lpm = __atomic_load_n(&lpmMode, __ATOMIC_ACQUIRE);
+    const bool game = __atomic_load_n(&gameMode, __ATOMIC_ACQUIRE);
+    uint64_t ticks = holdTicks;
+    if (!disp)
+        ticks = holdTicks / 4;
+    else if (lpm)
+        ticks = holdTicks / 2;
+    else if (game)
+        ticks = holdTicks;
+    __atomic_store_n(&activeHoldTicks, ticks, __ATOMIC_RELEASE);
+}
+
+void SwitchEMC::setDisplayPower(bool on)
+{
+    __atomic_store_n(&displayOn, on, __ATOMIC_RELEASE);
+    updateHoldTicks();
+}
+
+void SwitchEMC::setPowerMode(bool lpm, bool game)
+{
+    __atomic_store_n(&lpmMode, lpm, __ATOMIC_RELEASE);
+    __atomic_store_n(&gameMode, game, __ATOMIC_RELEASE);
+    updateHoldTicks();
+}
 
 // The CPU governor's tick (interrupts masked, one CPU at a time), ending a window with `busy` of CPU time: the loop woken
 // once when the hold has ended, instead of a hold timer chasing the last frame, and at once for a window of work that

@@ -54,6 +54,8 @@
 #include "../NativeSwitchBlock/SwitchCryptex.h"  // switch_boot_io_complete
 #include "../TegraGM20B/TegraGM20BGpu.h"         // tegra_gm20b_perf_hint, tegra_gm20b_idle_tick: the GPU's idle clock
 
+extern "C" void switch_gpu_mode_notify(int game_mode, int lpm);
+
 namespace {
 // Tunables, in microseconds (test/switch_governor_test.cpp reads these lines).
 constexpr uint32_t kCpuWindowUs = 8000;       // two windows per 60 Hz frame
@@ -64,6 +66,12 @@ constexpr uint32_t kBoostTouchUs = 600000;    // refreshed by every touch event 
 constexpr uint32_t kBoostFrameUs = 1000000;   // after a frame that took two refresh periods or more
 constexpr uint32_t kBoostLaunchUs = 1500000;  // after an exec
 constexpr uint64_t kLogWindowUs = 10000000;   // the periodic line, as kprof's window
+constexpr uint32_t kThreadGroupFlagGameMode = 0x800u;
+constexpr unsigned kMaxGameGroups = 16;
+
+uint64_t gGameGroups[kMaxGameGroups];
+bool gNotifiedGame;
+bool gNotifiedLpm;
 
 uint64_t absUs(uint64_t us)
 {
@@ -85,10 +93,60 @@ struct Tick {
 #endif
     uint32_t limits;  // gLimits as last folded in
     uint64_t logDue;
+    bool gameMode;
     switchperf::LineStats stats;
 };
 
 Tick gTick;
+
+void threadGroupTrack(uint64_t id, bool game)
+{
+    const uint64_t tag = id + 1u;
+    if (!tag)
+        return;
+    if (game) {
+        for (uint64_t &slot : gGameGroups) {
+            if (__atomic_load_n(&slot, __ATOMIC_ACQUIRE) == tag)
+                return;
+        }
+        for (uint64_t &slot : gGameGroups) {
+            uint64_t empty = 0;
+            if (__atomic_compare_exchange_n(&slot, &empty, tag, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                break;
+        }
+    } else {
+        for (uint64_t &slot : gGameGroups) {
+            uint64_t cur = tag;
+            (void)__atomic_compare_exchange_n(&slot, &cur, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        }
+    }
+    bool active = false;
+    for (const uint64_t &slot : gGameGroups) {
+        if (__atomic_load_n(&slot, __ATOMIC_ACQUIRE) != 0) {
+            active = true;
+            break;
+        }
+    }
+    __atomic_store_n(&switchperf::gGameModeActive, active, __ATOMIC_RELEASE);
+}
+
+void threadGroupInit(thread_group_data_t data)
+{
+    if (data && (data->thread_group_flags & kThreadGroupFlagGameMode))
+        threadGroupTrack(data->thread_group_id, true);
+}
+
+void threadGroupDeinit(thread_group_data_t data)
+{
+    if (data)
+        threadGroupTrack(data->thread_group_id, false);
+}
+
+void threadGroupFlagsUpdate(thread_group_data_t data)
+{
+    if (data)
+        threadGroupTrack(data->thread_group_id, (data->thread_group_flags & kThreadGroupFlagGameMode) != 0);
+}
 
 void restartTick(const switchperf::Config &config, uint32_t generation, uint64_t now)
 {
@@ -103,6 +161,7 @@ void restartTick(const switchperf::Config &config, uint32_t generation, uint64_t
     gTick.prevNow = now;
     gTick.limits = switchperf::packLimits(0, config.count - 1);
     gTick.logDue = now + config.logWindow;
+    gTick.gameMode = __atomic_load_n(&switchperf::gGameModeActive, __ATOMIC_RELAXED);
     gTick.stats = {};
     gTick.stats.since = now;
 }
@@ -188,6 +247,9 @@ bool step(const switchperf::Config &config, uint64_t now, bool *boot, uint64_t *
         busy = 1000;  // the boot runs at the top point (the ceiling: thermal limits still apply)
     switch_gov_step(&gTick.gov, now, busy);
     __atomic_store_n(&switchperf::gDecided, gTick.gov.cur | gTick.generation << 8, __ATOMIC_RELEASE);
+    const bool game = __atomic_load_n(&switchperf::gGameModeActive, __ATOMIC_RELAXED);
+    const bool modeMoved = game != gTick.gameMode;
+    gTick.gameMode = game;
 #if SWITCH_STATS_POWER
     if (now >= gTick.logDue) {
         gTick.logDue = now + config.logWindow;
@@ -198,7 +260,7 @@ bool step(const switchperf::Config &config, uint64_t now, bool *boot, uint64_t *
     // gBootUntil stays set past its end until the owner's take() (closeBootWindow) zeroes it: each tick until then
     // wakes the owner, whose clock may never move otherwise.
     const bool bootEnded = bootUntil != 0 && !*boot;
-    return bootEnded || gTick.gov.cur != __atomic_load_n(&switchperf::gApplied, __ATOMIC_RELAXED);
+    return bootEnded || modeMoved || gTick.gov.cur != __atomic_load_n(&switchperf::gApplied, __ATOMIC_RELAXED);
 }
 
 // XNU's perfcontrol deadline: the window's tick (interrupts masked; context-switch, quantum or idle-wake context).
@@ -228,9 +290,12 @@ void deadlinePassed(uint64_t)
 }
 
 struct sched_perfcontrol_callbacks gCallbacks = {
-    .version = SCHED_PERFCONTROL_CALLBACKS_VERSION_5,
+    .version = SCHED_PERFCONTROL_CALLBACKS_VERSION_6,
+    .thread_group_init = threadGroupInit,
+    .thread_group_deinit = threadGroupDeinit,
     .deadline_passed = deadlinePassed,
     .csw = csw,
+    .thread_group_flags_update = threadGroupFlagsUpdate,
 };
 
 // A boost source's own deadline, from its one writer with interrupts masked: the owner is woken when the boost starts
@@ -265,6 +330,7 @@ Boost gTouch, gFrame, gLaunch[kCpus];
 alignas(64) uint32_t gApplied;
 uint32_t gAppliedKhz;
 alignas(64) uint32_t gDecided;
+bool gGameModeActive;
 #if SWITCH_STATS_POWER
 uint32_t gBootHints;
 #endif
@@ -356,6 +422,9 @@ bool switchperf::start(const uint32_t *khz, const uint32_t *mv, unsigned count, 
     __atomic_store_n(&gGeneration, generation, __ATOMIC_RELEASE);
     startLimits(lock, now);
     __atomic_store_n(&gRunning, true, __ATOMIC_RELEASE);
+    for (uint64_t &slot : gGameGroups)
+        __atomic_store_n(&slot, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGameModeActive, false, __ATOMIC_RELEASE);
     if (indexNow(now) != next.start)
         signalHere();  // a ceiling thermalmonitord set before this start: the clock moves down
     sched_perfcontrol_register_callbacks(&gCallbacks, 0);
@@ -394,6 +463,15 @@ unsigned switchperf::take(char *line, size_t len)
         return 0;
     const uint64_t now = mach_absolute_time();
     const bool fellBack = closeBootWindow(now);
+    const bool game = __atomic_load_n(&gGameModeActive, __ATOMIC_ACQUIRE);
+    const bool lpm = __atomic_load_n(&gLowPowerMode, __ATOMIC_ACQUIRE);
+    if (game != gNotifiedGame || lpm != gNotifiedLpm) {
+        gNotifiedGame = game;
+        gNotifiedLpm = lpm;
+        switch_gpu_mode_notify(game ? 1 : 0, lpm ? 1 : 0);
+        switch_emc_power_mode(lpm, game);
+        switch_thermal_dock_changed();
+    }
 #if SWITCH_STATS_POWER
     LineTaken taken = {};
     const bool logDue = lineTake(&taken);
@@ -436,13 +514,15 @@ extern "C" void switch_perf_hint(unsigned int hint)
     const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
     const auto cpu = static_cast<unsigned>(cpu_number());
     const uint64_t now = mach_absolute_time();
+    const bool shorten = __atomic_load_n(&switchperf::gLowPowerMode, __ATOMIC_RELAXED) &&
+                         !__atomic_load_n(&switchperf::gLowLatencyAudio, __ATOMIC_RELAXED);
     if (hint == SWITCH_PERF_HINT_TOUCH) {
-        boost(&switchperf::gTouch, now + in.touchHold, now, cpu);
+        boost(&switchperf::gTouch, now + (shorten ? in.touchHold >> 1 : in.touchHold), now, cpu);
     } else if (hint == SWITCH_PERF_HINT_FRAME_MISS) {
-        boost(&switchperf::gFrame, now + in.frameHold, now, cpu);
+        boost(&switchperf::gFrame, now + (shorten ? in.frameHold >> 1 : in.frameHold), now, cpu);
     } else if (cpu < switchperf::kCpus) {
         switchperf::Boost &slot = switchperf::gLaunch[cpu];
-        boost(&slot, now + in.launchHold, now, cpu);
+        boost(&slot, now + (shorten ? in.launchHold >> 1 : in.launchHold), now, cpu);
 #if SWITCH_STATS_POWER
         if (hint == SWITCH_PERF_HINT_FOREGROUND)
             __atomic_store_n(&slot.foreground, slot.foreground + 1, __ATOMIC_RELAXED);
@@ -455,6 +535,11 @@ extern "C" void switch_perf_role(bool foreground)
 {
     if (foreground)
         switch_perf_hint(SWITCH_PERF_HINT_FOREGROUND);
+}
+
+extern "C" bool switch_perf_game_mode(void)
+{
+    return __atomic_load_n(&switchperf::gGameModeActive, __ATOMIC_ACQUIRE);
 }
 
 extern "C" unsigned int switch_perf_cpu_khz(void)

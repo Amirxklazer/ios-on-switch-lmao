@@ -12,11 +12,72 @@
 
 #include "bazel/testing/source_text.h"
 
+using switch_ios::test::Block;
 using switch_ios::test::Body;
 using switch_ios::test::Count;
 using switch_ios::test::SourceText;
 using testing::HasSubstr;
 using testing::Not;
+
+namespace {
+std::string stripComments(const std::string &src)
+{
+    std::string out = src;
+
+    enum {
+        kCode,
+        kLine,
+        kBlock,
+        kStr,
+        kChr
+    } st = kCode;
+
+    for (size_t i = 0; i < out.size(); ++i) {
+        const char c = out[i];
+        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
+        switch (st) {
+        case kCode:
+            if (c == '/' && next == '/') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kLine;
+            } else if (c == '/' && next == '*') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kBlock;
+            } else if (c == '"') {
+                st = kStr;
+            } else if (c == '\'') {
+                st = kChr;
+            }
+            break;
+        case kLine:
+            if (c == '\n')
+                st = kCode;
+            else
+                out[i] = ' ';
+            break;
+        case kBlock:
+            if (c == '*' && next == '/') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kCode;
+            } else if (c != '\n') {
+                out[i] = ' ';
+            }
+            break;
+        case kStr:
+        case kChr:
+            if (c == '\\')
+                ++i;
+            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
+                st = kCode;
+            break;
+        }
+    }
+    return out;
+}
+}  // namespace
 
 TEST(SwitchChargingSource, PdRequestNeverWaits)
 {
@@ -66,4 +127,11 @@ TEST(SwitchChargingSource, BatteryAddressesOnlyGaugeAndCharger)
     for (std::sregex_iterator it(battery.begin(), battery.end(), access), end; it != end; ++it)
         addresses.insert((*it)[1]);
     EXPECT_EQ(addresses, (std::set<std::string>{"kCharger", "kGauge"}));
+}
+
+TEST(SwitchChargingSource, DockWakeNotAfterExit)
+{
+    const std::string service = stripComments(SourceText("../../SwitchUSB/SwitchPDService.h"));
+    const auto dockWake = Block(service, "void dockWake() const");
+    EXPECT_TRUE(dockWake.has("if (!leaving && explicitContract) switch_pd_alt_resume();"));
 }

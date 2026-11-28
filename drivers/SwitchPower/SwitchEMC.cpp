@@ -29,6 +29,7 @@
 #include "SwitchEMC.h"
 #include "SwitchEMCGovernor.h"
 #include "SwitchEMCHold.h"
+#include "SwitchEMCMove.h"
 #include "SwitchPerfGovernor.h"
 #include "SwitchDisplayBandwidth.h"
 #include "SwitchPower.h"
@@ -70,6 +71,10 @@ class SwitchEMC : public OSObject {
     uint32_t khz[SWITCH_EMC_MAX_RATES] = {};
     unsigned count = 0, cur = 0, curPublished = 0;
     bool governing = false, refusalLogged = false, planRefusalLogged = false, thermalBoostAllowed = true;
+    // From SC7 entry's pause to the resume's govern: no rate change, so none of this loop's MRQs is still out when
+    // SwitchSuspend later sends the BPMP its SC7 request. Shut Down's pause (switch_thermal_shutdown) sets it too, and
+    // nothing clears it then.
+    bool asleep = false;
 
     // A hint's deadline in the slot of the CPU it ran on, written only there with interrupts masked.
     struct alignas(64) HintSlot {
@@ -80,7 +85,8 @@ class SwitchEMC : public OSObject {
     };
 
     HintSlot hints[switchperf::kSignalCpus] = {};
-    uint64_t holdTicks = 0;
+    uint64_t holdTicks = 0, activeHoldTicks = 0;
+    bool displayOn = true, lpmMode = false, gameMode = false;
     switch_emc_hold holdState = {};
 #if SWITCH_STATS_POWER
     uint64_t residency[SWITCH_EMC_MAX_RATES] = {}, since = 0;
@@ -122,7 +128,7 @@ class SwitchEMC : public OSObject {
     }
 
     void program();
-    bool moveTo(unsigned asked, switch_emc_reason reason);
+    SwitchEMCMove moveTo(unsigned asked, switch_emc_reason reason);
     unsigned reconcileRate(uint32_t observed, bool quiesced = false);
     bool useFixedRate(unsigned now);
     IOReturn holdFixedRate();
@@ -166,6 +172,9 @@ public:
     void govern(bool resume = false);
     void pause();
     void hint();
+    void setDisplayPower(bool on);
+    void setPowerMode(bool lpm, bool game);
+    void updateHoldTicks();
     void tick(uint64_t now, uint64_t busy);
     void retick();
     void thermalUpdate(int socMillic);
@@ -185,6 +194,27 @@ public:
     void runStats(char *line, size_t size, size_t *written)
     {
         loop->runAction(&SwitchEMC::statsAction, this, line, &size, written);
+    }
+#endif
+#if DEVELOPMENT || DEBUG
+    uint32_t holdUs() const
+    {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(__atomic_load_n(&activeHoldTicks, __ATOMIC_ACQUIRE), &ns);
+        return static_cast<uint32_t>(ns / 1000u);
+    }
+
+    uint32_t currentKhz()
+    {
+        uint32_t rate = 0;
+        loop->runAction(
+            [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
+                const auto *self = static_cast<SwitchEMC *>(owner);
+                *static_cast<uint32_t *>(out) = self->cur < self->count ? self->khz[self->cur] : 0u;
+                return kIOReturnSuccess;
+            },
+            this, &rate);
+        return rate;
     }
 #endif
 };
@@ -313,6 +343,7 @@ bool SwitchEMC::setup(char *why, size_t size)
         source->enable();
     }
     nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_HINT_HOLD_US} * NSEC_PER_USEC, &holdTicks);
+    activeHoldTicks = holdTicks;
     nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_FRAME_HOLD_MS} * NSEC_PER_MSEC, &holdState.frame_ticks);
     nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_BUSY_FLOOR_US} * NSEC_PER_USEC, &holdState.busy_floor);
     return true;
@@ -381,8 +412,10 @@ IOReturn SwitchEMC::displayAction(OSObject *owner, void *bytes, void *result, vo
     const uint64_t demand = *static_cast<uint64_t *>(bytes);
     const unsigned floor = switch_display::row(self->khz, self->count, demand);
     int error = floor >= self->count ? -28 : 0;
-    if (!error && floor > self->cur && !self->moveTo(floor, SWITCH_EMC_REASON_DISPLAY))
-        error = -5;
+    if (!error && floor > self->cur) {
+        if (const SwitchEMCMove move = self->moveTo(floor, SWITCH_EMC_REASON_DISPLAY); !move)
+            error = move.why == SwitchEMCMove::kAsleep ? kSwitchEMCAsleep : -5;
+    }
     if (!error) {
         __atomic_store_n(&gDisplayBytes, demand, __ATOMIC_RELEASE);
         if (self->governing)
@@ -506,19 +539,6 @@ void SwitchEMC::stopActmon()
     switch_mmio_write32(regs, kMcAll + kIntrStatus, ~0u);
 }
 
-IOReturn SwitchEMC::pauseAction(OSObject *owner, void *, void *, void *, void *)
-{
-    auto *self = static_cast<SwitchEMC *>(owner);
-    if (!self->governing)
-        return kIOReturnSuccess;
-    self->stopActmon();
-#if SWITCH_STATS_POWER
-    self->account(mach_absolute_time());
-#endif
-    self->governing = false;
-    return kIOReturnSuccess;
-}
-
 // Thread context: the work loop runs it.
 void SwitchEMC::govern(bool resume)
 {
@@ -615,6 +635,18 @@ extern "C" void switch_emc_resume(void)
         emc->govern(true);
 }
 
+extern "C" void switch_emc_display_power(bool on)
+{
+    if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE))
+        emc->setDisplayPower(on);
+}
+
+extern "C" void switch_emc_power_mode(bool lpm, bool game_mode)
+{
+    if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE))
+        emc->setPowerMode(lpm, game_mode);
+}
+
 extern "C" void switch_emc_thermal_update(int soc_millic)
 {
     if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE))
@@ -629,6 +661,20 @@ extern "C" size_t switch_emc_stats(char *line, size_t size)
     if (emc)
         emc->runStats(line, size, &written);
     return written;
+}
+#endif
+
+#if DEVELOPMENT || DEBUG
+extern "C" uint32_t switch_emc_hold_us(void)
+{
+    const SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE);
+    return emc ? emc->holdUs() : 0u;
+}
+
+extern "C" uint32_t switch_emc_cur_khz(void)
+{
+    SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE);
+    return emc ? emc->currentKhz() : 0u;
 }
 #endif
 

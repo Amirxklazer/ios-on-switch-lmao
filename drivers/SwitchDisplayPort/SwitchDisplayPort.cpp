@@ -19,27 +19,47 @@ extern "C" bool switch_displayport_audio_eld(const uint8_t *, unsigned);
 extern "C" OSReturn switch_kernel_classes(void (*initialize)());
 extern "C" void switch_external_screen_static_init(void) __asm__("__GLOBAL__sub_I_SwitchExternalScreen.cpp");
 
-
 namespace {
 constexpr uint32_t kAuxLostMs = 50;  // DPAUX1 times out a silent sink itself within a millisecond
 SwitchDisplayPort *gService;
 bool gScreenClassRegistered;
 thread_call_t gApply;
+
 struct alignas(8) Attachment {
     uint32_t serial;
     uint16_t lanes;
     bool flipped, dock;
 };
+
 static_assert(sizeof(Attachment) == sizeof(uint64_t));
 uint32_t gSerial;
 Attachment gPublished;
+bool gShuttingDown, gSuspended;
+
+// Sequentially consistent with gService: suspend sets gSuspended then looks for the service, a first attach publishes
+// the service then looks at gSuspended, so one of them always sees the other and DPAUX1 never stays up into SC7.
+bool stopped()
+{
+    return __atomic_load_n(&gShuttingDown, __ATOMIC_SEQ_CST) || __atomic_load_n(&gSuspended, __ATOMIC_SEQ_CST);
+}
+
+unsigned publishedLanes()
+{
+    Attachment state;
+    __atomic_load(&gPublished, &state, __ATOMIC_ACQUIRE);
+    return state.lanes;
+}
 
 void applyAltMode(thread_call_param_t, thread_call_param_t)
 {
-    if (gService == nullptr && switch_displayport_start())
+    if (stopped())
+        return;
+    if (__atomic_load_n(&gService, __ATOMIC_SEQ_CST) == nullptr && switch_displayport_start())
         return;
     gService->getWorkLoop()->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            if (stopped())
+                return kIOReturnSuccess;
             Attachment state;
             __atomic_load(&gPublished, &state, __ATOMIC_ACQUIRE);
             static_cast<SwitchDisplayPort *>(owner)->setAltLanes(state.lanes, state.flipped, state.dock, state.serial);
@@ -51,24 +71,42 @@ void applyAltMode(thread_call_param_t, thread_call_param_t)
 
 extern "C" int switch_displayport_start(void)
 {
-    if (gService)
+    if (__atomic_load_n(&gService, __ATOMIC_SEQ_CST))
         return 0;
     auto *service = OSTypeAlloc(SwitchDisplayPort);
     if (!service || !service->init() || !service->attach(IOService::getResourceService()) || !service->begin()) {
         OSSafeReleaseNULL(service);
         return -1;
     }
-    gService = service;
+    __atomic_store_n(&gService, service, __ATOMIC_SEQ_CST);
     return 0;
+}
+
+extern "C" __attribute__((weak)) void switch_thermal_dock_changed(void)
+{}
+
+extern "C" bool switch_displayport_connected(void)
+{
+    return publishedLanes() != 0 && !__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void switch_displayport_alt_mode(unsigned lanes, bool flipped, bool dock)
 {
+    if (__atomic_load_n(&gShuttingDown, __ATOMIC_ACQUIRE))
+        return;
+    if (!gApply) {
+        // ONCE: this loop and a wake both enter it, and switch_displayport_start checks then creates: one at a time.
+        __atomic_store_n(&gApply,
+                         thread_call_allocate_with_options(applyAltMode, nullptr, THREAD_CALL_PRIORITY_HIGH,
+                                                           THREAD_CALL_OPTIONS_ONCE),
+                         __ATOMIC_RELEASE);
+    }
     // A detach and reattach can coalesce before the display loop runs, including two identical assignments.
     Attachment state{++gSerial, static_cast<uint16_t>(lanes), flipped, dock};
-    __atomic_store(&gPublished, &state, __ATOMIC_RELEASE);
-    if (!gApply)
-        gApply = thread_call_allocate(applyAltMode, nullptr);
+    Attachment before;
+    __atomic_exchange(&gPublished, &state, &before, __ATOMIC_ACQ_REL);
+    if ((before.lanes != 0) != (lanes != 0))
+        switch_thermal_dock_changed();
     thread_call_enter(gApply);
 }
 
@@ -153,9 +191,8 @@ bool SwitchDisplayPort::begin()
     IOService *auxNub = switch_interrupt_nub(TEGRA_DPAUX1_INTID, false);
     IOService *dcNub = switch_interrupt_nub(TEGRA_DISPLAY_B_INTID, false);
     auxSource = auxNub ? IOInterruptEventSource::interruptEventSource(this, &auxInterrupt, auxNub, 0) : nullptr;
-    dcSource = dcNub
-                   ? IOFilterInterruptEventSource::filterInterruptEventSource(this, &dcInterrupt, &dcFilter, dcNub, 0)
-                   : nullptr;
+    dcSource = dcNub ? IOFilterInterruptEventSource::filterInterruptEventSource(this, &dcInterrupt, &dcFilter, dcNub, 0)
+                     : nullptr;
     auxTimer = IOTimerEventSource::timerEventSource(this, &auxTimerFired);
     stepTimer = IOTimerEventSource::timerEventSource(this, &stepTimerFired);
     cecTimer = IOTimerEventSource::timerEventSource(this, &cecTimerFired);
@@ -478,10 +515,12 @@ IOReturn SwitchDisplayPort::selectMode(int index, bool enable)
 {
     if (!gate)
         return kIOReturnNotReady;
+
     struct Request {
         int index;
         bool enable;
     } req = {index, enable};
+
     return gate->runAction(
         [](OSObject *owner, void *argument, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<SwitchDisplayPort *>(owner);
@@ -566,18 +605,46 @@ void SwitchDisplayPort::systemSleep(bool entering)
 namespace {
 void setSleeping(bool entering)
 {
-    if (!gService)
+    SwitchDisplayPort *service = __atomic_load_n(&gService, __ATOMIC_SEQ_CST);
+    if (!service)
         return;
-    gService->getWorkLoop()->runAction(
+    service->getWorkLoop()->runAction(
         [](OSObject *owner, void *entering, void *, void *, void *) -> IOReturn {
+            if (entering == nullptr && __atomic_load_n(&gShuttingDown, __ATOMIC_SEQ_CST))
+                return kIOReturnSuccess;
             static_cast<SwitchDisplayPort *>(owner)->systemSleep(entering != nullptr);
             return kIOReturnSuccess;
-        }, gService, entering ? gService : nullptr);
+        },
+        service, entering ? service : nullptr);
 }
 }
 
-extern "C" void switch_displayport_suspend(void) { setSleeping(true); }
-extern "C" void switch_displayport_resume(void) { setSleeping(false); }
+extern "C" void switch_displayport_suspend(void)
+{
+    if (!__atomic_exchange_n(&gSuspended, true, __ATOMIC_SEQ_CST) && publishedLanes())
+        switch_thermal_dock_changed();
+    setSleeping(true);
+}
+
+// The apply call also brings a service that sleep entry never put to sleep, or that never started, to the lanes.
+extern "C" void switch_displayport_resume(void)
+{
+    const bool wasSuspended = __atomic_exchange_n(&gSuspended, false, __ATOMIC_SEQ_CST);
+    setSleeping(false);
+    if (!publishedLanes())
+        return;
+    if (wasSuspended)
+        switch_thermal_dock_changed();
+    thread_call_enter(__atomic_load_n(&gApply, __ATOMIC_ACQUIRE));
+}
+
+extern "C" void switch_displayport_shutdown(void)
+{
+    __atomic_store_n(&gShuttingDown, true, __ATOMIC_SEQ_CST);
+    if (thread_call_t apply = __atomic_load_n(&gApply, __ATOMIC_ACQUIRE))
+        (void)thread_call_cancel(apply);
+    setSleeping(true);
+}
 
 bool SwitchDisplayPort::audioFormat(uint32_t rate, uint32_t channels, uint32_t bits)
 {
@@ -602,11 +669,13 @@ extern "C" bool switch_displayport_audio_format(uint32_t rate, uint32_t channels
         return false;
     const uint32_t format[] = {rate, channels, bits};
     return gService->getWorkLoop()->runAction(
-        [](OSObject *owner, void *value, void *, void *, void *) -> IOReturn {
-            const auto *format = static_cast<const uint32_t *>(value);
-            return static_cast<SwitchDisplayPort *>(owner)->audioFormat(format[0], format[1], format[2])
-                       ? kIOReturnSuccess : kIOReturnUnsupported;
-        }, gService, const_cast<uint32_t *>(format)) == kIOReturnSuccess;
+               [](OSObject *owner, void *value, void *, void *, void *) -> IOReturn {
+                   const auto *format = static_cast<const uint32_t *>(value);
+                   return static_cast<SwitchDisplayPort *>(owner)->audioFormat(format[0], format[1], format[2])
+                              ? kIOReturnSuccess
+                              : kIOReturnUnsupported;
+               },
+               gService, const_cast<uint32_t *>(format)) == kIOReturnSuccess;
 }
 
 extern "C" void switch_displayport_audio_enable(bool enable)
@@ -616,7 +685,8 @@ extern "C" void switch_displayport_audio_enable(bool enable)
             [](OSObject *owner, void *enabled, void *, void *, void *) -> IOReturn {
                 static_cast<SwitchDisplayPort *>(owner)->audioEnable(enabled != nullptr);
                 return kIOReturnSuccess;
-            }, gService, enable ? gService : nullptr);
+            },
+            gService, enable ? gService : nullptr);
 }
 
 extern "C" void switch_displayport_audio_presence(const uint8_t *eld, uint32_t bytes, bool present)
@@ -624,10 +694,12 @@ extern "C" void switch_displayport_audio_presence(const uint8_t *eld, uint32_t b
     if (gService)
         gService->getWorkLoop()->runAction(
             [](OSObject *owner, void *eld, void *bytes, void *present, void *) -> IOReturn {
-                static_cast<SwitchDisplayPort *>(owner)->audioPresence(static_cast<const uint8_t *>(eld),
-                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bytes)), present != nullptr);
+                static_cast<SwitchDisplayPort *>(owner)->audioPresence(
+                    static_cast<const uint8_t *>(eld), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bytes)),
+                    present != nullptr);
                 return kIOReturnSuccess;
-            }, gService, const_cast<uint8_t *>(eld), reinterpret_cast<void *>(static_cast<uintptr_t>(bytes)),
+            },
+            gService, const_cast<uint8_t *>(eld), reinterpret_cast<void *>(static_cast<uintptr_t>(bytes)),
             present ? gService : nullptr);
 }
 
@@ -639,8 +711,10 @@ bool SwitchDisplayPort::audioPreparePresence()
 extern "C" bool switch_displayport_audio_prepare_presence(void)
 {
     return gService && gService->getWorkLoop()->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            return static_cast<SwitchDisplayPort *>(owner)->audioPreparePresence()
-                       ? kIOReturnSuccess : kIOReturnNotReady;
-        }, gService) == kIOReturnSuccess;
+                           [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                               return static_cast<SwitchDisplayPort *>(owner)->audioPreparePresence()
+                                          ? kIOReturnSuccess
+                                          : kIOReturnNotReady;
+                           },
+                           gService) == kIOReturnSuccess;
 }

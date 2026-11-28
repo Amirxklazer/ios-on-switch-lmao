@@ -230,7 +230,9 @@ int tgm_clk_raise(char *line, unsigned int len)
 
 extern uint64_t
 native_display_last_swap_ns(void); /* NativeLegacyDisplay.cpp: validateSwap's last call, 0: none */
+extern int tgm_display_is_on(void);
 struct idle_state tgm_idle;
+#include "SwitchGpuExternalSwap.h"
 
 #include "SwitchGpuIdleDeadline.h"
 
@@ -317,14 +319,16 @@ u64 tgm_idle_raise(void)
 static void idle_drop(void *arg)
 {
 	u64 now = 0;
+	const u64 drop_ns = tgm_display_is_on() ? IDLE_DROP_NS : (100ULL * 1000000ULL);
 
 	(void)arg;
 	nvxnu_mutex_lock(tgm_idle.clk);
 	now = nvxnu_nanotime();
 	if (READ_ONCE(tgm_idle.on) && !READ_ONCE(tgm_idle.low) && !idle_in_flight() &&
 	    now >= __atomic_load_n(&tgm_idle.service_until, __ATOMIC_SEQ_CST) &&
-	    now - __atomic_load_n(&tgm_idle.last_busy, __ATOMIC_SEQ_CST) >= IDLE_DROP_NS &&
-	    now - native_display_last_swap_ns() >= IDLE_DROP_NS) {
+	    now - __atomic_load_n(&tgm_idle.last_busy, __ATOMIC_SEQ_CST) >= drop_ns &&
+	    now - native_display_last_swap_ns() >= drop_ns &&
+	    now - tgm_external_last_swap_ns() >= drop_ns) {
 		if ((nvkm_rd32(tgm_gpu.device, GPCPLL_COEFF_R) & 0xffff) != tgm_idle.vco_coeff ||
 		    pl_switch(tgm_idle.idle_pl)) {
 			idle_fail("drop", tgm_idle.idle_pl);

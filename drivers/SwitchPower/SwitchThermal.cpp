@@ -147,6 +147,7 @@
 #include <machine/machine_routines.h>
 #include <sys/errno.h>
 #include <sys/reboot.h>
+#include "../SwitchBattery/SwitchBattery.h"
 #include "../TegraGPIO/TegraGPIO.h"
 #include "../TegraI2C/TegraI2C.h"
 #include "../SwitchSuspend/SwitchWake.h"
@@ -156,6 +157,7 @@
 #include "SwitchPerfGovernor.h"
 #include "SwitchPllxStart.h"
 #include "SwitchPower.h"
+#include "SwitchPowerBudget.h"
 #include "SwitchEMC.h"
 #include "SwitchEMCGovernor.h"
 #include "SwitchPowerStats.h"
@@ -169,6 +171,29 @@
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 
 extern "C" int tegra_gm20b_bringup_busy(void);  // drivers/TegraGM20B/TegraGM20B.cpp
+
+extern "C" __attribute__((weak)) bool switch_displayport_connected(void)
+{
+    return false;
+}
+
+extern "C" __attribute__((weak)) bool switch_pd_is_docked(void)
+{
+    return false;
+}
+
+extern "C" __attribute__((weak)) bool switch_pd_dock_power(void)
+{
+    return false;
+}
+
+extern "C" __attribute__((weak)) void switch_gpu_power_policy(uint32_t max_khz, int boost_allowed, int gpu_temp_c)
+{
+    (void)max_khz;
+    (void)boost_allowed;
+    (void)gpu_temp_c;
+}
+
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 extern "C" int reboot_kernel(int howto, char *message);  // bsd/kern/kern_shutdown.c, reboot(2)'s kernel half
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
@@ -267,6 +292,9 @@ constexpr uint32_t kConversionMS = 300;  // > one conversion at 4/s: the status 
 constexpr unsigned kAlertBurst = 10;
 constexpr unsigned kSafeDrive = 153;  // of 256, until the first good reading
 constexpr unsigned kFullDrive = 256;
+constexpr unsigned kTachMinDrive = 51;
+constexpr uint32_t kTachTimeoutMS = 2000;
+constexpr uint64_t kTachRecheckNS = 15ULL * 1000000000ULL;
 constexpr int kCriticalMilliC = 90000;
 using switch_thermal::kLevels;
 using switch_thermal::kProfiles;
@@ -375,15 +403,21 @@ class SwitchThermal : public IOService {
     IOWorkLoop *govLoop = nullptr;
     IOTimerEventSource *timer = nullptr;
     IOInterruptEventSource *alert = nullptr;
+    IOInterruptEventSource *tachIrq = nullptr;
+    IOTimerEventSource *tachTimer = nullptr;
     IOInterruptEventSource *govRestore = nullptr;
     volatile uint8_t *car = nullptr, *gpio = nullptr, *pinmux = nullptr, *pwm = nullptr, *pmc = nullptr;
     volatile uint8_t *fuse = nullptr, *apbMisc = nullptr;
-    const Profile *profile = &kProfiles[0];
+    const Profile *profile = &kProfiles[1];
     unsigned level = 0, drive = ~0u, alertCount = 0;
-    uint64_t alertWindowStart = 0;
-    bool alertArmed = false, sensorReady = false, announced = false, reportedFailure = false;
+    uint64_t alertWindowStart = 0, tachLastOkNs = 0;
+    bool alertArmed = false, tachArmed = false, fanStalled = false;
+    bool sensorReady = false, announced = false, reportedFailure = false;
     bool asleep = false;  // from suspend to resume: SOC_THERM's events start no evaluation
     bool reportedCritical = false;
+    uint8_t budgetTier = 0;
+    uint32_t lastBudgetCpuKhz = 0, lastBudgetGpuKhz = 0;
+    bool lastBudgetBoost = false;
     LimitCache limits = {};
     // CPU operating point: wanted, raised now (VDD_CPU above the boot value), or settled for this boot (shutting down,
     // a chip whose CVB rules the raise out, or stopped by perfSteps: never raised again). A thermal trip only holds it
@@ -416,6 +450,12 @@ class SwitchThermal : public IOService {
     static void socThermMoved(void *ctx, enum switch_soctherm_group group, int millic);
     static void thermalShutdown(enum switch_thermal_sensor sensor, int millic);
     static void alertFired(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void tachFired(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void tachTimedOut(OSObject *owner, IOTimerEventSource *sender);
+    void selectProfile();
+    void kickTachCheck();
+    void disarmTach();
+    void applyBudget(int soc, int pcb, int estimate);
     bool mapRegisters();
     void gpioMasked(uint32_t port, uint32_t reg, unsigned pin, bool value);
     void fanPowerOn();
@@ -446,15 +486,19 @@ class SwitchThermal : public IOService {
 
 public:
     void gpuReady();
+    void dockChanged();
     void quiesceCpu();
+    void shutdown();
     void suspend();
     void resume();
 #if DEVELOPMENT || DEBUG
     static void dfllLandingRegister();
+    void policySnapshot(struct switch_thermal_policy_snapshot *out);
 
 private:
     bool dfllLandingRuns = false;  // the landing's steps own the DFLL until its end: governor decisions wait for it
     bool governorPending = false;  // a governor signal came while they did
+    int lastSocMc = 0, lastSkinMc = 0;
     void dfllLanding();
     void dfllLandingStep();
     static int dfllLandingSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
@@ -488,6 +532,41 @@ public:
 OSDefineMetaClassAndStructors(SwitchThermal, IOService)
 
     static SwitchThermal *gThermal;
+static IOSimpleLock *g5vLock;
+static volatile uint8_t *g5vGpio;
+static unsigned g5vMask;
+static bool g5vSuspended;
+
+static void drive5vLocked()
+{
+    if (!g5vGpio || g5vSuspended)
+        return;
+    const bool on = g5vMask != 0;
+    switch_mmio_write32(g5vGpio, kPortA + MSK_OUT, (1u << (kPinPA5 + 8)) | ((on ? 1u : 0u) << kPinPA5));
+    (void)switch_mmio_read32(g5vGpio, kPortA + MSK_OUT);
+}
+
+extern "C" void switch_5v_rail_vote(unsigned int user_bit, bool need)
+{
+    if (!user_bit)
+        return;
+    if (!g5vLock) {
+        if (need) {
+            __atomic_fetch_or(&g5vMask, user_bit, __ATOMIC_RELEASE);
+        } else {
+            __atomic_fetch_and(&g5vMask, ~user_bit, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(g5vLock);
+    const unsigned next = need ? (g5vMask | user_bit) : (g5vMask & ~user_bit);
+    if (next != g5vMask) {
+        g5vMask = next;
+        drive5vLocked();
+    }
+    IOSimpleLockUnlockEnableInterrupt(g5vLock, s);
+}
+
 // The whole last good reading for thermalmonitord's sensors (switch_thermal_tmp451): written by the work loop only, as
 // generation (odd while writing), values, generation.
 static uint32_t gReadingGen;
@@ -541,7 +620,15 @@ void SwitchThermal::fanPowerOn()
 
     switch_mmio_write32(pinmux, PINMUX_SATA_LED_ACTIVE, 1);
     gpioMasked(kPortA, MSK_CNF, kPinPA5, true);
-    gpioMasked(kPortA, MSK_OUT, kPinPA5, true);
+    if (g5vLock) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(g5vLock);
+        g5vGpio = gpio;
+        g5vSuspended = false;
+        drive5vLocked();
+        IOSimpleLockUnlockEnableInterrupt(g5vLock, s);
+    } else {
+        gpioMasked(kPortA, MSK_OUT, kPinPA5, __atomic_load_n(&g5vMask, __ATOMIC_ACQUIRE) != 0);
+    }
     gpioMasked(kPortA, MSK_OE, kPinPA5, true);
     if (switch_mmio_read32(pmc, NO_IOPOWER) & kPmcGpio) {
         switch_pmc_rmw(NO_IOPOWER, kPmcGpio, 0);
@@ -564,8 +651,12 @@ void SwitchThermal::setDrive(unsigned value)
     if (value == drive)
         return;
     drive = value;
+    if (value > 0)
+        switch_5v_rail_vote(SWITCH_5V_FAN, true);
     switch_mmio_write32(pwm, PWM_CSR_1, kPwmEnable | ((kFullDrive - value) << 16));
     (void)switch_mmio_read32(pwm, PWM_CSR_1);
+    if (value == 0)
+        switch_5v_rail_vote(SWITCH_5V_FAN, false);
 }
 
 void SwitchThermal::publish(const char *key, int64_t value)
@@ -729,6 +820,7 @@ bool SwitchThermal::evaluate()
         thermalShutdown(SWITCH_THERMAL_SOC_DIODE, soc);
     reportedFailure = false;
     storeReading(true, soc, pcb);
+    selectProfile();
 
     const int socSkin = skin(profile->soc, soc);
     const int pcbSkin = skin(profile->pcb, pcb);
@@ -753,6 +845,12 @@ bool SwitchThermal::evaluate()
     }
 #endif
     setDrive(target);
+    kickTachCheck();
+#if DEVELOPMENT || DEBUG
+    lastSocMc = soc;
+    lastSkinMc = estimate;
+#endif
+    applyBudget(soc, pcb, estimate);
     switch_emc_thermal_update(soc);
     if (perfRaised && dfllMode)
         updateDfllThermal(soc);
@@ -1248,6 +1346,118 @@ void SwitchThermal::applyGovernor()
         govRestore->interruptOccurred(nullptr, nullptr, 0);
 }
 
+void SwitchThermal::selectProfile()
+{
+    const Profile *want = &kProfiles[switch_power_is_docked() ? 0 : 1];
+    if (want == profile)
+        return;
+    const char *was = profile->name;
+    profile = want;
+    setProperty("FanProfile", profile->name);
+    if (announced)
+        IOLog("SwitchThermal: fan profile %s -> %s\n", was, profile->name);
+}
+
+void SwitchThermal::disarmTach()
+{
+    if (tachTimer)
+        tachTimer->cancelTimeout();
+    if (tachArmed && tachIrq) {
+        tachIrq->disable();
+        tachArmed = false;
+    }
+}
+
+void SwitchThermal::kickTachCheck()
+{
+    if (!tachIrq || !tachTimer)
+        return;
+    if (drive < kTachMinDrive || __atomic_load_n(&asleep, __ATOMIC_ACQUIRE)) {
+        disarmTach();
+        return;
+    }
+    if (tachArmed)
+        return;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    if (!fanStalled && tachLastOkNs && nowNs >= tachLastOkNs && nowNs - tachLastOkNs < kTachRecheckNS)
+        return;
+    tachArmed = true;
+    tachIrq->enable();
+    tachTimer->setTimeoutMS(kTachTimeoutMS);
+}
+
+void SwitchThermal::tachFired(OSObject *owner, IOInterruptEventSource *sender, int)
+{
+    auto *self = OSDynamicCast(SwitchThermal, owner);
+    if (!self)
+        return;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    self->tachLastOkNs = nowNs;
+    sender->disable();
+    self->tachArmed = false;
+    if (self->tachTimer)
+        self->tachTimer->cancelTimeout();
+    if (self->fanStalled) {
+        self->fanStalled = false;
+        IOLog("SwitchThermal: fan tachometer (PS7) recovered\n");
+        if (!__atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE))
+            self->timer->setTimeoutMS(1);
+    }
+}
+
+void SwitchThermal::tachTimedOut(OSObject *owner, IOTimerEventSource *)
+{
+    auto *self = OSDynamicCast(SwitchThermal, owner);
+    if (!self || __atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE) || self->drive < kTachMinDrive)
+        return;
+    if (!self->fanStalled) {
+        self->fanStalled = true;
+        IOLog("SwitchThermal: fan tachometer (PS7) saw no pulses at drive %u/256; capping sustained power budget\n",
+              self->drive);
+        self->timer->setTimeoutMS(1);
+    }
+}
+
+void SwitchThermal::applyBudget(int soc, int pcb, int estimate)
+{
+    int gpuMc = soc;
+    (void)switch_soctherm_read(SWITCH_SOCTHERM_GPU, &gpuMc);
+    const switch_power_budget_input in = {
+        .soc_mc = soc,
+        .pcb_mc = pcb,
+        .gpu_mc = gpuMc,
+        .skin_mc = estimate,
+        .docked = switch_power_is_docked(),
+        .game_mode = switch_perf_game_mode(),
+        .low_power_mode = switch_perf_low_power_mode(),
+        .fan_stalled = fanStalled,
+    };
+    switch_power_budget budget = {};
+    switch_power_budget_step(budgetTier, &in, &budget);
+    budgetTier = budget.tier;
+    switch_perf_thermal_budget_khz(budget.cpu_max_khz);
+    switch_gpu_power_policy(budget.gpu_max_khz, budget.gpu_boost_allowed ? 1 : 0, gpuMc / 1000);
+    switch_emc_power_mode(budget.emc_lpm, in.game_mode);
+    if (announced && (budget.cpu_max_khz != lastBudgetCpuKhz || budget.gpu_max_khz != lastBudgetGpuKhz ||
+                      budget.gpu_boost_allowed != lastBudgetBoost)) {
+        os_log(OS_LOG_DEFAULT, "SwitchThermal: budget tier %u (%s%s%s%s): CPU <= %u MHz, GPU <= %u MHz (boost %s)",
+               budget.tier, in.docked ? "docked" : "handheld", in.game_mode ? "+game" : "",
+               in.low_power_mode ? "+lpm" : "", in.fan_stalled ? "+fan-stall" : "", budget.cpu_max_khz / 1000,
+               budget.gpu_max_khz / 1000, budget.gpu_boost_allowed ? "on" : "off");
+    }
+    lastBudgetCpuKhz = budget.cpu_max_khz;
+    lastBudgetGpuKhz = budget.gpu_max_khz;
+    lastBudgetBoost = budget.gpu_boost_allowed;
+}
+
+void SwitchThermal::dockChanged()
+{
+    if (!__atomic_load_n(&asleep, __ATOMIC_ACQUIRE) && timer)
+        timer->setTimeoutMS(1);
+}
+
 // drivers/TegraGM20B's bring-up thread, at the bring-up's end (done or failed): a CPU raise that waited for it is
 // evaluated at once, on the work loop (after any evaluation in flight, so its staleness shot cannot overwrite this).
 void SwitchThermal::gpuReady()
@@ -1276,6 +1486,35 @@ void SwitchThermal::quiesceCpu()
         this);
 }
 
+void SwitchThermal::shutdown()
+{
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchThermal *>(owner);
+            __atomic_store_n(&self->asleep, true, __ATOMIC_RELEASE);
+            if (self->timer)
+                self->timer->cancelTimeout();
+            if (self->alertRelease)
+                self->alertRelease->cancelTimeout();
+            self->disarmTach();
+            if (self->alertArmed && self->alert) {
+                self->alert->disable();
+                self->alertArmed = false;
+            }
+            if (self->perfRaised)
+                self->restoreCpu("shutting down", CpuDown::ForGood);
+            self->setDrive(0);
+            if (g5vLock) {
+                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(g5vLock);
+                g5vSuspended = true;
+                IOSimpleLockUnlockEnableInterrupt(g5vLock, s);
+            }
+            self->gpioMasked(kPortA, MSK_OUT, kPinPA5, false);
+            return kIOReturnSuccess;
+        },
+        this);
+}
+
 // System sleep (SwitchSuspend's sleep and wake actions, thread context, I2C up). Before SC7: no more readings, the CPU
 // back on the clocks and VDD_CPU the boot chain left, the fan and its 5 V regulator (PA5) off. After SC7 the PWM
 // block, its clock and the GPIOs' state were lost: the fan comes back at the safe duty, the sensor is re-initialized
@@ -1288,12 +1527,18 @@ void SwitchThermal::suspend()
             __atomic_store_n(&self->asleep, true, __ATOMIC_RELEASE);
             self->timer->cancelTimeout();
             self->alertRelease->cancelTimeout();
+            self->disarmTach();
             if (self->alertArmed) {
                 self->alert->disable();
                 self->alertArmed = false;
             }
             self->restoreCpu("system sleep", CpuDown::Hold);
             self->setDrive(0);
+            if (g5vLock) {
+                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(g5vLock);
+                g5vSuspended = true;
+                IOSimpleLockUnlockEnableInterrupt(g5vLock, s);
+            }
             self->gpioMasked(kPortA, MSK_OUT, kPinPA5, false);
             return kIOReturnSuccess;
         },
@@ -1306,6 +1551,9 @@ void SwitchThermal::resume()
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<SwitchThermal *>(owner);
             self->fanPowerOn();
+            self->fanStalled = false;
+            self->tachLastOkNs = 0;
+            self->selectProfile();
             self->setDrive(kSafeDrive);
             self->sensorReady = false;
             self->limits.invalidate();
@@ -1626,6 +1874,8 @@ bool SwitchThermal::start(IOService *provider)
         IOLog("SwitchThermal: register mapping failed\n");
         return false;
     }
+    if (!g5vLock)
+        g5vLock = IOSimpleLockAlloc();
     fanPowerOn();
     setDrive(kSafeDrive);
 
@@ -1667,6 +1917,22 @@ bool SwitchThermal::start(IOService *provider)
     if (!alert || loop->addEventSource(alert) != kIOReturnSuccess) {
         panic("SwitchThermal: cannot attach the TMP451 ALERT interrupt (GPIO %u)", TEGRA_GPIO_TEMP_ALERT);
     }
+    if (IOService *tachNub = tegra_gpio_interrupt_nub(TEGRA_GPIO(S, 7), TEGRA_GPIO_EDGE_FALLING)) {
+        tachIrq = IOInterruptEventSource::interruptEventSource(this, &SwitchThermal::tachFired, tachNub, 0);
+        tachTimer = IOTimerEventSource::timerEventSource(this, &SwitchThermal::tachTimedOut);
+        if (!tachIrq || !tachTimer || loop->addEventSource(tachIrq) != kIOReturnSuccess ||
+            loop->addEventSource(tachTimer) != kIOReturnSuccess) {
+            if (tachIrq) {
+                loop->removeEventSource(tachIrq);
+                OSSafeReleaseNULL(tachIrq);
+            }
+            if (tachTimer) {
+                loop->removeEventSource(tachTimer);
+                OSSafeReleaseNULL(tachTimer);
+            }
+        }
+    }
+    selectProfile();
     setName("SwitchThermal");
     setProperty("FanProfile", profile->name);
     publish("FanDrive", drive);
@@ -1697,13 +1963,19 @@ void SwitchThermal::free()
             loop->removeEventSource(govRestore);
         govRestore->release();
     }
+    if (tachIrq) {
+        tachIrq->disable();
+        if (loop)
+            loop->removeEventSource(tachIrq);
+        tachIrq->release();
+    }
     if (alert) {
         alert->disable();
         if (loop)
             loop->removeEventSource(alert);
         alert->release();
     }
-    IOTimerEventSource *timers[] = {timer, alertRelease};
+    IOTimerEventSource *timers[] = {timer, alertRelease, tachTimer};
     for (IOTimerEventSource *source : timers) {
         if (!source)
             continue;
@@ -1736,9 +2008,42 @@ extern "C" int switch_thermal_start(void)
     gThermal = candidate;
 #if DEVELOPMENT || DEBUG
     SwitchThermal::dfllLandingRegister();
+    switch_power_policy_sysctl_register();
 #endif
     return 0;
 }
+
+#if DEVELOPMENT || DEBUG
+void SwitchThermal::policySnapshot(struct switch_thermal_policy_snapshot *out)
+{
+    loop->runAction(
+        [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
+            const auto *self = static_cast<SwitchThermal *>(owner);
+            auto *snap = static_cast<switch_thermal_policy_snapshot *>(arg);
+            snap->fan_profile = self->profile ? self->profile->name : "unknown";
+            snap->fan_drive = self->drive == ~0u ? 0u : self->drive;
+            snap->budget_cpu_khz = self->lastBudgetCpuKhz;
+            snap->budget_gpu_khz = self->lastBudgetGpuKhz;
+            snap->rail5v_mask = __atomic_load_n(&g5vMask, __ATOMIC_ACQUIRE);
+            snap->soc_mc = self->lastSocMc;
+            snap->skin_mc = self->lastSkinMc;
+            snap->budget_tier = self->budgetTier;
+            snap->ready = self->announced;
+            snap->fan_stalled = self->fanStalled;
+            snap->budget_boost = self->lastBudgetBoost;
+            return kIOReturnSuccess;
+        },
+        this, out);
+}
+
+extern "C" bool switch_thermal_policy_snapshot_read(struct switch_thermal_policy_snapshot *out)
+{
+    if (!gThermal || !out)
+        return false;
+    gThermal->policySnapshot(out);
+    return true;
+}
+#endif
 
 // thermalmonitord's TMP451-backed sensors (SwitchSensors.cpp): the last good reading and its time. Any context.
 extern "C" int switch_thermal_tmp451(int *soc_millic, int *pcb_millic, unsigned long long *at)
@@ -1767,10 +2072,34 @@ extern "C" void switch_thermal_gpu_ready(void)
         gThermal->gpuReady();
 }
 
-extern "C" void switch_thermal_cpu_quiesce(void)
+extern "C" bool switch_power_is_docked(void)
+{
+    return switch_power_docked(switch_displayport_connected(), switch_pd_dock_power(), switch_battery_power_in());
+}
+
+extern "C" void switch_thermal_dock_changed(void)
 {
     if (gThermal)
+        gThermal->dockChanged();
+}
+
+static volatile bool gThermalShutdown;
+
+extern "C" void switch_thermal_cpu_quiesce(void)
+{
+    if (__atomic_load_n(&gThermalShutdown, __ATOMIC_ACQUIRE))
+        return;
+    if (gThermal)
         gThermal->quiesceCpu();
+}
+
+extern "C" void switch_thermal_shutdown(void)
+{
+    if (__atomic_exchange_n(&gThermalShutdown, true, __ATOMIC_ACQ_REL))
+        return;
+    switch_emc_suspend();
+    if (gThermal)
+        gThermal->shutdown();
 }
 
 extern "C" void switch_thermal_suspend(void)

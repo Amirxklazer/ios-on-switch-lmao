@@ -47,6 +47,7 @@ extern "C" void armcpu_gic_cpu_describe(char *buffer, size_t size);
 namespace {
 // Distributor registers, byte offsets (IHI 0048B table 4-1).
 enum : uint32_t {
+    GICD_CTLR = 0x000,
     GICD_TYPER = 0x004,
     GICD_ISENABLER = 0x100,
     GICD_ICENABLER = 0x180,
@@ -657,11 +658,15 @@ void ArmGIC::suspend()
     }
     for (uint32_t bank = 0; lic != nullptr && bank < kLicBanks; ++bank) {
         savedLicClass[bank] = licRead(bank, ICTLR_CPU_IEP_CLASS);
-        const uint32_t wakeMask = (kFirstSpi / 32 + bank < intids / 32) ? savedEnable[kFirstSpi / 32 + bank] : 0u;
-        savedLicEnable[bank] = wakeMask;
-        licWrite(bank, ICTLR_CPU_IER_CLR, ~wakeMask);
-        licWrite(bank, ICTLR_CPU_IER_SET, wakeMask);
+        savedLicEnable[bank] = (kFirstSpi / 32 + bank < intids / 32) ? savedEnable[kFirstSpi / 32 + bank] : 0u;
+        licWrite(bank, ICTLR_CPU_IER_CLR, 0xffffffffu);
     }
+    for (uint32_t i = kFirstSpi / 32; i < intids / 32; ++i) {
+        write32(GICD_ICENABLER + i * 4, 0xffffffffu);
+        write32(GICD_ICPENDR + i * 4, 0xffffffffu);
+    }
+    write32(GICD_CTLR, read32(GICD_CTLR) & ~1u);
+    OSSynchronizeIO();
 }
 
 void ArmGIC::resume()
@@ -683,6 +688,7 @@ void ArmGIC::resume()
     }
     for (uint32_t i = kFirstSpi / 32; i < intids / 32; ++i)
         write32(GICD_ISENABLER + i * 4, savedEnable[i]);
+    write32(GICD_CTLR, read32(GICD_CTLR) | 1u);
     OSSynchronizeIO();
 }
 

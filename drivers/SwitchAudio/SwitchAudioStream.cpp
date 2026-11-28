@@ -538,6 +538,8 @@ IOReturn SwitchAudio::requestGated(OSObject *owner, void *selector, void *, void
             return kIOReturnBadArgument;
         }
         const uint32_t actions = switch_audio_transition(was, c->state);
+        if (self->asleep || self->hardwareLost)
+            return kIOReturnSuccess;
         if (actions & SWITCH_AUDIO_HW_START) {
             if (self->ahubDraining || self->ahubActive) {
                 self->ahubDraining = false;

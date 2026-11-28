@@ -4,6 +4,66 @@
 using switch_ios::test::Block;
 using switch_ios::test::SourceText;
 
+namespace {
+std::string stripComments(const std::string &src)
+{
+    std::string out = src;
+
+    enum {
+        kCode,
+        kLine,
+        kBlock,
+        kStr,
+        kChr
+    } st = kCode;
+
+    for (size_t i = 0; i < out.size(); ++i) {
+        const char c = out[i];
+        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
+        switch (st) {
+        case kCode:
+            if (c == '/' && next == '/') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kLine;
+            } else if (c == '/' && next == '*') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kBlock;
+            } else if (c == '"') {
+                st = kStr;
+            } else if (c == '\'') {
+                st = kChr;
+            }
+            break;
+        case kLine:
+            if (c == '\n')
+                st = kCode;
+            else
+                out[i] = ' ';
+            break;
+        case kBlock:
+            if (c == '*' && next == '/') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kCode;
+            } else if (c != '\n') {
+                out[i] = ' ';
+            }
+            break;
+        case kStr:
+        case kChr:
+            if (c == '\\')
+                ++i;
+            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
+                st = kCode;
+            break;
+        }
+    }
+    return out;
+}
+}  // namespace
+
 TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuseReuse)
 {
     const auto source = SourceText("../SwitchExternalScanout.cpp");
@@ -245,4 +305,37 @@ TEST(ExternalOwnership, OneFenceOverEveryWindow)
     EXPECT_TRUE(bridge.has("gpuComplete(error);"));
     EXPECT_EQ(present.find("tegra_gm20b_scanout_copy"), std::string::npos);
     EXPECT_EQ(SourceText("../SwitchExternalScanout.cpp").find("tegra_gm20b_scanout_copy"), std::string::npos);
+}
+
+TEST(DisplayPortSleep, NoAttachIntoSc7OrHaltAndTheWakeAppliesThePublishedLanes)
+{
+    const auto source = stripComments(SourceText("../SwitchDisplayPort.cpp"));
+    const auto apply = Block(source, "void applyAltMode(thread_call_param_t, thread_call_param_t)");
+    EXPECT_TRUE(apply.startsWith("if (stopped()) return;"));
+    EXPECT_TRUE(apply.between("runAction(", "setAltLanes(")
+                    .startsWith("[](OSObject *owner, void *, void *, void *, "
+                                "void *) -> IOReturn { if (stopped()) return "
+                                "kIOReturnSuccess;"));
+    EXPECT_TRUE(Block(source, "bool stopped()")
+                    .has("return __atomic_load_n(&gShuttingDown, __ATOMIC_SEQ_CST) || __atomic_load_n(&gSuspended, "
+                         "__ATOMIC_SEQ_CST);"));
+    EXPECT_TRUE(Block(source, "extern \"C\" int switch_displayport_start(void)")
+                    .endsWith("__atomic_store_n(&gService, service, __ATOMIC_SEQ_CST); return 0;"));
+    const auto sleeping = Block(source, "void setSleeping(bool entering)");
+    EXPECT_TRUE(sleeping.startsWith("SwitchDisplayPort *service = __atomic_load_n(&gService, __ATOMIC_SEQ_CST);"));
+    EXPECT_TRUE(sleeping.before("if (entering == nullptr && __atomic_load_n(&gShuttingDown, __ATOMIC_SEQ_CST)) return "
+                                "kIOReturnSuccess;",
+                                "->systemSleep(entering != nullptr);"));
+    EXPECT_TRUE(Block(source, "extern \"C\" void switch_displayport_alt_mode(").has("THREAD_CALL_OPTIONS_ONCE),"));
+
+    const auto suspend = Block(source, "extern \"C\" void switch_displayport_suspend(void)");
+    EXPECT_TRUE(suspend.startsWith("if (!__atomic_exchange_n(&gSuspended, true, __ATOMIC_SEQ_CST) && publishedLanes()) "
+                                   "switch_thermal_dock_changed(); setSleeping(true);"));
+    const auto resume = Block(source, "extern \"C\" void switch_displayport_resume(void)");
+    EXPECT_TRUE(resume.startsWith("const bool wasSuspended = __atomic_exchange_n(&gSuspended, false, "
+                                  "__ATOMIC_SEQ_CST); setSleeping(false);"));
+    EXPECT_TRUE(resume.has("if (wasSuspended) switch_thermal_dock_changed();"));
+    EXPECT_TRUE(resume.endsWith("thread_call_enter(__atomic_load_n(&gApply, __ATOMIC_ACQUIRE));"));
+    EXPECT_TRUE(Block(source, "extern \"C\" void switch_displayport_shutdown(void)")
+                    .before("__atomic_store_n(&gShuttingDown, true, __ATOMIC_SEQ_CST);", "setSleeping(true);"));
 }

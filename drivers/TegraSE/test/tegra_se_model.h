@@ -345,15 +345,24 @@ bool switch_car_clock_enabled(unsigned)
     return true;
 }
 
+void switch_car_clock_enable(unsigned)
+{}
+
 bool switch_car_reset_asserted(unsigned)
 {
     return false;
 }
 
+void switch_car_reset_deassert(unsigned)
+{}
+
 uint32_t switch_car_read(uint32_t)
 {
     return 0x100;
 }
+
+void switch_car_write(uint32_t, uint32_t)
+{}
 
 void switch_refusal(const char *, const char *, const char *, ...)
 {}

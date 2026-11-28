@@ -99,9 +99,13 @@ int SwitchEMC::applyMemoryLocked(const switch_display_memory_head &request)
                 break;
             ++floor;
         }
-        if (floor >= count || (floor > cur && !moveTo(floor, SWITCH_EMC_REASON_DISPLAY_MEMORY))) {
+        if (floor >= count) {
             error = -28;
-        } else {
+        } else if (floor > cur) {
+            if (const SwitchEMCMove move = moveTo(floor, SWITCH_EMC_REASON_DISPLAY_MEMORY); !move)
+                error = move.why == SwitchEMCMove::kAsleep ? kSwitchEMCAsleep : -28;
+        }
+        if (!error) {
             memoryState = next;
             memoryDirty = true;
             __atomic_store_n(&memoryDirtyPublished, true, __ATOMIC_RELEASE);

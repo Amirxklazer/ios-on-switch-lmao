@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#define LIBKERN_RETURNS_NOT_RETAINED
+
 using IOReturn = int;
 using UInt32 = uint32_t;
 using vm_size_t = size_t;

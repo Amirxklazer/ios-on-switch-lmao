@@ -20,6 +20,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include "../ArmGIC/SwitchInterrupts.h"
+#include "../SwitchPower/SwitchPower.h"
 #include "../TegraAPBDMA/TegraAPBDMA.h"
 #include "../TegraGPIO/TegraGPIO.h"
 #include "SwitchJoyCon.h"
@@ -583,10 +584,17 @@ OSDefineMetaClassAndStructors(SwitchJoyConPairing, IOService)
     static bool startDeliveryCheck(Side &s, const char *why, DeliveryAction action);
     void completeDeliveryCheck(Side &s);
     void describe(const Side &s, char *buffer, size_t size) const;
+    bool railWakeReady = false;
 
 public:
     bool start(IOService *provider) override;
     void suspend();
+
+    bool railWake() const
+    {
+        return __atomic_load_n(&railWakeReady, __ATOMIC_ACQUIRE);
+    }
+
     void resume();
     void displayPower(bool on);
     void bluetoothAddress(const uint8_t address[6]);
@@ -2253,8 +2261,13 @@ void SwitchJoyConRail::setCharging(Side &s, bool on)
 {
     if (s.chargeKnown && s.charging == on)
         return;
+    const unsigned railBit = s.cfg->left ? SWITCH_5V_JOYCON_L : SWITCH_5V_JOYCON_R;
+    if (on)
+        switch_5v_rail_vote(railBit, true);
     if (tegra_gpio_output(s.cfg->chargePin, on ? 1 : 0))
         panic("SwitchJoyCon: charge-enable GPIO %u refused", s.cfg->chargePin);
+    if (!on)
+        switch_5v_rail_vote(railBit, false);
     s.charging = on;
     s.chargeKnown = true;
 }
@@ -2554,11 +2567,12 @@ void SwitchJoyConRail::quiesce(Side &s)
     updateBusyHold(s);
 }
 
+// With the display still off only the left rail stays paused; the right rail runs for Home wake.
 void SwitchJoyConRail::wake(Side &s)
 {
     initHardware(s);
     setIrqEnabled(s, true);
-    if (!s.displayOff)
+    if (!s.displayOff || !s.cfg->left)
         enterDetect(s);
 }
 
@@ -2566,11 +2580,19 @@ void SwitchJoyConRail::suspend()
 {
     for (Side &s : sides) {
         s.loop->runAction(
-            [](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+            [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchJoyConRail *>(owner);
                 auto *side = static_cast<Side *>(arg);
                 if (side->suspended)
                     return kIOReturnSuccess;
+                const bool rightSeated =
+                    !side->cfg->left && (side->phase == kRunning || tegra_gpio_read(side->cfg->detectPin) == 0);
                 SwitchJoyConRail::quiesce(*side);
+                if (!side->cfg->left) {
+                    // Arm PMC wake 6 (UART2_CTS / PG3, active low) only when a Right Joy-Con was seated and PG3 idles high.
+                    const bool wakeReady = rightSeated && tegra_gpio_sample(side->cfg->txPin + 3, nullptr) == 1;
+                    __atomic_store_n(&self->railWakeReady, wakeReady, __ATOMIC_RELEASE);
+                }
                 side->suspended = true;
                 return kIOReturnSuccess;
             },
@@ -2580,6 +2602,7 @@ void SwitchJoyConRail::suspend()
 
 void SwitchJoyConRail::resume()
 {
+    __atomic_store_n(&railWakeReady, false, __ATOMIC_RELEASE);
     preparePads("resume");
     for (Side &s : sides) {
         s.loop->runAction(
@@ -2606,7 +2629,7 @@ void SwitchJoyConRail::displayPower(bool on)
                 if (side->displayOff == !powerOn)
                     return kIOReturnSuccess;
                 side->displayOff = !powerOn;
-                if (side->suspended)
+                if (side->suspended || !side->cfg->left)
                     return kIOReturnSuccess;
                 if (powerOn) {
                     self->enterDetect(*side);
@@ -2834,10 +2857,21 @@ extern "C" void switch_joycon_suspend(void)
         gRail->suspend();
 }
 
+extern "C" bool switch_joycon_rail_wake_ready(void)
+{
+    return gRail != nullptr && gRail->railWake();
+}
+
 extern "C" void switch_joycon_resume(void)
 {
     if (gRail)
         gRail->resume();
+}
+
+extern "C" void switch_joycon_shutdown(void)
+{
+    if (gRail)
+        gRail->suspend();
 }
 
 extern "C" void switch_joycon_display_power(bool on)

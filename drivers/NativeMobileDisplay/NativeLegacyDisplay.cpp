@@ -430,6 +430,7 @@ static constexpr uint32_t kWinBufferControl = 0x702, kWinHInitialDda = 0x707, kW
 static constexpr uint32_t kDcDispWinOptions = 0x402, kDcScratchB = 0x326;
 static constexpr uint32_t kWinbufStartAddr = 0x800, kWinbufHOffset = 0x806, kWinbufVOffset = 0x808;
 static constexpr uint32_t kWinbufSurfaceKind = 0x80b, kWinbufStartAddrHi = 0x80d;
+static constexpr uint32_t kWinbufMemfetchControl = 0x82b, kWinbufMemfetchReset = native_planes::kMemfetchReset;
 static constexpr uint32_t kReadMuxActive = 1u << 0, kWriteMuxActive = 1u << 2, kWindowASelect = 1u << 4,
                           kWinAActHcntrSel = 1u << 2;
 static constexpr uint32_t kGeneralActReq = 1u << 0, kWinAActReq = 1u << 1, kGeneralUpdate = 1u << 8,
@@ -3389,6 +3390,21 @@ public:
         return true;
     }
 
+    bool isHwSuspended() const
+    {
+        return hwSuspended;
+    }
+
+    bool wantDeferredResume(bool darkWake) const
+    {
+        return darkWake && hwSuspended && !resumeLit;
+    }
+
+    void setResumeLit(bool lit)
+    {
+        resumeLit = lit;
+    }
+
     // SC7, step 1 (tegra_display_suspend), under the gate: whether the panel is lit, i.e. needs TegraPanel's power-off first.
     bool beginSuspend()
     {
@@ -5761,6 +5777,25 @@ extern "C" bool native_legacy_display_set_scanout(bool on)
     IOWorkLoop *loop = display ? display->getWorkLoop() : nullptr;
     if (!loop)
         return false;
+    if (on) {
+        bool deferred = false;
+        loop->runAction(
+            [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
+                *static_cast<bool *>(out) = static_cast<NativeLegacyDisplay *>(owner)->isHwSuspended();
+                return kIOReturnSuccess;
+            },
+            display, &deferred);
+        if (deferred) {
+            tegra_display_power_up();
+            return loop->runAction(
+                       [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                           auto *d = static_cast<NativeLegacyDisplay *>(owner);
+                           d->setResumeLit(true);
+                           return d->finishResume() ? kIOReturnSuccess : kIOReturnNotReady;
+                       },
+                       display) == kIOReturnSuccess;
+        }
+    }
     return loop->runAction(
                [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
                    return static_cast<NativeLegacyDisplay *>(owner)->setScanout(arg != nullptr) ? kIOReturnSuccess
@@ -5831,6 +5866,13 @@ static NativeLegacyDisplay *sc7Display(const char *step)
 extern "C" void tegra_display_suspend(void)
 {
     NativeLegacyDisplay *display = sc7Display("tegra_display_suspend");
+    const bool alreadySuspended = onDisplayLoop(display, [](NativeLegacyDisplay *d) {
+        return d->isHwSuspended();
+    });
+    if (alreadySuspended) {
+        switch_sleep_mark(SWITCH_STEP_DISPLAY_QUIESCED);
+        return;
+    }
     const bool lit = onDisplayLoop(display, [](NativeLegacyDisplay *d) {
         return d->beginSuspend();
     });
@@ -5844,9 +5886,14 @@ extern "C" void tegra_display_suspend(void)
     tegra_display_power_down();
 }
 
-extern "C" void tegra_display_resume(void)
+extern "C" bool tegra_display_resume_mode(bool darkWake)
 {
     NativeLegacyDisplay *display = sc7Display("tegra_display_resume");
+    const bool defer = onDisplayLoop(display, [darkWake](NativeLegacyDisplay *d) {
+        return d->wantDeferredResume(darkWake);
+    });
+    if (defer)
+        return false;
     tegra_display_power_up();
     const bool lit = onDisplayLoop(display, [](NativeLegacyDisplay *d) {
         return d->finishResume();
@@ -5854,6 +5901,12 @@ extern "C" void tegra_display_resume(void)
     // Its first step waits for a frame end of the restarted DC A (a lost DC A interrupt panics there, naming the GIC state).
     if (lit && tegra_panel_power_on(-1))
         IOLog("SwitchDisplay: SC7 panel power-on failed: the display is not running\n");
+    return true;
+}
+
+extern "C" void tegra_display_resume(void)
+{
+    (void)tegra_display_resume_mode(false);
 }
 
 IOService *native_legacy_display_allocate(void)

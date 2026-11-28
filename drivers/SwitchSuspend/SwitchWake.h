@@ -29,6 +29,8 @@ void switch_power_journal(const char *format, ...) __attribute__((format(printf,
 // (wait true: thread context, may block on the SD for tens of milliseconds; system sleep, before the SD suspends).
 // Failures log one line.
 void switch_power_journal_flush(bool wait);
+// Flushes once synchronously, cancels pending async journal/stackshot thread calls, and blocks any further VFS writes.
+void switch_power_journal_shutdown(void);
 
 // A journal line a release kernel keeps too, as one os_log line (an error, or what a sleep or wake came to).
 #define switch_power_event switch_power_journal
@@ -38,6 +40,7 @@ void switch_power_journal_flush(bool wait);
 int switch_power_journal_unused(const char *format, ...) __attribute__((format(printf, 1, 2)));
 #define switch_power_journal(...)        ((void)sizeof(switch_power_journal_unused(__VA_ARGS__)))
 #define switch_power_journal_flush(wait) ((void)sizeof(wait))
+#define switch_power_journal_shutdown()  ((void)0)
 #define switch_power_event(format, ...)  os_log(OS_LOG_DEFAULT, "SwitchPower: " format, ##__VA_ARGS__)
 #endif
 

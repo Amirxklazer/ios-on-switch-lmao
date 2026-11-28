@@ -121,6 +121,8 @@ extern unsigned char iso_font[256 * 16];
     ((1u << 0) | (1u << 1) | (1u << 29) | (1u << 30) | (1u << 31)) /* warmboot, RCM, payload, bootloader, recovery */
 #define TPAN                   0x4e415054u                         /* hekate PMC_SCRATCH37_KERNEL_PANIC_MAGIC */
 #define TMR_PA                 UINT64_C(0x60005000)
+#define TIMERUS_USEC_CFG       0x014u
+#define USEC_CFG_19M2          0x045fu /* 19.2 MHz osc -> 1 MHz: (0x5f+1)/(0x04+1) */
 #define TMR5_PTV               0x060u
 #define WDT0_CFG               0x100u
 #define WDT0_CMD               0x108u
@@ -158,6 +160,7 @@ static unsigned save_on, hekate_on, reboot_s; /* reboot_s: set by switch_panic_b
 static const unsigned reboot_arg = 0;         /* a fixed reboot delay: it would decide for watchdog panics too */
 static volatile uint8_t *region;              /* write-combined */
 static volatile uint32_t *pmc, *tmr, *car, *screen;
+static uint32_t usec_cfg = USEC_CFG_19M2;
 static const char *save_off_reason = "not armed";
 static uint32_t last_reset = 0xffffffffu, last_reset_status;
 static int pending, pending_damaged;
@@ -518,6 +521,7 @@ static void arm_watchdog(unsigned seconds)
         return;
     if (seconds > 255)
         seconds = 255;
+    tmr[TIMERUS_USEC_CFG / 4] = usec_cfg; /* restore 1 MHz base before TMR5 runs (POR after SC7 is 13 MHz) */
     tmr[TMR5_PTV / 4] = (1u << 31) | (1u << 30) | 250000u; /* TMR5: enabled, periodic, 250 ms */
     tmr[WDT0_CFG / 4] = 5u | (seconds << 4) | (1u << 15);  /* WDT0: source TMR5, period, PMC2CAR reset */
     tmr[WDT0_CMD / 4] = 1u;                                /* START_COUNTER */
@@ -621,6 +625,9 @@ void switch_panic_save_init(void)
         save_off_reason = "mapping failed";
         return;
     }
+    const uint32_t found_usec = tmr[TIMERUS_USEC_CFG / 4];
+    if (found_usec && found_usec != 0x000cu)
+        usec_cfg = found_usec;
     switch_power_trail_init(region + TRAIL_OFFSET, TRAIL_BYTES);
     last_reset = last_reset_status & 7;
     if (pmc[PMC_SCRATCH37 / 4] == TPAN)

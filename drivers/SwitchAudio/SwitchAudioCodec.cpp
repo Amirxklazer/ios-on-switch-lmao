@@ -187,7 +187,7 @@ void SwitchAudio::codecPowerDown(bool cancelHeadset, bool releaseWhenOff)
 IOReturn SwitchAudio::codecGated(OSObject *owner, void *step, void *, void *, void *)
 {
     auto *self = static_cast<SwitchAudio *>(owner);
-    if (self->codecOff)
+    if (self->codecOff || self->codecAsleep)
         return kIOReturnSuccess;
     const auto action = static_cast<CodecStep>(reinterpret_cast<uintptr_t>(step));
     if (self->codecQuiescing && action != kCodecMute && action != kCodecIdleNow)
@@ -345,7 +345,7 @@ void SwitchAudio::codecNoMicFired(OSObject *owner, IOInterruptEventSource *, int
 void SwitchAudio::codecIdle(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<SwitchAudio *>(owner);
-    if (self->control->state || self->codecOff || self->codecQuiescing)
+    if (self->control->state || self->codecOff || self->codecAsleep || self->codecQuiescing)
         return;
     if (self->headsetDetectPending || self->headsetDetectActive) {
         self->idleTimer->setTimeoutMS(kIdleMS);
@@ -400,7 +400,7 @@ void SwitchAudio::publishJack()
 void SwitchAudio::jackSettled(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<SwitchAudio *>(owner);
-    if (self->codecOff || self->codecQuiescing || self->hardwareLost || !self->acquireApe())
+    if (self->codecOff || self->codecAsleep || self->codecQuiescing || self->hardwareLost || !self->acquireApe())
         return;
     if (!self->control->state)
         self->idleTimer->setTimeoutMS(kIdleMS);
@@ -598,9 +598,11 @@ IOReturn SwitchAudio::codecSleepGated(OSObject *owner, void *entering, void *, v
     if (self->codecOff)
         return kIOReturnSuccess;
     if (entering) {
+        self->codecAsleep = true;
         self->codecQuiesce();
         return kIOReturnSuccess;
     }
+    self->codecAsleep = false;
     self->codecQuiescing = false;
     if (self->hardwareLost)
         return kIOReturnSuccess;

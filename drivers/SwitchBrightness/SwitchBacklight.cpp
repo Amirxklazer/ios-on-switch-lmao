@@ -119,6 +119,21 @@ extern "C" __attribute__((weak)) void switch_touch_display_power(bool)
 extern "C" __attribute__((weak)) void switch_motion_display_power(bool)
 {}
 
+extern "C" __attribute__((weak)) void switch_suspend_release_wake_hold(void)
+{}
+
+extern "C" __attribute__((weak)) void switch_suspend_display_on(void)
+{}
+
+extern "C" __attribute__((weak)) void switch_wlan_display_power(bool)
+{}
+
+extern "C" __attribute__((weak)) void switch_joycon_display_power(bool)
+{}
+
+extern "C" __attribute__((weak)) void switch_emc_display_power(bool)
+{}
+
 namespace {
 using namespace switch_backlight;
 static_assert(kPanelMax == TEGRA_PANEL_BRIGHTNESS_MAX, "SwitchBacklightMath.h's panel range");
@@ -227,6 +242,8 @@ class SwitchBacklight : public IOService {
     // Cross-thread request handoff (lock-free atomics, single consumer on this work loop).
     uint64_t requestSlot = 0;  // packRequest() or 0
     bool wantOn = true;
+    bool suspended = false;
+    bool shuttingDown = false;
     uint32_t pendingWakeSource = 0;  // 0 = none, source + 1 = wake source to arm guard for
 #if DEVELOPMENT || DEBUG
     unsigned nitsRequests = 0, brightnessRequests = 0;  // since the last settle line
@@ -274,6 +291,9 @@ public:
     IOReturn setProperties(OSObject *properties) override;
     void requestPower(bool on);
     void expectWake(unsigned source);
+    void suspend();
+    void resume();
+    bool shutdown();
 };
 
 // OSDefineMetaClassAndStructors(SwitchBacklight, IOService), except that the metaclass's superclass is the original
@@ -364,6 +384,9 @@ void SwitchBacklight::powerOff()
     const uint64_t panel = mach_absolute_time();
     scanoutStopped = native_legacy_display_set_scanout(false);
     tegra_gm20b_display_power(false);
+    switch_emc_display_power(false);
+    switch_joycon_display_power(false);
+    switch_wlan_display_power(false);
     panelOn = false;
     sentRaw = ~0u;
     switch_power_journal(
@@ -377,8 +400,11 @@ void SwitchBacklight::powerOff()
 void SwitchBacklight::powerOn()
 {
     const uint64_t start = mach_absolute_time();
+    switch_emc_display_power(true);
     tegra_gm20b_display_power(true);   // the GPU's rail comes up on its own thread call while the panel wakes
     switch_touch_display_power(true);  // the controller comes up on its own work loop while the panel wakes
+    switch_wlan_display_power(true);
+    switch_joycon_display_power(true);
     const uint64_t touch = mach_absolute_time();
     if (scanoutStopped && !native_legacy_display_set_scanout(true)) {
         panic("SwitchBacklight: the display did not restart DC A's scanout for wake");
@@ -398,6 +424,8 @@ void SwitchBacklight::powerOn()
     if (target == 0 && level >= 0)
         target = current = lit;
     __atomic_store_n(&gDisplayOn, true, __ATOMIC_RELEASE);
+    switch_suspend_release_wake_hold();
+    switch_suspend_display_on();
     switch_motion_display_power(true);
     switch_power_journal("SwitchBacklight: display on in %llu ms (touch %llu, scanout and als %llu, panel %llu %s; "
                          "level %d)",
@@ -409,6 +437,8 @@ void SwitchBacklight::powerOn()
 // the next real deadline until the ramp reaches its target; a panel command blocks this loop for four frames.
 void SwitchBacklight::step()
 {
+    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) || __atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+        return;
     const bool on = __atomic_load_n(&wantOn, __ATOMIC_ACQUIRE);
     if (on) {
         switch_wake_guard_display_on(&guard);
@@ -592,31 +622,102 @@ IOReturn SwitchBacklight::setProperties(OSObject *properties)
         value = brightness->unsigned32BitValue();
         fadeNS = fade ? fade->unsigned64BitValue() * 1000000000ULL / 65536 : 0;
     }
+    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
+        return kIOReturnSuccess;
 #if DEVELOPMENT || DEBUG
     __atomic_fetch_add(nits ? &nitsRequests : &brightnessRequests, 1u, __ATOMIC_RELAXED);
 #endif
     __atomic_store_n(&requestSlot, packRequest(value, fadeNS), __ATOMIC_RELEASE);
-    kick();
+    if (!__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+        kick();
     return kIOReturnSuccess;
 }
 
 void SwitchBacklight::requestPower(bool on)
 {
+    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
+        return;
     if (!on)
         __atomic_store_n(&gDisplayOn, false, __ATOMIC_RELEASE);  // input is ignored from the request on
     if (on)
         __atomic_store_n(&pendingWakeSource, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&wantOn, on, __ATOMIC_RELEASE);
-    kick();
+    if (!__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+        kick();
 }
 
 // Any thread context (a wake source with the panel off, SwitchWake.cpp). Never blocks on this loop.
 void SwitchBacklight::expectWake(unsigned source)
 {
+    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
+        return;
     if (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) || __atomic_load_n(&wantOn, __ATOMIC_ACQUIRE))
         return;
     __atomic_store_n(&pendingWakeSource, source + 1, __ATOMIC_RELEASE);
-    kick();
+    if (!__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+        kick();
+}
+
+void SwitchBacklight::suspend()
+{
+    __atomic_store_n(&suspended, true, __ATOMIC_RELEASE);
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            const auto *self = static_cast<const SwitchBacklight *>(owner);
+            self->work->cancelTimeout();
+#if DEVELOPMENT || DEBUG
+            self->quiet->cancelTimeout();
+#endif
+            self->guardTimer->cancelTimeout();
+            return kIOReturnSuccess;
+        },
+        this);
+}
+
+void SwitchBacklight::resume()
+{
+    __atomic_store_n(&suspended, false, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE))
+        return;
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchBacklight *>(owner);
+            if (__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE))
+                return kIOReturnSuccess;
+            if (self->guard.armed)
+                self->guardTimer->setTimeoutMS(SWITCH_WAKE_GUARD_MS);
+            const bool pending = __atomic_load_n(&self->requestSlot, __ATOMIC_ACQUIRE) != 0 ||
+                                 __atomic_load_n(&self->pendingWakeSource, __ATOMIC_ACQUIRE) != 0 ||
+                                 __atomic_load_n(&self->wantOn, __ATOMIC_ACQUIRE) != self->panelOn;
+            if (pending)
+                self->kick();
+            return kIOReturnSuccess;
+        },
+        this);
+}
+
+bool SwitchBacklight::shutdown()
+{
+    __atomic_store_n(&shuttingDown, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&requestSlot, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&pendingWakeSource, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&wantOn, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayOn, false, __ATOMIC_RELEASE);
+    bool alreadyDark = false;
+    loop->runAction(
+        [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchBacklight *>(owner);
+            switch_wake_guard_display_on(&self->guard);
+            self->work->cancelTimeout();
+#if DEVELOPMENT || DEBUG
+            self->quiet->cancelTimeout();
+#endif
+            self->guardTimer->cancelTimeout();
+            *static_cast<bool *>(out) = !self->panelOn;
+            return kIOReturnSuccess;
+        },
+        this, &alreadyDark);
+    return alreadyDark;
 }
 
 // The IPSW's iPad's /backlight default-whitepoint-type, which adt_edit.py carries in /chosen: CoreBrightness takes its
@@ -800,4 +901,22 @@ extern "C" void switch_backlight_expect_wake(unsigned source)
     SwitchBacklight *backlight = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE);
     if (backlight && backlight->sleepEnabled)
         backlight->expectWake(source);
+}
+
+extern "C" void switch_backlight_suspend(void)
+{
+    if (SwitchBacklight *backlight = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE))
+        backlight->suspend();
+}
+
+extern "C" void switch_backlight_resume(void)
+{
+    if (SwitchBacklight *backlight = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE))
+        backlight->resume();
+}
+
+extern "C" bool switch_backlight_shutdown(void)
+{
+    SwitchBacklight *backlight = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE);
+    return backlight ? backlight->shutdown() : false;
 }

@@ -265,6 +265,8 @@ IOReturn SwitchXUDC::systemSleep(bool entering)
     for (uint32_t dci = 2; dci < kMaxDci; ++dci) {
         if (endpoints[dci].tds)
             endpoints[dci].tds->liftFence();
+        if (endpoints[dci].iso)
+            endpoints[dci].iso->liftFence();
     }
     interrupt->enable();
     wantBus = busAfterSleep;

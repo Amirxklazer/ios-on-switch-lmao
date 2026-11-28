@@ -42,6 +42,7 @@ bool finishResume()
     dc[kWinOptions] = 0;
     for (size_t i = 0; i < sizeof(kWindowAState) / sizeof(kWindowAState[0]); ++i)
         dc[kWindowAState[i]] = savedWindow[i];
+    dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;
     dc[kDcDispWinOptions] = savedDispWinOptions;
     dc[kDcRegActControl] = savedActControl;
     dc[kDcScratchB] = savedScratchB;

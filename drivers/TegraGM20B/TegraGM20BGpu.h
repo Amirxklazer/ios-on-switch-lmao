@@ -989,6 +989,7 @@ enum {
 /* drivers/SwitchPower (gpu_clock.c "idle clock"): switch_perf_hint's touch/missed-frame/launch hints (any context; back to
  * the run rate at once if idle), and the CPU governor's tick (scheduler context: loads, at most one work item). */
 void tegra_gm20b_perf_hint(unsigned int hint);
+void tegra_gm20b_external_swap(void);
 /* A continuous-nanosecond service boundary, clamped to the next 20 ms. */
 void tegra_gm20b_perf_deadline_ns(uint64_t until);
 void tegra_gm20b_idle_tick(void);

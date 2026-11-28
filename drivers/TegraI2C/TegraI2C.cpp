@@ -1034,21 +1034,13 @@ extern "C" void tegra_i2c_resume(void)
         if (!b.ready)
             continue;
         const BusInfo &info = kBus[bus - 1];
-        const bool adopted = bus == 5 && clockRunning(info);
-        if (!adopted) {
-            clockEnable(info);
-            padConfig(b, info);
-            if (bus == 5)
-                b.hz = kClkM / info.divider / kBusDivide;
-        }
+        clockEnable(info);
+        padConfig(b, info);
+        if (bus == 5)
+            b.hz = kClkM / info.divider / kBusDivide;
         enableIrq(b);
         b.fifoClean = false;
-        const int result = adopted ? TEGRA_I2C_OK : configure(bus, b);
-        if (adopted) {
-            w32(b.regs, CNFG,
-                r32(b.regs, CNFG) | CNFG_PACKET_MODE | CNFG_NEW_MASTER_FSM | (b.multiMaster ? CNFG_MULTI_MASTER : 0));
-            (void)loadConfig(b);
-        }
+        const int result = configure(bus, b);
         if (result != TEGRA_I2C_OK)
             panic("TegraI2C: I2C%u did not come back after sleep (%d)", bus, result);
         IOLockUnlock(b.lock);

@@ -432,6 +432,11 @@ extern "C" void tegra_gm20b_display_power(bool on)
 		thread_call_enter(gRailCall);
 }
 
+extern "C" int tgm_display_is_on(void)
+{
+	return __atomic_load_n(&gRailDisplayOn, __ATOMIC_RELAXED);
+}
+
 // SwitchWake: a wake source fired with the panel off (power key, Joy-Con Home, ...). The panel's half-second power-up
 // follows only if iOS decides to wake; a GPU brought up for nothing goes back down once idle.
 extern "C" void tegra_gm20b_display_expected(void)

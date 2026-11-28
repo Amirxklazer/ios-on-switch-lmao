@@ -42,7 +42,7 @@
 // A driver that is turned on but has no SC7 path yet holds the system awake instead (switch_suspend_hold). The display
 // hooks need the DC A interrupt and SwitchBrightness, as TegraDisplayPower.h says.
 //
-// Wake sources (SwitchWakeSources.h switch_wake_pmc_events): the MAX77620's nIRQ (PMC wake 51, level low) carries the
+// Wake sources (SwitchSc7Wake.h switch_wake_pmc_events): the MAX77620's nIRQ (PMC wake 51, level low) carries the
 // power key (ONOFFIRQ EN0, SwitchButtons) and the RTC alarm (ALARM1, SwitchPMIC); the BM92T36 USB-PD ALERT (14, PK4
 // level low, SwitchPD) a USB-C plug or unplug, unless that line is stuck low; the gauge's ALRT (27) a charge-zone edge;
 // the Bluetooth host wake (52, PH5 level low) a controller paging the console or data for a kept link, when
@@ -57,6 +57,7 @@ extern "C" {
 // Board thread, after the board drivers have started. Returns 0, also when sleep has to stay off (one log line and one
 // power-journal line list every reason); never panics at start.
 int switch_suspend_start(void);
+void switch_suspend_release_wake_hold(void);
 
 #ifdef __cplusplus
 }

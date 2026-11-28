@@ -11,6 +11,7 @@
 #include "../SwitchDisplayMemoryState.h"
 #include "../SwitchGpuMcLa.h"
 #include "../SwitchEMCGovernor.h"
+#include "../SwitchEMCMove.h"
 
 uint64_t mach_absolute_time()
 {
@@ -92,10 +93,10 @@ public:
     uint32_t memoryAppliedKhz = 0;
     unsigned carRate = 0;
     uint32_t khz[5] = {204000, 1331200, 1600000, 1866000, 2133000};
-    unsigned count = 3, cur = 0, curPublished = 0, starts = 0, watermarks = 0, memorySignals = 0;
+    unsigned count = 3, cur = 0, curPublished = 0, starts = 0, stops = 0, watermarks = 0, memorySignals = 0;
     uint64_t residency[5] = {}, since = 0, busyTotal = 0, busyMark = 0;
     unsigned moves = 0, refusals = 0;
-    bool governing = false, refusalLogged = false, planRefusalLogged = false, bpmpChangeLogged = false,
+    bool governing = false, refusalLogged = false, planRefusalLogged = false, bpmpChangeLogged = false, asleep = false,
          thermalBoostAllowed = true;
     uint64_t floorBytes() const;
 
@@ -144,8 +145,9 @@ public:
 
     static IOReturn memoryAction(OSObject *, void *, void *, void *, void *);
     static IOReturn governAction(OSObject *, void *, void *, void *, void *);
+    static IOReturn pauseAction(OSObject *, void *, void *, void *, void *);
     unsigned reconcileRate(uint32_t, bool = false);
-    bool moveTo(unsigned, switch_emc_reason);
+    SwitchEMCMove moveTo(unsigned, switch_emc_reason);
     void logMove(unsigned, unsigned, unsigned, switch_emc_reason) const;
     bool logBpmpChange(unsigned, unsigned, uint32_t, uint32_t);
     int reserveMemory(const switch_display_memory_head &);
@@ -165,6 +167,11 @@ public:
     void startActmon()
     {
         ++starts;
+    }
+
+    void stopActmon()
+    {
+        ++stops;
     }
 };
 
@@ -395,6 +402,24 @@ TEST_F(MemoryAdapter, ResumeWhoseBpmpRefusesTheTopRateKeepsTheHeadAndTheNextMove
     EXPECT_EQ(emc.khz[emc.cur], 1331200u);
     EXPECT_EQ(emc.memoryAppliedKhz, 1331200u);
     EXPECT_TRUE(emc.governing);
+}
+
+TEST_F(MemoryAdapter, PausedForSc7SendsNoRateChangeUntilTheResume)
+{
+    ASSERT_EQ(emc.reserveMemory(request()), 0);
+    ASSERT_EQ(SwitchEMC::governAction(&emc, nullptr, nullptr, nullptr, nullptr), 0);
+    requestedRates.clear();
+    EXPECT_EQ(SwitchEMC::pauseAction(&emc, nullptr, nullptr, nullptr, nullptr), 0);
+    EXPECT_FALSE(emc.governing);
+    EXPECT_EQ(emc.stops, 1u);
+    EXPECT_EQ(emc.reserveMemory(request(2000000000)), kSwitchEMCAsleep);
+    EXPECT_FALSE(emc.moveTo(2, SWITCH_EMC_REASON_HINT));
+    EXPECT_TRUE(requestedRates.empty());
+    getRate = emc.khz[emc.cur];
+    EXPECT_EQ(SwitchEMC::governAction(&emc, &emc, nullptr, nullptr, nullptr), 0);
+    EXPECT_TRUE(emc.governing);
+    EXPECT_FALSE(requestedRates.empty());
+    EXPECT_EQ(emc.reserveMemory(request(2000000000)), 0);
 }
 
 TEST_F(MemoryAdapter, FailedResumeReadDoesNotUsePreviousRow)

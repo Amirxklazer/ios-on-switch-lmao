@@ -206,6 +206,7 @@ host_test(
         "//drivers/SwitchPower:SwitchEMCGovernor.h",
         "//drivers/SwitchPower:SwitchEMCClock.h",
         "//drivers/SwitchPower:SwitchEMCFixed.h",
+        "//drivers/SwitchPower:SwitchEMCMove.h",
     ],
     defines = [
         "DEVELOPMENT=1",
@@ -275,6 +276,14 @@ host_test(
     ],
     data = ["//kernel:lint_sources"],
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
+)
+
+host_test(
+    name = "switch_rtc_wake_test",
+    srcs = [
+        "switch_rtc_wake_test.cpp",
+        "//drivers/SwitchPower:SwitchRtcWake.h",
+    ],
 )
 
 host_shims(
@@ -426,4 +435,13 @@ host_test(
         "//kernel/xnu-10063.141.1/osfmk:kern/task_policy.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/task_policy.c",
     ],
+)
+
+host_test(
+    name = "switch_power_budget_test",
+    srcs = [
+        "switch_power_budget_test.cpp",
+        "//drivers/SwitchPower:SwitchPowerBudget.h",
+    ],
+    data = ["//drivers/SwitchPower:SwitchThermal.cpp"],
 )

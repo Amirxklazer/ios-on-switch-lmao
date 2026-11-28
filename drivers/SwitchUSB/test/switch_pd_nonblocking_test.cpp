@@ -145,6 +145,14 @@ int tegra_gpio_config(unsigned gpio)
     return 1 | 2 | (gHw->gpioOutputs[gpio] ? 4 : 0);
 }
 
+int tegra_gpio_read(unsigned)
+{
+    return 1;
+}
+
+void switch_thermal_dock_changed(void)
+{}
+
 void tegra_gpio_describe(unsigned, char *buffer, size_t size)
 {
     snprintf(buffer, size, "gpio");
@@ -175,6 +183,9 @@ bool switch_pd_alt_partner_is_usb_host()
 }
 
 void switch_pd_alt_leave()
+{}
+
+void switch_pd_alt_sleep()
 {}
 
 void switch_pd_alt_resume()

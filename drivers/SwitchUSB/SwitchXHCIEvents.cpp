@@ -275,6 +275,19 @@ void switchxhci_sleep(bool entering)
         IOLog("SwitchUSB: XUSB falcon did not take MSG_ENABLED after SC7\n");
 }
 
+// Shut Down and Restart: the Tegra side quiet as for SC7, with pad 0 left to the XUSB (nothing wakes a halt).
+void switchxhci_halt()
+{
+    SwitchXHCI *controller = __atomic_load_n(&SwitchXHCI::running, __ATOMIC_ACQUIRE);
+    if (!controller)
+        return;
+    controller->tegraWorkLoop()->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) {
+            return static_cast<SwitchXHCI *>(owner)->systemSleep(true);
+        },
+        controller);
+}
+
 // tegra_xhci_id_work's host branch on T210: the SuperSpeed port's PP off, then RESET_SSPI, with the controller running
 // (xHCI takes PORTSC writes only then). The controller's reset leaves the port powered, and AppleUSBXHCI resets it each
 // time it raises it from Off; so the reset is owed from the host role's start and from every controller reset, and is

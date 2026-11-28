@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The EMC clock on demand (SwitchEMC.cpp, SwitchEMCGovernor.h).
 #pragma once
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,6 +26,8 @@ void switch_emc_retick(void);
 // SC7, from switch_thermal_suspend/resume (thread context).
 void switch_emc_suspend(void);
 void switch_emc_resume(void);
+void switch_emc_display_power(bool on);
+void switch_emc_power_mode(bool lpm, bool game_mode);
 void switch_emc_thermal_update(int soc_millic);
 
 // Thread context. Raise before arming a larger scanout; lower only after the old scanout retires.
@@ -33,6 +36,11 @@ int switch_emc_display_reserve(uint64_t bytes_per_second);
 #if SWITCH_STATS_POWER
 // The power stats line's EMC part since the last call: rate changes and the share of time at each rate.
 size_t switch_emc_stats(char *line, size_t size);
+#endif
+
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+uint32_t switch_emc_hold_us(void);
+uint32_t switch_emc_cur_khz(void);
 #endif
 
 #ifdef __cplusplus

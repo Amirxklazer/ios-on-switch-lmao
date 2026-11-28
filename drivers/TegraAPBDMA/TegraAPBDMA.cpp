@@ -76,14 +76,17 @@ inline uint32_t intidOf(unsigned channel)
 }
 
 volatile uint8_t *gDma;
-IOLock *gLock;  // bring-up and open
+IOLock *gLock;          // bring-up and open
+IOSimpleLock *gHwLock;  // serializes controller bring-up across channels
 bool gTried, gUp;
+volatile bool gSuspended;
 char gWhy[96];
 }  // namespace
 
 struct tegra_apbdma_channel {
     unsigned number;
     volatile uint8_t *regs;
+    IOService *nub;
     tegra_apbdma_handler handler;
     void *context;
     uint32_t size;  // of the transfer last started
@@ -148,8 +151,39 @@ bool bringUp()
     return true;
 }
 
+inline bool hwClocked()
+{
+    return gDma != nullptr && !__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) && switch_car_clock_enabled(kClock) &&
+           !switch_car_reset_asserted(kClock);
+}
+
+void ensureUp()
+{
+    if (__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) || !gDma)
+        return;
+    const IOInterruptState s = gHwLock ? IOSimpleLockLockDisableInterrupt(gHwLock) : 0;
+    if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) &&
+        (!switch_car_clock_enabled(kClock) || switch_car_reset_asserted(kClock) || !(grd(GENERAL) & kGeneralEnable))) {
+        switch_car_clock_enable(kClock);
+        switch_car_reset_assert(kClock);
+        (void)switch_car_reset_asserted(kClock);
+        IODelay(2);
+        switch_car_reset_deassert(kClock);
+        (void)switch_car_reset_asserted(kClock);
+        gwr(GENERAL, kGeneralEnable);
+        gwr(CONTROL, 0);
+        gwr(IRQ_MASK_SET, 0xffffffffu);
+    }
+    if (gHwLock)
+        IOSimpleLockUnlockEnableInterrupt(gHwLock, s);
+}
+
 void stopLocked(tegra_apbdma_channel *ch)
 {
+    if (!hwClocked()) {
+        __atomic_store_n(&ch->active, false, __ATOMIC_RELEASE);
+        return;
+    }
     const uint32_t csr = rd(ch, CSR) & ~CSR_IE_EOC;
     wr(ch, CSR, csr);
     wr(ch, CSR, csr & ~CSR_ENB);
@@ -162,6 +196,9 @@ void stopLocked(tegra_apbdma_channel *ch)
 // Device to memory, one 32-bit APB read per request, each stored as one word (tegra_apbdma_start_rx_words).
 void startRxWords(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa, uint32_t bytes, uint32_t once)
 {
+    ensureUp();
+    if (!hwClocked())
+        return;
     if (__atomic_load_n(&ch->active, __ATOMIC_ACQUIRE))
         stopLocked(ch);
     ch->size = bytes;
@@ -182,6 +219,8 @@ void startRxWords(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t
 // NOLINTNEXTLINE(misc-const-correctness): IOInterruptAction's signature
 void dmaInterrupt(OSObject *, void *refCon, IOService *, int)
 {
+    if (!hwClocked())
+        return;
     auto *ch = static_cast<tegra_apbdma_channel *>(refCon);
     const uint32_t status = rd(ch, STATUS);
     if (!(status & STATUS_ISE_EOC))
@@ -196,21 +235,43 @@ void dmaInterrupt(OSObject *, void *refCon, IOService *, int)
 }
 }  // namespace
 
+extern "C" void tegra_apbdma_suspend(void)
+{
+    if (!__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) || !gDma)
+        return;
+    const bool clocked = switch_car_clock_enabled(kClock) && !switch_car_reset_asserted(kClock);
+    for (unsigned c = 0; c < TEGRA_APBDMA_CHANNELS; ++c) {
+        if (!gOpen[c])
+            continue;
+        if (gChannels[c].nub)
+            gChannels[c].nub->disableInterrupt(0);
+        if (clocked)
+            stopLocked(&gChannels[c]);
+        else
+            __atomic_store_n(&gChannels[c].active, false, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gSuspended, true, __ATOMIC_RELEASE);
+    switch_car_reset_assert(kClock);
+    switch_car_clock_disable(kClock);
+}
+
 extern "C" void tegra_apbdma_resume(void)
 {
-    if (!__atomic_load_n(&gUp, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) || !gDma)
         return;
-    switch_car_clock_enable(kClock);
-    switch_car_reset_assert(kClock);
-    (void)switch_car_reset_asserted(kClock);
-    IODelay(2);
-    switch_car_reset_deassert(kClock);
-    (void)switch_car_reset_asserted(kClock);
-    gwr(GENERAL, kGeneralEnable);
-    gwr(CONTROL, 0);
-    gwr(IRQ_MASK_SET, 0xffffffffu);
+    const IOInterruptState s = gHwLock ? IOSimpleLockLockDisableInterrupt(gHwLock) : 0;
+    const bool ok = bringUp();
+    if (gHwLock)
+        IOSimpleLockUnlockEnableInterrupt(gHwLock, s);
+    if (!ok)
+        IOLog("TegraAPBDMA: resume bring-up failed (%s)\n", gWhy);
     for (tegra_apbdma_channel &ch : gChannels)
         __atomic_store_n(&ch.active, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSuspended, false, __ATOMIC_RELEASE);
+    for (unsigned c = 0; c < TEGRA_APBDMA_CHANNELS; ++c) {
+        if (gOpen[c] && gChannels[c].nub)
+            gChannels[c].nub->enableInterrupt(0);
+    }
 }
 
 bool tegra_apbdma_alloc(uint32_t size, tegra_apbdma_buffer *out)
@@ -246,8 +307,9 @@ tegra_apbdma_channel *tegra_apbdma_open(unsigned channel, IOWorkLoop *, tegra_ap
     IOLockLock(gLock);
     if (!gTried) {
         gTried = true;
+        gHwLock = IOSimpleLockAlloc();
         gDma = switch_mmio_map(kDmaPA, kDmaSize);
-        if (!gDma) {
+        if (!gDma || !gHwLock) {
             snprintf(gWhy, sizeof(gWhy), "cannot map the controller or CAR");
         } else {
             __atomic_store_n(&gUp, bringUp(), __ATOMIC_RELEASE);
@@ -283,6 +345,7 @@ tegra_apbdma_channel *tegra_apbdma_open(unsigned channel, IOWorkLoop *, tegra_ap
             switch_interrupt_describe(intidOf(channel), gic, sizeof(gic));
             panic("TegraAPBDMA: cannot attach channel %u's interrupt (INTID %u): %s", channel, intidOf(channel), gic);
         }
+        ch->nub = nub;
         gOpen[channel] = true;
     }
     IOLockUnlock(gLock);
@@ -295,6 +358,9 @@ tegra_apbdma_channel *tegra_apbdma_open(unsigned channel, IOWorkLoop *, tegra_ap
 
 void tegra_apbdma_start_once(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa, uint32_t size)
 {
+    ensureUp();
+    if (!hwClocked())
+        return;
     if (__atomic_load_n(&ch->active, __ATOMIC_ACQUIRE))
         stopLocked(ch);
     ch->size = size;
@@ -322,6 +388,11 @@ void tegra_apbdma_start_rx_words_ring(tegra_apbdma_channel *ch, uint32_t apb, un
 
 uint32_t tegra_apbdma_moved(const tegra_apbdma_channel *ch, bool *endPending)
 {
+    if (!hwClocked()) {
+        if (endPending)
+            *endPending = false;
+        return 0;
+    }
     const uint32_t count = rd(ch, WORD_TRANSFER) & COUNT_MASK;
     if (endPending)
         *endPending = ((rd(ch, STATUS) & STATUS_ISE_EOC) != 0u);
@@ -337,7 +408,7 @@ void tegra_apbdma_stop(const tegra_apbdma_channel *ch)
 
 bool tegra_apbdma_running(const tegra_apbdma_channel *ch)
 {
-    return (rd(ch, CSR) & CSR_ENB) != 0u;
+    return hwClocked() && (rd(ch, CSR) & CSR_ENB) != 0u;
 }
 
 uint32_t tegra_apbdma_interrupts(const tegra_apbdma_channel *ch)
@@ -349,6 +420,10 @@ void tegra_apbdma_describe(const tegra_apbdma_channel *ch, char *buffer, size_t 
 {
     char gic[160];
     switch_interrupt_describe(intidOf(ch->number), gic, sizeof(gic));
+    if (!hwClocked()) {
+        snprintf(buffer, size, "APB DMA ch%u suspended/unclocked, irqs %u, %s", ch->number, ch->interrupts, gic);
+        return;
+    }
     snprintf(buffer, size, "APB DMA ch%u csr %#x status %#x count %#x ahb %#x/%#x apb %#x irqs %u, %s", ch->number,
              rd(ch, CSR), rd(ch, STATUS), rd(ch, WORD_TRANSFER), rd(ch, AHB_PTR), rd(ch, AHB_SEQ), rd(ch, APB_PTR),
              ch->interrupts, gic);

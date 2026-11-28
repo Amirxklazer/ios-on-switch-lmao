@@ -7,6 +7,7 @@
 #ifndef SWITCH_IDLE_KERNEL_H
 #define SWITCH_IDLE_KERNEL_H
 
+#include <stdbool.h>
 #include <sys/cdefs.h>
 
 #include "../../../../kits/SwitchIdle/switch_idle.h"
@@ -25,6 +26,8 @@ void switch_idle_wfi(struct cpu_data *cdp);
 /* arm_init_idle_cpu, after fiq_context_init: the entry vectors left, the platform's resume, the core's timer armed
  * again (its compare value did not survive power-down). */
 void switch_idle_resumed(struct cpu_data *cdp);
+
+void switch_idle_set_c7_paused(bool paused);
 
 __END_DECLS
 

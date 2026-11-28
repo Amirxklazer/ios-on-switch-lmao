@@ -13,6 +13,7 @@
 #include "../NativeMobileDisplay/NativeLegacyRequest.h"
 #include "../NativeMobileDisplay/SwitchSurfaceUse.h"
 #include "../TegraDisplayFlip/TegraScanoutCopy.h"
+#include "../TegraGM20B/TegraGM20BGpu.h"
 #include "../TegraGM20B/TegraGM20BLayout.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
@@ -703,6 +704,7 @@ bool SwitchExternalScreen::validateSwap(const OriginalLegacySwapRequest *request
         uint32_t id = 0;
         memcpy(&id, bytes + swapId, sizeof(id));
         cacheValidatedLayers(request, id, updated, hasSurface, surfaces, layers);
+        tegra_gm20b_external_swap();
         return true;
     }
 #if DEVELOPMENT || DEBUG

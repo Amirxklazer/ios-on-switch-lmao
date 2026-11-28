@@ -6,6 +6,7 @@
 // clock_enable_plld in bdk/soc/clock.c), T210B01 branches, panel PANEL_SAM_AMS699VC01, the one hekate uses on every Aula.
 #ifndef TEGRA_DISPLAY_POWER_H
 #define TEGRA_DISPLAY_POWER_H
+#include <stdbool.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +26,9 @@ extern "C" {
 // scanout stopped, exactly as display power left it; the next display power-on request lights it.
 void tegra_display_suspend(void);
 void tegra_display_resume(void);
+// tegra_display_resume_mode: tegra_display_resume, except that a dark wake with the panel off at suspend leaves the
+// controller down until the first display power-on; false when it did.
+bool tegra_display_resume_mode(bool darkWake);
 
 // For the hooks only. hekate's decoded panel ID (bdk/display/di.h PANEL_*), which its L4T launcher leaves in PMC
 // SECURE_SCRATCH113 bits 15:0 (bootloader/l4t/l4t.c); the PMC keeps it across SC7.

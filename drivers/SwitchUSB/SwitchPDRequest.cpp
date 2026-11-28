@@ -6,7 +6,18 @@
 
 using namespace switchpd;
 
+extern "C" __attribute__((weak)) void switch_thermal_dock_changed(void)
+{}
+
 namespace {
+bool gDockContract;
+uint32_t gContractMw;
+
+bool dockPower(uint32_t milliwatts)
+{
+    return milliwatts >= charge::kDockClassMilliwatts;
+}
+
 uint32_t le32(const uint8_t *b)
 {
     return static_cast<uint32_t>(b[0]) | static_cast<uint32_t>(b[1]) << 8 | static_cast<uint32_t>(b[2]) << 16 |
@@ -247,6 +258,11 @@ void SwitchPD::publish()
     failedRequests = 0;
     state.contractMillivolts = static_cast<uint16_t>(choice.millivolts);
     state.inputLimitMilliamps = static_cast<uint16_t>(choice.inputLimit);
+    const uint32_t mw = static_cast<uint32_t>((static_cast<uint64_t>(choice.millivolts) * choice.inputLimit) / 1000u);
+    const bool wasDock = __atomic_exchange_n(&gDockContract, choice.dock, __ATOMIC_RELEASE);
+    const uint32_t wasMw = __atomic_exchange_n(&gContractMw, mw, __ATOMIC_RELEASE);
+    if (wasDock != choice.dock || dockPower(wasMw) != dockPower(mw))
+        switch_thermal_dock_changed();
     char volts[12];
     char amps[12];
     char pdos[192];
@@ -260,6 +276,25 @@ void SwitchPD::withdraw()
 {
     state.contractMillivolts = 0;
     state.inputLimitMilliamps = 0;
+    const bool wasDock = __atomic_exchange_n(&gDockContract, false, __ATOMIC_RELEASE);
+    const uint32_t wasMw = __atomic_exchange_n(&gContractMw, 0u, __ATOMIC_RELEASE);
+    if (wasDock || dockPower(wasMw))
+        switch_thermal_dock_changed();
+}
+
+extern "C" bool switch_pd_is_docked(void)
+{
+    return __atomic_load_n(&gDockContract, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t switch_pd_contract_mw(void)
+{
+    return __atomic_load_n(&gContractMw, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool switch_pd_dock_power(void)
+{
+    return dockPower(__atomic_load_n(&gContractMw, __ATOMIC_ACQUIRE));
 }
 
 // One line; the controller's own contract stays and nothing is published (the charger keeps its own detection).

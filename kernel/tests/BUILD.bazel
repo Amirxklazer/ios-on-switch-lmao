@@ -2441,7 +2441,6 @@ host_test(
     ],
     includes = ["."],
 )
-
 copy_file(
     name = "switch_pmap_hint",
     src = "//kernel/switch:include/switch/pmap_hint.h",
@@ -2469,6 +2468,30 @@ host_test(
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region.c",
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_ui_critical_tg",
+    src = "//kernel/switch:include/switch/ui_critical_tg.h",
+    out = "switch/ui_critical_tg.h",
+)
+
+host_test(
+    name = "switch_ui_critical_tg_test",
+    srcs = [
+        "switch/ui_critical_tg.h",
+        "switch_ui_critical_tg_test.cpp",
+    ],
+    data = [
+        "//drivers/SwitchPower:SwitchPerfGovernor.cpp",
+        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/thread_group.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/work_interval.c",
+        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/thread_group.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/work_interval.c",
     ],
     includes = ["."],
 )

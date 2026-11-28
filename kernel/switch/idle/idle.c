@@ -45,6 +45,7 @@ struct idle_core {
 static struct idle_core idle_cores[SWITCH_SMP_CORE_COUNT];
 static const struct switch_idle_platform *idle_platform;
 static bool idle_c7;
+static bool idle_c7_paused;
 static uint64_t idle_frame_at;
 static void (*idle_frames_started)(void);
 static thread_call_t idle_report_call;
@@ -133,8 +134,10 @@ void switch_idle_wfi(struct cpu_data *cdp)
         c7 = os_atomic_load(&idle_c7, acquire);
         core->c7_seen = c7;
     }
-    core->state = c7 ? switch_idle_choose(core->predicted, now, deadline, os_atomic_load(&idle_frame_at, relaxed))
-                     : SWITCH_IDLE_WFI;
+    const bool c7_allowed = c7 && !os_atomic_load(&idle_c7_paused, acquire);
+    core->state = c7_allowed
+                      ? switch_idle_choose(core->predicted, now, deadline, os_atomic_load(&idle_frame_at, relaxed))
+                      : SWITCH_IDLE_WFI;
     if (core->state == SWITCH_IDLE_C7) {
         core->wake_at = switch_idle_c7_wake_at(deadline, core->lead);
 #if DEVELOPMENT || DEBUG
@@ -198,6 +201,11 @@ void switch_idle_start(const struct switch_idle_platform *platform)
         idle_cores[cpu].lead = switch_idle_c7_lead(0, 0);
     }
     os_atomic_store(&idle_c7, true, release);
+}
+
+void switch_idle_set_c7_paused(bool paused)
+{
+    os_atomic_store(&idle_c7_paused, paused, release);
 }
 
 void switch_idle_note_frame(void)

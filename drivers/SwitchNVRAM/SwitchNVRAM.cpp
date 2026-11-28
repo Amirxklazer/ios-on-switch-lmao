@@ -105,14 +105,15 @@ class SwitchNVRAM : public IONVRAMController {
     bool bankComplete = true;   // false between eraseBank() and sync()
     bool dirty = false;         // live bank is newer than the file
     bool armed = false;         // writeCall is pending
+    bool flushing = false;      // synchronous flush in progress: sync() must not re-arm writeCall
     bool mounted = false;       // Data is mounted: writes can start
     bool stopped = false;       // shutting down: syncs stay in RAM
     bool writeFailed = false;   // a failed write is logged once until one succeeds (writeLock)
 
     bool loadChosenImage();
     void armLocked();
-    int writeOut();
-    int writeSlot(unsigned index);
+    int writeOut(bool durable, bool allowStopped);
+    int writeSlot(unsigned index, bool durable);
     static void writeTimer(thread_call_param_t self, thread_call_param_t);
     static void restoreThread(void *parameter, wait_result_t);
     static IOReturn powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
@@ -194,7 +195,7 @@ void SwitchNVRAM::free()
         writeLock = nullptr;
     }
     if (banks) {
-        IODeleteData(banks, uint8_t, bankSize * bankCount);
+        IODeleteData(banks, uint8_t, bankSize *bankCount);
         banks = nullptr;
     }
     if (slot) {
@@ -258,7 +259,7 @@ void SwitchNVRAM::sync()
 
 void SwitchNVRAM::armLocked()
 {
-    if (!mounted || stopped || armed)
+    if (!mounted || stopped || flushing || armed)
         return;
     armed = true;
     uint64_t deadline = 0;
@@ -272,17 +273,17 @@ void SwitchNVRAM::writeTimer(thread_call_param_t self, thread_call_param_t)
     IOLockLock(controller->lock);
     controller->armed = false;
     IOLockUnlock(controller->lock);
-    (void)controller->writeOut();
+    (void)controller->writeOut(false, false);
 }
 
 // Writes the live bank to the alternating slot, then fsyncs. A failure leaves dirty set for the next sync or flush.
-int SwitchNVRAM::writeOut()
+int SwitchNVRAM::writeOut(bool durable, bool allowStopped)
 {
     IOLockLock(writeLock);
     IOLockLock(lock);
-    while (dirty && mounted && !bankComplete)
+    while (dirty && mounted && (allowStopped || !stopped) && !bankComplete)
         IOLockSleep(lock, &bankComplete, THREAD_UNINT);
-    const bool write = dirty && mounted;
+    const bool write = dirty && mounted && (allowStopped || !stopped);
     if (write) {
         memcpy(slot + SWITCH_NVRAM_STORE_HEADER, banks + static_cast<size_t>(current) * bankSize, bankSize);
         dirty = false;
@@ -294,7 +295,7 @@ int SwitchNVRAM::writeOut()
         const PayloadDigest digest = digestPayload(image, bankSize);
         if (!hasSaved || !(digest == savedDigest)) {
             switch_nvram_store_fill(slot, image, bankSize, sequence + 1);
-            error = writeSlot(currentSlot ^ 1);
+            error = writeSlot(currentSlot ^ 1, durable);
             if (!error) {
                 sequence++;
                 currentSlot ^= 1;
@@ -315,7 +316,7 @@ int SwitchNVRAM::writeOut()
     return error;
 }
 
-int SwitchNVRAM::writeSlot(unsigned index)
+int SwitchNVRAM::writeSlot(unsigned index, bool durable)
 {
     vfs_context_t ctx = vfs_context_kernel();
     vnode_t vp = NULLVP;
@@ -330,6 +331,8 @@ int SwitchNVRAM::writeSlot(unsigned index)
         error = EIO;
     if (!error)
         error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+    if (!error && durable)
+        error = VNOP_IOCTL(vp, F_FULLFSYNC, nullptr, 0, ctx);
     const int closeError = vnode_close(vp, FWRITE, ctx);
     return error ? error : closeError;
 }
@@ -455,7 +458,10 @@ int SwitchNVRAM::flush(bool final)
 {
     IOLockLock(lock);
     const bool ready = mounted && !stopped;
-    stopped = stopped || final;
+    if (ready) {
+        flushing = true;
+        stopped = stopped || final;
+    }
     IOLockUnlock(lock);
     if (!ready)
         return 0;
@@ -465,7 +471,11 @@ int SwitchNVRAM::flush(bool final)
         IOLockUnlock(lock);
     }
     nvram->sync();
-    return writeOut();
+    const int err = writeOut(true, final);
+    IOLockLock(lock);
+    flushing = false;
+    IOLockUnlock(lock);
+    return err;
 }
 
 IOReturn SwitchNVRAM::powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)

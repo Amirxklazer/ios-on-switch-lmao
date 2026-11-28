@@ -17,6 +17,7 @@
 #include "../../kits/SwitchDMA/SwitchHwPage.h"
 #include "../../kits/SwitchDT/SwitchDTProperty.h"
 #include "../../kits/SwitchMMIO/SwitchMMIO.h"
+#include "../../diagnostics/switch/SwitchPanicSave.h"
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "ArmCpuIdle.h"
@@ -43,8 +44,10 @@ extern "C" kern_return_t thread_terminate(thread_t);
 extern "C" int switch_smp_publish_cpu_state(void);
 // System sleep (drivers/SwitchSuspend): the scheduler's processor exit, XNU's sleep path, the platform quiesce/active
 // actions.
+#if !XNU_12377_121_6
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 extern "C" kern_return_t processor_exit(processor_t);
+#endif
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 extern "C" void ml_arm_sleep(void);
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
@@ -1288,10 +1291,13 @@ void ArmCpu::haltCPU()
         switch_sleep_trail(SWITCH_STEP_HALT_BOOT_CPU);
         switch_power_trail_watch(kSleepWatchSeconds, "SC7 entry");
     }
+#if !XNU_12377_121_6
+    // xnu-12377 IOCPUSleepKernel calls processor_sleep() directly after haltCPU() and stubs processor_exit() to fail.
     const kern_return_t result = processor_exit(machProcessor);
     if (result != KERN_SUCCESS) {
         panic("ArmCpu: processor_exit for CPU%u failed (%d)", logicalId, result);
     }
+#endif
 }
 
 // initCPU(false): the core is back from system sleep. The boot CPU comes through ATF's SYSTEM_SUSPEND return and
@@ -1360,6 +1366,7 @@ static void psciSleep(boolean_t)
     __asm__ volatile("mrs %0, isr_el1" : "=r"(pending));
     switch_power_trail("isr_el1 %#llx", pending);
 #endif
+    switch_panic_save_watchdog(0);
     switch_power_trail_mark_now(SWITCH_STEP_SYSTEM_SUSPEND);
     const int64_t rc = psciCall(false, 0xc400000e, gSleepEntryPA, gSleepRecordPA, 0);
     panic("ArmCpu: PSCI SYSTEM_SUSPEND returned %lld", rc);
@@ -1367,12 +1374,11 @@ static void psciSleep(boolean_t)
 
 #if DEVELOPMENT || DEBUG
 // The boot CPU back from SC7, the first C the kernel runs there (arm_init_cpu): interrupts off, the timebase not yet
-// rebased.
+// rebased. I2C5 pads remain locked in PMC DPD until SwitchSuspend::activate(), so only the RAM trail and watchdog run
+// here (arm_watchdog restores TIMERUS_USEC_CFG first).
 static void sc7Exit()
 {
-    // The mark first: I2C5's raw write re-clocks its controller, while the timer block's state after the warm boot is
-    // unknown, and a stall in the watchdog's write must not leave the mark at SYSTEM_SUSPEND.
-    switch_power_trail_mark_now(SWITCH_STEP_RESUME);
+    switch_sleep_trail(SWITCH_STEP_RESUME);
     switch_power_trail_watch(kSleepWatchSeconds, "SC7 exit");
 }
 #endif
@@ -1562,7 +1568,7 @@ kern_return_t ArmCpu::startCPU(vm_offset_t, vm_offset_t)
         record->cntfrq = frequency;
         record->cntvoff = 0;
         record->reset_pa = reset;
-        if (!cleanKernelSegments() || switch_smp_publish_cpu_state()) {
+        if ((!resume && !cleanKernelSegments()) || switch_smp_publish_cpu_state()) {
             armcpu_smp_psci_rc[logicalId] = -1004;
             return KERN_FAILURE;
         }

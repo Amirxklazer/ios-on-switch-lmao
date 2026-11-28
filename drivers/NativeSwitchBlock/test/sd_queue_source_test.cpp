@@ -183,6 +183,9 @@ TEST(SdQueueSource, SharedPartitionOwnership)
     const auto sleep = body("void NativeSwitchBlock::suspend()");
     EXPECT_LT(Index(sleep, "syncLocked(&rootWindow, false)"), Index(sleep, "powerOffCard();"));
     EXPECT_LT(Index(sleep, "syncLocked(&filesWindow, false)"), Index(sleep, "powerOffCard();"));
+    const auto halt = body("void NativeSwitchBlock::shutdown()");
+    EXPECT_LT(Index(halt, "syncLocked(&rootWindow, false)"), Index(halt, "powerOffNotify();"));
+    EXPECT_LT(Index(halt, "syncLocked(&filesWindow, false)"), Index(halt, "powerOffNotify();"));
     EXPECT_LT(Index(body("void NativeSwitchBlock::resume()"), "verifyFilesCard();"),
               Index(body("void NativeSwitchBlock::resume()"), "suspended = false;"));
 }

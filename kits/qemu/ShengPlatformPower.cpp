@@ -114,6 +114,7 @@ IOReturn ShengPlatformPower::setProperties(OSObject *properties)
 {
     static uint32_t fraction[SWITCH_CLTM_CONTRIBUTORS] = {0x10000u, 0x10000u, 0x10000u, 0x10000u};
     static uint32_t ceiling = 0x10000u;
+    static bool lpmActive;
     const OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
     if (!dict)
         return kIOReturnBadArgument;
@@ -132,6 +133,9 @@ IOReturn ShengPlatformPower::setProperties(OSObject *properties)
     uint32_t now[SWITCH_CLTM_CONTRIBUTORS];
     for (unsigned i = 0; i < SWITCH_CLTM_CONTRIBUTORS; ++i)
         now[i] = __atomic_load_n(&fraction[i], __ATOMIC_RELAXED);
+    const bool nextLpm = now[3] < 0x10000u;
+    if (__atomic_exchange_n(&lpmActive, nextLpm, __ATOMIC_RELAXED) != nextLpm)
+        switch_perf_set_low_power_mode(nextLpm);
     const uint32_t next = switch_cltm_ceiling(now);
     if (__atomic_exchange_n(&ceiling, next, __ATOMIC_RELAXED) != next) {
         const unsigned khz = switch_perf_cltm_ceiling(next);

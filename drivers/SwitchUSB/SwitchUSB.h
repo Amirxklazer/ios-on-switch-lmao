@@ -61,6 +61,7 @@ int switch_usb_start(void);
 // powered with its firmware again before IOKit raises AppleUSBXHCI (switchxhci_sleep). No-ops without USB.
 void switch_usb_suspend(void);
 void switch_usb_resume(void);
+void switch_usb_shutdown(void);
 // After switch_usb_suspend: a USB device on the host port can wake this sleep (PMC wake event 39, its key press).
 bool switch_usb_remote_wake(void);
 
@@ -99,6 +100,8 @@ bool switchxhci_is_off();
 void switch_usb_reconsider();
 // switch_usb_suspend/resume's host half: the Tegra side down for SC7, and powered with its firmware again after it.
 void switchxhci_sleep(bool entering);
+// switch_usb_shutdown's host half: switchxhci_sleep(true) without the remote wake's sleepwalk.
+void switchxhci_halt();
 bool switchxhci_remote_wake_armed();  // a device on the port can wake this SC7 (PMC wake event 39)
 #if DEVELOPMENT || DEBUG
 // The role line's xHCI part: USBCMD, USBSTS, every PORTSC (once powered) and the pad controller.

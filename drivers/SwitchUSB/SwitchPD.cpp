@@ -225,9 +225,9 @@ void SwitchPD::notifyAlt(uint16_t alertBits)
     const bool contractOurs = nego == Nego::Settling || nego == Nego::Done;
     const uint16_t status1 = state.status1;
     const bool isSource = phase == SWITCH_PD_SOURCE;
-    const bool altSession = explicitContract && state.plugged &&
-                            ((phase == SWITCH_PD_SINK && (status1 & SWITCH_PD_STATUS1_SRC_MODE) == 0u) ||
-                             (isSource && state.dataHost));
+    const bool altSession =
+        explicitContract && state.plugged &&
+        ((phase == SWITCH_PD_SINK && (status1 & SWITCH_PD_STATUS1_SRC_MODE) == 0u) || (isSource && state.dataHost));
     switch_pd_alt_alert(this, loop, atRest, alertBits, status1, altSession, contractOurs && choice.dock, isSource);
     if (phase == SWITCH_PD_SOURCE && switch_pd_alt_partner_is_usb_host()) {
         switch_pd_alt_leave();
@@ -248,7 +248,7 @@ bool SwitchPD::handleFault(uint16_t alertBits, uint16_t status1)
         if (phase != SWITCH_PD_HELD)
             enter(SWITCH_PD_HELD, "internal fault: isolating the source supplies");
         if (switch_pd_reset_on_fault(alertBits, status1) && write16(COMMAND, SYS_RESET_CMD) == 0) {
-            resetPending = true;
+            __atomic_store_n(&resetPending, true, __ATOMIC_RELEASE);
             alert->disable();
             window->setTimeoutMS(kFaultResetMS + kAfterResetMS);
         }
@@ -267,7 +267,7 @@ bool SwitchPD::systemReset(uint32_t settleMS, const char *why)
     IOLog("SwitchPD: BM92T36 SYS_RESET%s: %s (status1 %#x)\n", err ? " failed" : "", why, state.status1);
     if (err)
         return false;
-    resetPending = true;
+    __atomic_store_n(&resetPending, true, __ATOMIC_RELEASE);
     alert->disable();
     window->setTimeoutMS(settleMS);
     return true;
@@ -542,7 +542,7 @@ void SwitchPD::windowFired(OSObject *owner, IOTimerEventSource *)
     uint16_t status1 = 0;
     uint16_t status2 = 0;
     if (self->resetPending) {
-        self->resetPending = false;
+        __atomic_store_n(&self->resetPending, false, __ATOMIC_RELEASE);
         const bool announceSwaps = self->startResetPending;
         self->startResetPending = false;
         uint16_t bits = 0;
@@ -644,7 +644,7 @@ void SwitchPD::stopEvents()
     char pin[256];
     tegra_gpio_describe(TEGRA_GPIO_PD_ALERT, pin, sizeof(pin));
     alert->disable();
-    stuck = true;
+    __atomic_store_n(&stuck, true, __ATOMIC_RELEASE);
     allowSource = false;
     window->cancelTimeout();
     cancelRailRamp();
@@ -672,7 +672,7 @@ IOReturn SwitchPD::addListener(Listener listener)
 
 void SwitchPD::setAllowSource(bool allow)
 {
-    if (allow == allowSource || stuck)
+    if (allow == allowSource || stuck || leaving)
         return;
     allowSource = allow;
     if (resetPending)
@@ -700,6 +700,7 @@ void SwitchPD::setAllowSource(bool allow)
 void SwitchPD::systemSleep(bool entering)
 {
     if (entering) {
+        switch_pd_alt_sleep();
         asleepSinkOnly = phase == SWITCH_PD_EMPTY || phase == SWITCH_PD_CLASSIFY || phase == SWITCH_PD_WAIT_SOURCE;
         if (phase == SWITCH_PD_CLASSIFY || phase == SWITCH_PD_WAIT_SOURCE) {
             window->cancelTimeout();
@@ -710,21 +711,22 @@ void SwitchPD::systemSleep(bool entering)
             setSwitches(false);
             (void)setRails(false, false);
         }
-    } else if (asleepSinkOnly) {
+        return;
+    }
+    if (asleepSinkOnly) {
         asleepSinkOnly = false;
         setSwitches(switch_pd_switches_on(phase, allowSource));
     }
-    if (!entering && explicitContract) {
-        uint16_t bits = 0;
-        uint16_t status1 = 0;
-        uint16_t status2 = 0;
-        if (read16(ALERT_STATUS, bits) || !readStatus(status1, status2))
-            return;
-        if (bits || status1 != state.status1 || status2 != state.status2)
-            handle(bits, status1, status2);
-        if (explicitContract)
-            switch_pd_alt_resume();
-    }
+    const bool alertLow = tegra_gpio_read(TEGRA_GPIO_PD_ALERT) != 1;
+    if (!switch_pd_resume_reads_alert(alertLow, explicitContract, stuck, resetPending))
+        return;
+    uint16_t bits = 0;
+    uint16_t status1 = 0;
+    uint16_t status2 = 0;
+    if (read16(ALERT_STATUS, bits) || !readStatus(status1, status2))
+        return;
+    if (bits || status1 != state.status1 || status2 != state.status2)
+        handle(bits, status1, status2);
 }
 
 #if DEVELOPMENT || DEBUG
@@ -800,6 +802,11 @@ IOReturn listenerAction(OSObject *owner, void *function, void *context, void *, 
 }
 }  // namespace
 
+SwitchPD *switchpd::running()
+{
+    return __atomic_load_n(&gPDStage, __ATOMIC_ACQUIRE) == 2 ? gPD : nullptr;
+}
+
 extern "C" int switch_pd_add_listener(void (*listener)(void *, const SwitchPDState *), void *context)
 {
     SwitchPD *pd = startPD();
@@ -823,19 +830,6 @@ extern "C" int switch_pd_allow_source(bool allow)
         },
         pd, allow ? pd : nullptr);
     return 0;
-}
-
-extern "C" void switch_pd_sleep(bool entering)
-{
-    SwitchPD *pd = __atomic_load_n(&gPDStage, __ATOMIC_ACQUIRE) == 2 ? gPD : nullptr;
-    if (!pd)
-        return;
-    pd->getWorkLoop()->runAction(
-        [](OSObject *owner, void *down, void *, void *, void *) -> IOReturn {
-            static_cast<SwitchPD *>(owner)->systemSleep(down != nullptr);
-            return kIOReturnSuccess;
-        },
-        pd, entering ? pd : nullptr);
 }
 
 #if DEVELOPMENT || DEBUG

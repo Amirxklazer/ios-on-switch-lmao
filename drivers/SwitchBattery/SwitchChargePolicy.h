@@ -553,6 +553,10 @@ constexpr PdChoice choosePdo(const uint32_t *pdos, unsigned count)
     return choice;
 }
 
+// The least a Nintendo dock's contract is published at (choosePdo: 15 V and its 2.6 A, less the dock's USB reserve, at the
+// 15 V cap): a contract at or above it can feed a docked console (SwitchPD switch_pd_dock_power).
+constexpr unsigned kDockClassMilliwatts = 15000u * pdInputLimit(15000, 2600, true) / 1000u;
+
 // The request for a choice (USB PD R3.0 Table 6-21, fixed RDO): object position, operating current = the input limit,
 // maximum operating current = the PDO's current (bm92t_send_rdo: rdo.max_amp = pdo.amp; the BQ24193 draws what its own
 // detection allowed until the input limit is written after the contract, so the source budgets the PDO's current),

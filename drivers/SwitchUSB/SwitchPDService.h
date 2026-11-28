@@ -133,8 +133,16 @@ class SwitchPD : public IOService {
     bool railRampPending = false, railRampVconn = false, railRampSwitches = false;
     bool reportedReadFailure = false, reportedSwitchFailure = false;
     bool asleepSinkOnly = false;  // SC7 holds an empty or canceled startup sink-only until resume
+    bool baselineValid = false, baselineReset = false;
+    uint16_t baselineStatus1 = 0, baselineDp = 0;
     bool resetPending = false, startResetPending = false, explicitContract = false;
-    enum class PrSwap : uint8_t { None, WaitingReady, Sent, RetryWait, Done };
+    enum class PrSwap : uint8_t {
+        None,
+        WaitingReady,
+        Sent,
+        RetryWait,
+        Done
+    };
     PrSwap prSwap = PrSwap::None;
     bool prSwapRetried = false;
     unsigned alertCount = 0;
@@ -199,5 +207,27 @@ public:
     IOReturn addListener(switchpd::Listener listener);
     void setAllowSource(bool allow);
     void systemSleep(bool entering);
+
+    // Only for a wake that lit the panel (SwitchSleepDevices.cpp): the pair restarts the dock's DisplayPort signal.
+    void dockWake() const
+    {
+        if (!leaving && explicitContract)
+            switch_pd_alt_resume();
+    }
+
+    // Any thread: `stuck` changes only on the work loop.
+    bool alertWakeArmable() const
+    {
+        return switch_pd_alert_wake(__atomic_load_n(&stuck, __ATOMIC_ACQUIRE));
+    }
+
+    void wakeBaseline();
+    const char *wakeReason() const;
+
+    void shutdown();
     void describe(char *buffer, size_t size);
 };
+
+namespace switchpd {
+LIBKERN_RETURNS_NOT_RETAINED SwitchPD *running();  // the started SwitchPD (kept for the boot), or nullptr
+}  // namespace switchpd

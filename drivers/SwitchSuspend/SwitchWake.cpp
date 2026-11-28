@@ -16,6 +16,7 @@
 #include <sys/fcntl.h>
 #include <sys/mount.h>
 #include <sys/vnode.h>
+#include "SwitchSuspend.h"
 #include "SwitchWake.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
 
@@ -53,6 +54,7 @@ switch_power_ring gRing;                                     // gLock
 uint64_t gLastShot;                                          // gLock
 char gShotWhy[96];                                           // gLock
 bool gCopiedPrevious, gWriteFailed;                          // gWriteLock
+volatile bool gJournalStopped;                               // atomic + gWriteLock
 char gRender[SWITCH_POWER_LINES * SWITCH_POWER_LINE + 256];  // gWriteLock
 #endif
 switch_bt_buttons gButtons;  // SwitchBluetooth's receive path only (its ACL packets and link events)
@@ -168,13 +170,17 @@ void copyPrevious()
         (void)writeFile(kPrevious, gRender, sizeof(gRender) - static_cast<size_t>(resid), 0644, -1);
 }
 
-void writeJournal(bool durable)
+void writeJournal(bool durable, bool stopAfter = false)
 {
     IOLock *lock = once(&gLock);
     IOLock *writeLock = once(&gWriteLock);
     if (!lock || !writeLock)
         return;
     IOLockLock(writeLock);
+    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(writeLock);
+        return;
+    }
     if (!gCopiedPrevious) {
         gCopiedPrevious = true;
         copyPrevious();
@@ -193,6 +199,8 @@ void writeJournal(bool durable)
     if (error && !gWriteFailed)
         IOLog("SwitchPower: %s not written (%d)\n", kJournal, error);
     gWriteFailed = error != 0;
+    if (stopAfter)
+        __atomic_store_n(&gJournalStopped, true, __ATOMIC_RELEASE);
     IOLockUnlock(writeLock);
 }
 
@@ -203,6 +211,8 @@ void flushCall(thread_call_param_t, thread_call_param_t)
 
 void shotCall(thread_call_param_t, thread_call_param_t)
 {
+    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE))
+        return;
     IOLock *lock = once(&gLock);
     char why[sizeof(gShotWhy)] = "";
     if (lock) {
@@ -236,10 +246,19 @@ void shotCall(thread_call_param_t, thread_call_param_t)
     char stamp[24];
     char path[160];
     utcStamp(stamp, sizeof(stamp));
-    snprintf(path, sizeof(path), "/private/var/Switch/wake-%s.kcdata", stamp);
-    const int error = writeFile(path, buffer, bytes, 0644, -1);
-    snprintf(path, sizeof(path), "%s/Switch-wake-%s.kcdata", kCrashReporter, stamp);
-    const int copyError = error ? error : writeFile(path, buffer, bytes, 0644, 501);
+    IOLock *writeLock = once(&gWriteLock);
+    int error = EROFS;
+    int copyError = EROFS;
+    if (writeLock) {
+        IOLockLock(writeLock);
+        if (!__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE)) {
+            snprintf(path, sizeof(path), "/private/var/Switch/wake-%s.kcdata", stamp);
+            error = writeFile(path, buffer, bytes, 0644, -1);
+            snprintf(path, sizeof(path), "%s/Switch-wake-%s.kcdata", kCrashReporter, stamp);
+            copyError = error ? error : writeFile(path, buffer, bytes, 0644, 501);
+        }
+        IOLockUnlock(writeLock);
+    }
     IOFreeData(buffer, size);
     switch_power_journal("wake stackshot (%s): wake-%s.kcdata, %u bytes (written: %d, CrashReporter copy: %d)", why,
                          stamp, bytes, error, copyError);
@@ -270,12 +289,25 @@ extern "C" void switch_power_journal(const char *format, ...)
 
 extern "C" void switch_power_journal_flush(bool wait)
 {
+    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE))
+        return;
     if (wait) {
+        if (thread_call_t call = __atomic_load_n(&gFlushCall, __ATOMIC_ACQUIRE))
+            (void)thread_call_cancel(call);
         writeJournal(true);
         return;
     }
     if (thread_call_t call = onceCall(&gFlushCall, flushCall))
         thread_call_enter(call);
+}
+
+extern "C" void switch_power_journal_shutdown(void)
+{
+    if (thread_call_t call = __atomic_load_n(&gFlushCall, __ATOMIC_ACQUIRE))
+        (void)thread_call_cancel(call);
+    if (thread_call_t shot = __atomic_load_n(&gShotCall, __ATOMIC_ACQUIRE))
+        (void)thread_call_cancel(shot);
+    writeJournal(true, true);
 }
 #endif
 
@@ -340,6 +372,8 @@ extern "C" void switch_wake_bt_acl(const uint8_t *acl, size_t length)
         switch_power_journal("Bluetooth controller %#x reconnected after a Bluetooth wake: console Home", handle);
         click |= SWITCH_BT_HOME;
     }
+    if (reconnect)
+        switch_suspend_release_wake_hold();
     if ((step.pressed & SWITCH_BT_HOME) || reconnect)
         switch_wake_event(SWITCH_WAKE_BT_HOME);  // nothing when lit
     if (click)
@@ -378,6 +412,8 @@ extern "C" void switch_wake_bt_reset(void)
 #if DEVELOPMENT || DEBUG
 extern "C" void switch_wake_stackshot(const char *why)
 {
+    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE))
+        return;
     IOLock *lock = once(&gLock);
     thread_call_t call = onceCall(&gShotCall, shotCall);
     if (!lock || !call)

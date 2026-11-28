@@ -626,7 +626,7 @@ class NativeSwitchBlock : public IOService {
     thread_call_t filesRemoval = nullptr;
     uint64_t lastIoNs = 0, trimBootSectors = 0, trimSinceSave = 0, trimLastSaveNs = 0, trimCursorToSave = 0;
     static constexpr uint64_t kTrimSaveMinNs = 60ULL * 1000000000ULL;
-    bool trimCursorLoaded = false, trimCursorDirty = false, trimFailed = false;
+    bool trimCursorLoaded = false, trimCursorDirty = false, trimFailed = false, trimStopped = false, trimming = false;
     bool workerSleeping = false;
     uint32_t suspendWaiters = 0;
     unsigned chainsSinceUnmap = 0;        // under queueLock: chains picked while a discard waited
@@ -904,6 +904,7 @@ public:
     void free() override;
     void suspend();
     void resume();
+    void pagingOff();
     void shutdown();
     Stats stats = {};
 #if SWITCH_STATS_IO
@@ -1977,7 +1978,8 @@ void NativeSwitchBlock::scheduleTrimSaveLocked()
 // Under queueLock: there is something to erase and this boot may still erase it.
 bool NativeSwitchBlock::trimRunnable() const
 {
-    return (trim.pending != 0u) && !trimFailed && trimBootSectors < kTrimBootSectors && switch_perf_boot_done();
+    return (trim.pending != 0u) && !trimFailed && !trimStopped && !suspended && trimBootSectors < kTrimBootSectors &&
+           switch_perf_boot_done();
 }
 
 // Under queueLock: when the queue will have been quiet long enough for an erase.
@@ -2006,7 +2008,7 @@ void NativeSwitchBlock::trimStep()
         IOLockLock(queueLock);
         trim.cursor = found ? cursor : 0;
         trimCursorLoaded = true;
-        if (head || unmaps || syncs || suspended || switch_now_ns() < trimQuietUntil())
+        if (head || unmaps || syncs || suspended || trimStopped || switch_now_ns() < trimQuietUntil())
             return;  // I/O came while NVRAM was read
     }
     uint64_t lba = 0;
@@ -2015,6 +2017,7 @@ void NativeSwitchBlock::trimStep()
         return;
     const uint64_t sectors = static_cast<uint64_t>(aus) * trim.auSectors;
     working = true;
+    trimming = true;
     IOLockUnlock(queueLock);
     const uint64_t began = switch_now_ns();
     const int step = erase(lba, lba + sectors - 1, kSdEraseArgument,
@@ -2035,16 +2038,20 @@ void NativeSwitchBlock::trimStep()
     }
     const uint64_t nowSave = switch_now_ns();
     const bool save =
-        trimSinceSave >= kTrimCursorEveryAus || trimBootSectors >= kTrimBootSectors ||
-        (trim.pending == 0u && trimSinceSave > 0 && (!trimLastSaveNs || nowSave - trimLastSaveNs >= kTrimSaveMinNs));
+        !trimStopped && !suspended &&
+        (trimSinceSave >= kTrimCursorEveryAus || trimBootSectors >= kTrimBootSectors ||
+         (trim.pending == 0u && trimSinceSave > 0 && (!trimLastSaveNs || nowSave - trimLastSaveNs >= kTrimSaveMinNs)));
     if (save) {
         trimSinceSave = 0;
         trimLastSaveNs = nowSave;
         scheduleTrimSaveLocked();
     }
     working = false;
+    trimming = false;
     if (suspendWaiters)
         IOLockWakeup(queueLock, &working, false);
+    if (trimStopped)
+        IOLockWakeup(queueLock, &trimming, false);
 }
 
 // How the ADMA2 path may reach a page of managed RAM. kCacheable: write-back cacheable (VM_WIMG_DEFAULT 0x2), maintained
@@ -4606,6 +4613,8 @@ void NativeSwitchBlock::powerOnController()
 // suspended; the worker finishes the command it is on and waits. LBA 1 must read back as at boot after resume.
 void NativeSwitchBlock::suspend()
 {
+    if (trimCall)
+        (void)thread_call_cancel(trimCall);
     IOLockLock(queueLock);
     (void)syncLocked(&rootWindow, false);
     if (filesPresent())
@@ -4789,6 +4798,21 @@ void NativeSwitchBlock::free()
     IOService::free();
 }
 
+void NativeSwitchBlock::pagingOff()
+{
+    if (trimCall)
+        (void)thread_call_cancel(trimCall);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(3000, kMillisecondScale, &deadline);
+    IOLockLock(queueLock);
+    trimStopped = true;
+    while (trimming) {
+        if (IOLockSleepDeadline(queueLock, &trimming, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+            break;
+    }
+    IOLockUnlock(queueLock);
+}
+
 void NativeSwitchBlock::shutdown()
 {
     if (panic_active())
@@ -4797,7 +4821,17 @@ void NativeSwitchBlock::shutdown()
         IOLog("SwitchSD: power off notification skipped (preemption off)\n");
         return;
     }
+    pagingOff();
     IOLockLock(queueLock);
+    if (shutdownDone) {
+        IOLockUnlock(queueLock);
+        return;
+    }
+    if (!suspended) {
+        (void)syncLocked(&rootWindow, false);
+        if (filesPresent())
+            (void)syncLocked(&filesWindow, false);
+    }
     if (shutdownDone) {
         IOLockUnlock(queueLock);
         return;
@@ -4806,6 +4840,8 @@ void NativeSwitchBlock::shutdown()
     suspended = true;
     shutdownDone = true;
     IOLockWakeup(queueLock, &head, false);
+    IOLockWakeup(queueLock, &rootWrites, false);
+    IOLockWakeup(queueLock, &filesWrites, false);
     thread_wakeup(&workerEvent);
     ++suspendWaiters;
     while (working)
@@ -5176,6 +5212,18 @@ extern "C" void switch_block_resume(void)
 {
     if (gOwner)
         gOwner->resume();
+}
+
+extern "C" void switch_block_paging_off(void)
+{
+    if (gOwner)
+        gOwner->pagingOff();
+}
+
+extern "C" void switch_block_shutdown(void)
+{
+    if (gOwner)
+        gOwner->shutdown();
 }
 
 #if SWITCH_STATS_IO

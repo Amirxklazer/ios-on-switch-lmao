@@ -434,7 +434,7 @@ struct Display : OSObject {
                               kDcStateControl = 0x041, kDcWindowHeader = 0x042, kDcRegActControl = 0x043;
     static constexpr uint32_t kWinOptions = 0x700, kWinLineStride = 0x70a, kWinbufStartAddr = 0x800,
                               kWinbufHOffset = 0x806, kWinbufUnderflow = 0x80a, kWinbufSurfaceKind = 0x80b,
-                              kWinABase = 0xb80;
+                              kWinbufMemfetchControl = 0x82b, kWinbufMemfetchReset = 1u, kWinABase = 0xb80;
     static constexpr uint32_t kReadMuxActive = 1, kWriteMuxActive = 4, kWindowASelect = 1u << 4,
                               kWinAActHcntrSel = 1u << 2;
     static constexpr uint32_t kGeneralActReq = 1, kWinAActReq = 2, kGeneralUpdate = 1u << 8, kWinAUpdate = 1u << 9;
@@ -769,6 +769,9 @@ struct Display : OSObject {
     {}
 
     void noteLatchedUnderflow(uint32_t)
+    {}
+
+    void clearWindowUnderflow(unsigned)
     {}
 
     void applyUiMemoryPlan()

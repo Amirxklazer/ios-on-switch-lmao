@@ -37,6 +37,8 @@ int tegra_panel_set_brightness(unsigned level);
 // hekate's dimming wait: brightness 0, 100 ms, DCS SET_DISPLAY_OFF (0x28), 40 ms, ENTER_SLEEP_MODE (0x10), 120 ms. The
 // DC must still be scanning out (the commands ride its stream); stop it only afterwards. About 0.5 s.
 int tegra_panel_power_off(void);
+// Non-panicking shutdown variant: bounded lock wait and returns -1 if DC A frame ends stop or never arrive.
+int tegra_panel_shutdown_off(void);
 
 // Panel on after tegra_panel_power_off(), once the DC scans out again: one frame end (proves the DC restarted),
 // EXIT_SLEEP_MODE (0x11), 180 ms (L4T nvidia,dsi-init-cmd), brightness control 0x53, SET_DISPLAY_ON (0x29), 20 ms, then

@@ -316,8 +316,10 @@ int tegra_bpmp_sc7_suspend(char *line, unsigned long size)
 	emc_resume_hz = 0;
 	__atomic_store_n(&emc_frozen, 1, __ATOMIC_RELEASE);
 	err = mailbox_up(line, size);
-	if (err)
+	if (err) {
+		__atomic_store_n(&emc_frozen, 0, __ATOMIC_RELEASE);
 		return err;
+	}
 	err = clk_get_rate(&now);
 	if (!err && now > EMC_SUSPEND_HZ) {
 		err = clk_rate(CMD_CLK_ROUND_RATE, EMC_SUSPEND_HZ, &rounded);
@@ -327,6 +329,7 @@ int tegra_bpmp_sc7_suspend(char *line, unsigned long size)
 			emc_resume_hz = now;
 	}
 	if (err) {
+		__atomic_store_n(&emc_frozen, 0, __ATOMIC_RELEASE);
 		snprintf(line, size, "EMC not lowered to 204 MHz for SC7 (MRQ_CLK %d, at %lld MHz)",
 			 err, now / 1000000);
 		return err;
@@ -344,6 +347,8 @@ int tegra_bpmp_sc7_suspend(char *line, unsigned long size)
 			 : " (not all free: ATF will not see the firmware)");
 	if (!err && channels != TEGRA_BPMP_SIGN_OF_LIFE)
 		err = -EBUSY;
+	if (err)
+		__atomic_store_n(&emc_frozen, 0, __ATOMIC_RELEASE);
 	return err;
 }
 

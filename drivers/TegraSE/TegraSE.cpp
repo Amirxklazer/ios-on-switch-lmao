@@ -2054,6 +2054,7 @@ extern "C" int tegra_se_start(void)
 namespace {
 constexpr uint32_t kOwnerSleep = 0x534c50u;
 constexpr uint32_t kSleepWaitMs = 500;
+uint32_t gSavedSourceSe;
 }  // namespace
 
 extern "C" void tegra_se_suspend(void)
@@ -2066,6 +2067,8 @@ extern "C" void tegra_se_suspend(void)
     if (gQueueWaiters)
         IOLockWakeup(q, &gQueueEvent, false);
     IOLockUnlock(q);
+    if (clockOn())
+        gSavedSourceSe = switch_car_read(kCarSourceSe);
     for (unsigned i = 0; i < kEngines; ++i) {
         Engine &e = gEngines[i];
         if (!e.up)
@@ -2083,6 +2086,8 @@ extern "C" void tegra_se_suspend(void)
                 IOLockSleepDeadline(q, &gQueueEvent, deadline, THREAD_UNINT);
             --gQueueWaiters;
         }
+        if (e.busy)
+            IOLog("TegraSE: %s still busy at sleep after %u ms\n", e.name, kSleepWaitMs);
         e.busy = true;
         IOLockUnlock(q);
         e.nub->disableInterrupt(0);
@@ -2094,6 +2099,12 @@ extern "C" void tegra_se_resume(void)
     IOLock *const q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE);
     if (!q)
         return;
+    // SC7 resets CAR clocks; restore SE's clock and divider explicitly before touching engine registers.
+    switch_car_clock_enable(kClockSe);
+    switch_car_reset_deassert(kClockSe);
+    if (gSavedSourceSe)
+        switch_car_write(kCarSourceSe, gSavedSourceSe);
+    IODelay(2);
     for (unsigned i = 0; i < kEngines; ++i) {
         Engine &e = gEngines[i];
         if (!e.up)
@@ -2103,6 +2114,7 @@ extern "C" void tegra_se_resume(void)
         IOLockUnlock(q);
         if (!ownedBySleep)
             continue;
+        bzero(e.slots, sizeof e.slots);  // SC7 loses keyslot SRAM; force keys to reload
         if (clockOn()) {
             wr(e, INT_STATUS, rd(e, INT_STATUS));
             wr(e, INT_ENABLE, kIntDone | kIntError);

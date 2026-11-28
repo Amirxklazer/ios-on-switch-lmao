@@ -44,6 +44,9 @@ extern "C" void switch_sensors_note(void)
     ++gSensorNotes;
 }  // SwitchSensors (SwitchPower.h)
 
+extern "C" void switch_thermal_dock_changed(void)
+{}
+
 static std::vector<unsigned> gWakeEvents;
 
 // AppleKeyStore's per-console digest (AKSDeviceKey.cpp): a fixed one, so the serial is checked against a known value.
@@ -668,6 +671,15 @@ extern "C" void tegra_gpio_describe(unsigned gpio, char *buffer, size_t size)
 extern "C" int tegra_gpio_config(unsigned gpio)  // SwitchPD's report: an output at its last value
 {
     return 1 | 2 | (gOutputs[gpio] ? 4 : 0);
+}
+
+extern "C" int tegra_gpio_read(unsigned gpio)
+{
+    if (gpio == TEGRA_GPIO_PK4)
+        return gPd.alert ? 0 : 1;
+    if (gpio == TEGRA_GPIO_PY0)
+        return gGauge.line ? 1 : 0;
+    return 1;
 }
 
 extern "C" int tegra_gpio_output(unsigned gpio, int value)

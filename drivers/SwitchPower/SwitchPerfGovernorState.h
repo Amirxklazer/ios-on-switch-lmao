@@ -60,6 +60,9 @@ extern IOLock *gThreadLock;
 alignas(64) extern uint32_t gLimits;  // lo | hi << 8
 extern uint64_t gBootUntil;           // the boot window's end, 0 once it closed
 extern bool gBootDone;                // read from any context; written under gThreadLock
+extern bool gLowPowerMode;
+extern bool gLowLatencyAudio;
+extern bool gGameModeActive;
 
 alignas(64) extern uint32_t gApplied;
 extern uint32_t gAppliedKhz;

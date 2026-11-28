@@ -12,6 +12,7 @@
 #ifndef SWITCH_IDLE_H
 #define SWITCH_IDLE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -33,6 +34,7 @@ struct switch_idle_platform {
 /* ArmCpu, once every core runs and the platform is verified: each core uses C7 from its next idle on. Thread context,
  * once. `platform` must stay valid for the life of the system. */
 void switch_idle_start(const struct switch_idle_platform *platform);
+void switch_idle_set_c7_paused(bool paused);
 
 /* ArmGIC, primary interrupt context, any core: a frame line (display, GPU fences, host1x) fired. */
 void switch_idle_note_frame(void);

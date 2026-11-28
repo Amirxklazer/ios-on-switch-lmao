@@ -73,6 +73,7 @@ IOReturn SwitchAudio::sleepGated(OSObject *owner, void *entering, void *, void *
     auto *self = static_cast<SwitchAudio *>(owner);
     const HwTransitionGuard guard(self);
     if (entering) {
+        self->asleep = true;
         if (self->control->state || self->ahubDraining) {
             self->ahubDraining = false;
             self->tegraStop();
@@ -80,6 +81,7 @@ IOReturn SwitchAudio::sleepGated(OSObject *owner, void *entering, void *, void *
         self->timer->cancelTimeout();
         return kIOReturnSuccess;
     }
+    self->asleep = false;
     if (self->hardwareLost)
         return kIOReturnSuccess;
     if ((self->control->state || !self->codecOff) && !self->acquireApe()) {
@@ -88,6 +90,7 @@ IOReturn SwitchAudio::sleepGated(OSObject *owner, void *entering, void *, void *
         self->hardwareLost = true;
         return kIOReturnSuccess;
     }
+    self->control->anchor_host = mach_absolute_time();
     if (self->control->state)
         self->tegraStart();
     if (self->control->state & SwitchAudioInputRunning)
@@ -103,6 +106,10 @@ IOReturn SwitchAudio::shutdownGated(OSObject *owner, void *, void *, void *, voi
         self->ahubDraining = false;
         self->tegraStop();
     }
+    if (self->timer)
+        self->timer->cancelTimeout();
+    if (self->cascade)
+        self->cascade->disable();
     self->hardwareLost = true;
     return kIOReturnSuccess;
 }

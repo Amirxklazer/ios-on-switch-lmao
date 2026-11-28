@@ -96,6 +96,16 @@ int pd_hard_reset(uint16_t alert, uint16_t status1)
     return switch_pd_hard_reset(alert, status1) ? 1 : 0;
 }
 
+int pd_alert_wake(int stuck)
+{
+    return switch_pd_alert_wake(stuck != 0) ? 1 : 0;
+}
+
+int pd_resume_reads_alert(int alert_low, int explicit_contract, int stuck, int reset_pending)
+{
+    return switch_pd_resume_reads_alert(alert_low != 0, explicit_contract != 0, stuck != 0, reset_pending != 0) ? 1 : 0;
+}
+
 // --- XusbPorts.h ---
 static uint32_t fake_space[0x2000 / 4];
 

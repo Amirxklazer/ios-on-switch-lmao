@@ -51,6 +51,8 @@ void startRotation(int target = kNoBuffer)
     dc[kWinbufHOffset] = hOffset;
     dc[kWinOptions] = pitchOptions | kBlockScan;
     dc[kWinbufStartAddr] = surfaceAddress(target);
+    // Hekate leaves MEMFETCH_RESET clear; reset the fetch FIFO when moving window A off pitch scan (TRM 24.11.27).
+    dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;
     // From here a panic must put the pitch window back (see restorePitchOnPanic); disarmed it only stops this driver's flips.
     chainPanicHook();
     gPanicRestore.armed = true;
@@ -121,6 +123,7 @@ void checkRotation()
         rotationLatched = true;
         underflowRun = 0;
         dc[kDcIntStatus] = kWinAUnderflowInt;
+        clearWindowUnderflow(0);
         stopConsoleTape();  // window A has left it
         applyUiMemoryPlan();
         if (!rotationAnnounced) {

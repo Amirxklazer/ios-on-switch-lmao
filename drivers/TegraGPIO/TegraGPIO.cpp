@@ -82,6 +82,7 @@ constexpr PinMux kPinMux[] = {
     {TEGRA_GPIO_PZ0, 0x27c, PULL_NONE},  // pz0, 1061-1066
     {TEGRA_GPIO_PZ1, 0x280, PULL_UP},    // pz1: SDMMC1 card detect (0 = inserted, 1 = removed)
     {TEGRA_GPIO_PK4, 0x264, PULL_UP},    // pk4, 1079-1084
+    {TEGRA_GPIO(S, 7), 0x1ec, PULL_UP},  // cam1_pwdn_ps7 (fan tachometer)
 };
 
 // Output pins, whole register: function, pull, driven (not tristate), input disabled.

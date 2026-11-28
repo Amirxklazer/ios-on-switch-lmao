@@ -211,14 +211,19 @@ uint64_t frameDeadline()
 // Under the lock, the display running. Hands the filter `count` packet words (none: the command is the next frame end)
 // and sleeps until it has played them. Each frame end the filter takes wakes this thread (thread_wakeup is safe in
 // primary interrupt context; the wait is asserted before the state is checked, so none is missed).
-void play(const uint32_t *words, unsigned count, const char *what)
+bool play(const uint32_t *words, unsigned count, const char *what, bool panicOnLoss = true)
 {
     if (!__atomic_load_n(&gFrameEndsDriven, __ATOMIC_ACQUIRE)) {
+        if (!panicOnLoss)
+            return false;
         panic("TegraPanel: %s: the display reports no DC A frame ends (it does not call tegra_panel_frame_end_filter)",
               what);
     }
     native_legacy_frame_end_hold();
     if (!native_legacy_frame_end_held()) {
+        native_legacy_frame_end_release();
+        if (!panicOnLoss)
+            return false;
         panic("TegraPanel: %s: DC A FRAME_END is not enabled and unmasked (INT_ENABLE %#x MASK %#x)", what,
               static_cast<uint32_t>(gDc[DC_CMD_INT_ENABLE]), static_cast<uint32_t>(gDc[DC_CMD_INT_MASK]));
     }
@@ -244,13 +249,20 @@ void play(const uint32_t *words, unsigned count, const char *what)
             seen = frames();
             deadline = frameDeadline();
         } else if (result == THREAD_TIMED_OUT) {
+            if (!panicOnLoss) {
+                __atomic_store_n(&gCommand.step, kIdle, __ATOMIC_RELEASE);
+                (void)timer_call_cancel(&gStepTimer);
+                native_legacy_frame_end_release();
+                IOLog("TegraPanel: %s: shutdown frame end timed out at step %u\n", what, static_cast<unsigned>(step()));
+                return false;
+            }
             lostFrameEnd(what);
         }
     }
     __atomic_store_n(&gCommand.step, kIdle, __ATOMIC_RELAXED);
     native_legacy_frame_end_release();
     if (!count)
-        return;
+        return true;
     static bool lateReset;
     static bool lineBuffer;
     if (!(gCommand.timing & kDbgVBlank) && !lateReset) {
@@ -263,21 +275,21 @@ void play(const uint32_t *words, unsigned count, const char *what)
         IOLog("TegraPanel: %s: DSI line buffer over/underflow (DSI_STATUS %#x before, %#x after)\n", what, before,
               gCommand.status);
     }
+    return true;
 }
 
 // hekate display_dsi_vblank_write() for an already encoded packet.
-int sendPacket(const uint32_t *words, unsigned count, const char *what)
+int sendPacket(const uint32_t *words, unsigned count, const char *what, bool panicOnLoss = true)
 {
     if (!displayRunning())
         return -1;
-    play(words, count, what);
-    return 0;
+    return play(words, count, what, panicOnLoss) ? 0 : -1;
 }
 
-int sendCommand(uint32_t command, const char *what)
+int sendCommand(uint32_t command, const char *what, bool panicOnLoss = true)
 {
     const uint32_t word = command << 8 | kShortWrite;
-    return sendPacket(&word, 1, what);
+    return sendPacket(&word, 1, what, panicOnLoss);
 }
 
 int sendCommand(uint32_t command, uint32_t parameter, const char *what)
@@ -287,10 +299,10 @@ int sendCommand(uint32_t command, uint32_t parameter, const char *what)
 }
 
 // DCS long write: header (3 bytes: command + 2 parameter bytes), then the payload, big-endian level.
-int sendBrightness(unsigned level)
+int sendBrightness(unsigned level, bool panicOnLoss = true)
 {
     const uint32_t words[2] = {3u << 8 | kLongWrite, kSetBrightness | (level >> 8) << 8 | (level & 0xff) << 16};
-    return sendPacket(words, 2, "brightness");
+    return sendPacket(words, 2, "brightness", panicOnLoss);
 }
 
 // Under the lock.
@@ -368,6 +380,40 @@ extern "C" int tegra_panel_power_off(void)
         gControlSent = false;  // sent again on wake, as L4T's init list does
         return 0;
     });
+}
+
+extern "C" int tegra_panel_shutdown_off(void)
+{
+    IOLock *lock = makeLock(&gLock);
+    if (!lock)
+        return -1;
+    bool held = false;
+    for (unsigned waited = 0; waited < 100; ++waited) {
+        if (IOLockTryLock(lock)) {
+            held = true;
+            break;
+        }
+        IOSleep(10);
+    }
+    if (!held) {
+        IOLog("TegraPanel: shutdown skipped panel off: command lock busy\n");
+        return -1;
+    }
+    int result = sendBrightness(0, false);
+    if (!result) {
+        IOSleep(100);
+        result = sendCommand(kDisplayOff, "display off", false);
+    }
+    if (!result) {
+        IOSleep(40);
+        result = sendCommand(kEnterSleep, "sleep in", false);
+    }
+    if (!result) {
+        IOSleep(120);
+        gControlSent = false;
+    }
+    IOLockUnlock(lock);
+    return result;
 }
 
 extern "C" int tegra_panel_power_on(int level)

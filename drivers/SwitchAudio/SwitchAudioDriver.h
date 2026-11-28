@@ -101,6 +101,8 @@ class SwitchAudio : public IOService {
     uint32_t speakerAttenuationMdB = 0;
     bool outputMuted = false;
     bool hardwareLost = false;
+    bool asleep = false;
+    bool codecAsleep = false;
     bool codecOff = false;
     IONotifier *shutdownNotifier = nullptr;
     SwitchRT5639 codec;
