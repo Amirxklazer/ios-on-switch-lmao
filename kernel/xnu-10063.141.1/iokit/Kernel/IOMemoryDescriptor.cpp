@@ -851,15 +851,15 @@ IOMemoryDescriptorMapDealloc(IOOptionBits options, vm_map_t map,
 	return kr;
 }
 
-kern_return_t
-IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
+static kern_return_t
+IOMemoryDescriptorMapAllocAligned(vm_map_t map, IOMemoryDescriptorMapAllocRef * ref, vm_map_offset_t alignMask)
 {
-	IOMemoryDescriptorMapAllocRef * ref = (typeof(ref))_ref;
 	IOReturn                        err;
 	vm_map_offset_t                 addr;
 	mach_vm_size_t                  size;
 	mach_vm_size_t                  guardSize;
 	vm_map_kernel_flags_t           vmk_flags;
+	vm_map_offset_t                 mask = 0;
 
 	addr = ref->mapped;
 	size = ref->size;
@@ -874,6 +874,13 @@ IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
 	}
 	if (kIOMapAnywhere & ref->options) {
 		vmk_flags = VM_MAP_KERNEL_FLAGS_ANYWHERE();
+#if __ARM_MIXED_PAGE_SIZE__
+		// TODO4K this should not be necessary...
+		mask = max(PAGE_MASK, vm_map_page_mask(map));
+#endif /* __ARM_MIXED_PAGE_SIZE__ */
+		if (alignMask > mask) {
+			mask = alignMask;
+		}
 	} else {
 		vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED();
 	}
@@ -888,12 +895,7 @@ IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
 	}
 
 	err = vm_map_enter_mem_object(map, &addr, size,
-#if __ARM_MIXED_PAGE_SIZE__
-	    // TODO4K this should not be necessary...
-	    (vm_map_offset_t)((ref->options & kIOMapAnywhere) ? max(PAGE_MASK, vm_map_page_mask(map)) : 0),
-#else /* __ARM_MIXED_PAGE_SIZE__ */
-	    (vm_map_offset_t) 0,
-#endif /* __ARM_MIXED_PAGE_SIZE__ */
+	    mask,
 	    vmk_flags,
 	    IPC_PORT_NULL,
 	    (memory_object_offset_t) 0,
@@ -916,6 +918,12 @@ IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
 	}
 
 	return err;
+}
+
+kern_return_t
+IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
+{
+	return IOMemoryDescriptorMapAllocAligned(map, (IOMemoryDescriptorMapAllocRef *)_ref, 0);
 }
 
 IOReturn
@@ -1052,7 +1060,14 @@ IOGeneralMemoryDescriptor::memoryReferenceMap(
 		if ((ref.map == kernel_map) && (kIOMemoryBufferPageable & _flags)) {
 			err = IOIteratePageableMaps( ref.size, &IOMemoryDescriptorMapAlloc, &ref );
 		} else {
-			err = IOMemoryDescriptorMapAlloc(ref.map, &ref);
+			vm_map_offset_t alignMask = 0;
+			if ((options & kIOMapAnywhere) && !(options & kIOMapGuardedMask) &&
+			    (ref.map != kernel_map) && (_task == NULL) && (reserved != NULL) &&
+			    reserved->dp.pagerContig && (ref.size >= (64ULL << 10)) &&
+			    ((nextAddr & ((64ULL << 10) - 1)) == 0)) {
+				alignMask = (64ULL << 10) - 1;
+			}
+			err = IOMemoryDescriptorMapAllocAligned(ref.map, &ref, alignMask);
 		}
 		if (KERN_SUCCESS == err) {
 			addr     = ref.mapped;

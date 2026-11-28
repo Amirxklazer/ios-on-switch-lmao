@@ -339,6 +339,10 @@ extern void(pmap_copy_part_rpage)(
 extern unsigned int(pmap_disconnect)(   /* disconnect mappings and return reference and change */
 	ppnum_t         phys);
 
+extern void(pmap_disconnect_batch)(
+	const ppnum_t   *pns,
+	unsigned int    count);
+
 extern unsigned int(pmap_disconnect_options)(   /* disconnect mappings and return reference and change */
 	ppnum_t         phys,
 	unsigned int    options,

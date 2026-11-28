@@ -2441,3 +2441,34 @@ host_test(
     ],
     includes = ["."],
 )
+
+copy_file(
+    name = "switch_pmap_hint",
+    src = "//kernel/switch:include/switch/pmap_hint.h",
+    out = "switch/pmap_hint.h",
+)
+
+host_test(
+    name = "switch_pmap_hint_test",
+    srcs = [
+        "switch/pmap_hint.h",
+        "switch_pmap_hint_test.cpp",
+    ],
+    data = [
+        "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
+        "//kernel/switch:vm/tiled_fault.c",
+        "//kernel/xnu-10063.141.1/iokit:Kernel/IOMemoryDescriptor.cpp",
+        "//kernel/xnu-10063.141.1/osfmk:arm/pmap/pmap.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/pmap.h",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_resident.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_shared_region.c",
+        "//kernel/xnu-12377.121.6/iokit:Kernel/IOMemoryDescriptor.cpp",
+        "//kernel/xnu-12377.121.6/osfmk:arm/pmap/pmap.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/pmap.h",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region.c",
+    ],
+    includes = ["."],
+)

@@ -120,6 +120,7 @@
 #include <arm/cpu_internal.h>
 #endif /* defined(__arm64__) */
 #include <switch/ram.h>
+#include <switch/pmap_hint.h>
 
 #if MACH_ASSERT
 
@@ -908,6 +909,43 @@ vm_init_before_launchd()
 }
 
 
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#define SWITCH_CONTIG64_PAGES        4u
+#define SWITCH_CONTIG64_MAX_BLOCKS   4096u
+#define SWITCH_CONTIG64_SPLIT_MARGIN 1024u
+#define SWITCH_CONTIG64_SPLIT_BURST  8u
+#define SWITCH_CONTIG64_CTX_SLOTS    16u
+
+static vm_page_queue_head_t switch_contig64_queue VM_PAGE_PACKED_ALIGNED;
+static unsigned int switch_contig64_blocks = 0;
+static unsigned int switch_contig64_target_blocks = 0;
+static vm_page_t switch_contig64_stage[SWITCH_CONTIG64_PAGES];
+static ppnum_t switch_contig64_stage_base = 0;
+static unsigned int switch_contig64_stage_cnt = 0;
+static _Atomic uint32_t switch_contig64_active_threads = 0;
+
+struct switch_contig64_ctx {
+	thread_t           owner;
+	vm_object_t        object;
+	uint8_t            phase;
+	uint8_t            has_pending;
+	uint8_t            has_block;
+	vm_object_offset_t pending_offset;
+	uint64_t           block_id;
+	vm_page_t          pages[SWITCH_CONTIG64_PAGES];
+};
+
+static struct switch_contig64_ctx switch_contig64_ctxs[SWITCH_CONTIG64_CTX_SLOTS];
+
+static void switch_contig64_startup_init(unsigned int npages);
+static bool switch_contig64_startup_try_absorb(vm_page_t mem, ppnum_t pnum);
+static void switch_contig64_flush_startup_stage(void);
+static bool switch_contig64_try_coalesce_locked(vm_page_t mem, ppnum_t pnum);
+static void switch_contig64_split_locked(unsigned int max_blocks);
+static void switch_contig64_note_miss(vm_object_t object, vm_object_offset_t offset);
+static vm_page_t switch_contig64_grab_for_thread(void);
+#endif
+
 /*
  *	vm_page_bootstrap:
  *
@@ -1552,6 +1590,9 @@ pmap_startup(
 
 	vm_delayed_count = 0;
 
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	switch_contig64_startup_init(npages);
+#endif
 	absolutetime_to_nanoseconds(mach_absolute_time(), &start_ns);
 	vm_pages_count = 0;
 	for (i = 0; i < npages; i++) {
@@ -1604,6 +1645,9 @@ pmap_startup(
 			}
 		} while (i != 0);
 	}
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	switch_contig64_flush_startup_stage();
+#endif
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	printf("pmap_startup() init/release time: %lld microsec\n", (now_ns - start_ns) / NSEC_PER_USEC);
@@ -1701,6 +1745,347 @@ vm_page_module_init(void)
 	});
 }
 STARTUP(ZALLOC, STARTUP_RANK_SECOND, vm_page_module_init);
+
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+static void
+switch_contig64_startup_init(unsigned int npages)
+{
+	vm_page_queue_init(&switch_contig64_queue);
+	switch_contig64_blocks = 0;
+	switch_contig64_stage_cnt = 0;
+	switch_contig64_stage_base = 0;
+	unsigned int cap = npages / 32u;
+	if (cap > SWITCH_CONTIG64_MAX_BLOCKS) {
+		cap = SWITCH_CONTIG64_MAX_BLOCKS;
+	}
+	switch_contig64_target_blocks = cap;
+}
+
+static void
+switch_contig64_release_startup_direct(vm_page_t mem)
+{
+	mem->vmp_lopage = FALSE;
+	mem->vmp_q_state = VM_PAGE_ON_FREE_Q;
+	vm_page_free_count++;
+	vm_page_queue_t q = &vm_page_queue_free[VM_PAGE_GET_COLOR(mem)].qhead;
+#if defined(__x86_64__)
+	vm_page_queue_enter_clump(q, mem);
+#else
+	vm_page_queue_enter(q, mem, vmp_pageq);
+#endif
+}
+
+static void
+switch_contig64_flush_startup_stage(void)
+{
+	for (unsigned int i = 0; i < switch_contig64_stage_cnt; ++i) {
+		switch_contig64_release_startup_direct(switch_contig64_stage[i]);
+		switch_contig64_stage[i] = VM_PAGE_NULL;
+	}
+	switch_contig64_stage_cnt = 0;
+	switch_contig64_stage_base = 0;
+}
+
+static bool
+switch_contig64_startup_try_absorb(vm_page_t mem, ppnum_t pnum)
+{
+	if (switch_contig64_blocks >= switch_contig64_target_blocks) {
+		if (switch_contig64_stage_cnt > 0) {
+			switch_contig64_flush_startup_stage();
+		}
+		return false;
+	}
+	if ((pnum & (SWITCH_CONTIG64_PAGES - 1u)) == 0u) {
+		if (switch_contig64_stage_cnt > 0) {
+			switch_contig64_flush_startup_stage();
+		}
+		switch_contig64_stage[0] = mem;
+		switch_contig64_stage_base = pnum;
+		switch_contig64_stage_cnt = 1u;
+		return true;
+	}
+	if (switch_contig64_stage_cnt > 0 &&
+	    pnum == switch_contig64_stage_base + switch_contig64_stage_cnt &&
+	    mem == switch_contig64_stage[0] + switch_contig64_stage_cnt) {
+		switch_contig64_stage[switch_contig64_stage_cnt++] = mem;
+		if (switch_contig64_stage_cnt == SWITCH_CONTIG64_PAGES) {
+			vm_page_t head = switch_contig64_stage[0];
+			for (unsigned int i = 0; i < SWITCH_CONTIG64_PAGES; ++i) {
+				switch_contig64_stage[i]->vmp_q_state = VM_PAGE_NOT_ON_Q;
+				VM_PAGE_ZERO_PAGEQ_ENTRY(switch_contig64_stage[i]);
+				switch_contig64_stage[i] = VM_PAGE_NULL;
+			}
+			vm_page_queue_enter(&switch_contig64_queue, head, vmp_pageq);
+			switch_contig64_blocks++;
+			switch_contig64_stage_cnt = 0;
+			switch_contig64_stage_base = 0;
+		}
+		return true;
+	}
+	if (switch_contig64_stage_cnt > 0) {
+		switch_contig64_flush_startup_stage();
+	}
+	return false;
+}
+
+static bool
+switch_contig64_try_coalesce_locked(vm_page_t mem, ppnum_t pnum)
+{
+	if (switch_contig64_blocks >= switch_contig64_target_blocks ||
+	    vm_page_free_count <= vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN ||
+	    vm_pages_count < SWITCH_CONTIG64_PAGES) {
+		return false;
+	}
+	const unsigned int self_slot = (unsigned int)(pnum & (SWITCH_CONTIG64_PAGES - 1u));
+	const ppnum_t base_pnum = pnum & ~(ppnum_t)(SWITCH_CONTIG64_PAGES - 1u);
+	if (mem < &vm_pages[self_slot]) {
+		return false;
+	}
+	vm_page_t m0 = mem - self_slot;
+	if ((m0 + (SWITCH_CONTIG64_PAGES - 1u)) >= &vm_pages[vm_pages_count]) {
+		return false;
+	}
+	for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+		vm_page_t mk = m0 + k;
+		if (VM_PAGE_GET_PHYS_PAGE(mk) != base_pnum + k) {
+			return false;
+		}
+		if (k != self_slot) {
+			if (mk->vmp_q_state != VM_PAGE_ON_FREE_Q || mk->vmp_lopage || mk->vmp_realtime) {
+				return false;
+			}
+		}
+	}
+	for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+		vm_page_t mk = m0 + k;
+		if (k != self_slot) {
+			unsigned int c = VM_PAGE_GET_COLOR(mk);
+			vm_page_queue_remove(&vm_page_queue_free[c].qhead, mk, vmp_pageq);
+			vm_page_free_count--;
+		}
+		mk->vmp_q_state = VM_PAGE_NOT_ON_Q;
+		VM_PAGE_ZERO_PAGEQ_ENTRY(mk);
+	}
+	vm_page_queue_enter(&switch_contig64_queue, m0, vmp_pageq);
+	switch_contig64_blocks++;
+	return true;
+}
+
+static void
+switch_contig64_split_locked(unsigned int max_blocks)
+{
+	for (unsigned int b = 0; b < max_blocks && switch_contig64_blocks > 0; ++b) {
+		vm_page_t m0 = VM_PAGE_NULL;
+		vm_page_queue_remove_first(&switch_contig64_queue, m0, vmp_pageq);
+		VM_PAGE_ZERO_PAGEQ_ENTRY(m0);
+		switch_contig64_blocks--;
+		for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+			vm_page_t mk = m0 + k;
+			mk->vmp_lopage = FALSE;
+			mk->vmp_q_state = VM_PAGE_ON_FREE_Q;
+			unsigned int c = VM_PAGE_GET_COLOR(mk);
+#if defined(__x86_64__)
+			vm_page_queue_enter_clump(&vm_page_queue_free[c].qhead, mk);
+#else
+			vm_page_queue_enter(&vm_page_queue_free[c].qhead, mk, vmp_pageq);
+#endif
+			vm_page_free_count++;
+		}
+	}
+}
+
+static bool
+switch_contig64_pop_block(vm_page_t out[SWITCH_CONTIG64_PAGES])
+{
+	if (os_atomic_load(&switch_contig64_blocks, relaxed) == 0) {
+		return false;
+	}
+	vm_free_page_lock_spin();
+	if (switch_contig64_blocks == 0) {
+		vm_free_page_unlock();
+		return false;
+	}
+	vm_page_t m0 = VM_PAGE_NULL;
+	vm_page_queue_remove_first(&switch_contig64_queue, m0, vmp_pageq);
+	VM_PAGE_ZERO_PAGEQ_ENTRY(m0);
+	switch_contig64_blocks--;
+	vm_free_page_unlock();
+	for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+		out[k] = m0 + k;
+	}
+	return true;
+}
+
+static void
+switch_contig64_release_unused(vm_page_t pages[SWITCH_CONTIG64_PAGES])
+{
+	bool all_present = true;
+	for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+		if (pages[k] == VM_PAGE_NULL) {
+			all_present = false;
+			break;
+		}
+	}
+	if (all_present) {
+		vm_page_t m0 = pages[0];
+		for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+			pages[k] = VM_PAGE_NULL;
+		}
+		vm_free_page_lock_spin();
+		vm_page_queue_enter(&switch_contig64_queue, m0, vmp_pageq);
+		switch_contig64_blocks++;
+		vm_free_page_unlock();
+		return;
+	}
+	for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+		if (pages[k] != VM_PAGE_NULL) {
+			vm_page_t mk = pages[k];
+			pages[k] = VM_PAGE_NULL;
+			vm_page_release(mk, FALSE);
+		}
+	}
+}
+
+static struct switch_contig64_ctx *
+switch_contig64_find_ctx(thread_t self)
+{
+	for (unsigned int i = 0; i < SWITCH_CONTIG64_CTX_SLOTS; ++i) {
+		if (os_atomic_load(&switch_contig64_ctxs[i].owner, relaxed) == self) {
+			return &switch_contig64_ctxs[i];
+		}
+	}
+	return NULL;
+}
+
+void
+switch_vm_contig64_ctx_enter(switch_vm_contig64_saved_t *saved, vm_object_t object)
+{
+	saved->active = 0;
+	saved->slot = -1;
+	if (object == VM_OBJECT_NULL || !object->vo_contig_eligible) {
+		return;
+	}
+	thread_t self = current_thread();
+	struct switch_contig64_ctx *existing = switch_contig64_find_ctx(self);
+	if (existing != NULL) {
+		for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+			if (existing->pages[k] != VM_PAGE_NULL) {
+				return;
+			}
+		}
+		saved->slot = (int)(existing - switch_contig64_ctxs);
+		saved->prev_object = existing->object;
+		saved->prev_phase = existing->phase;
+		saved->prev_has_pending = existing->has_pending;
+		saved->prev_pending_offset = existing->pending_offset;
+		saved->active = 2;
+		existing->object = object;
+		existing->phase = (uint8_t)object->vo_contig_phase;
+		existing->has_pending = 0;
+		existing->has_block = 0;
+		return;
+	}
+	for (unsigned int i = 0; i < SWITCH_CONTIG64_CTX_SLOTS; ++i) {
+		if (os_atomic_cmpxchg(&switch_contig64_ctxs[i].owner, THREAD_NULL, self, acq_rel)) {
+			struct switch_contig64_ctx *ctx = &switch_contig64_ctxs[i];
+			ctx->object = object;
+			ctx->phase = (uint8_t)object->vo_contig_phase;
+			ctx->has_pending = 0;
+			ctx->has_block = 0;
+			ctx->pending_offset = 0;
+			ctx->block_id = 0;
+			for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
+				ctx->pages[k] = VM_PAGE_NULL;
+			}
+			os_atomic_inc(&switch_contig64_active_threads, release);
+			saved->slot = (int)i;
+			saved->active = 1;
+			return;
+		}
+	}
+}
+
+void
+switch_vm_contig64_ctx_leave(switch_vm_contig64_saved_t *saved)
+{
+	if (saved->active == 0) {
+		return;
+	}
+	struct switch_contig64_ctx *ctx = &switch_contig64_ctxs[saved->slot];
+	switch_contig64_release_unused(ctx->pages);
+	ctx->has_block = 0;
+	ctx->has_pending = 0;
+	if (saved->active == 2) {
+		ctx->object = saved->prev_object;
+		ctx->phase = saved->prev_phase;
+		ctx->has_pending = saved->prev_has_pending;
+		ctx->pending_offset = saved->prev_pending_offset;
+	} else {
+		ctx->object = VM_OBJECT_NULL;
+		os_atomic_store(&ctx->owner, THREAD_NULL, release);
+		os_atomic_dec(&switch_contig64_active_threads, release);
+	}
+	saved->active = 0;
+}
+
+static void
+switch_contig64_note_miss(vm_object_t object, vm_object_offset_t offset)
+{
+	if (__probable(!object->vo_contig_eligible ||
+	    os_atomic_load(&switch_contig64_active_threads, relaxed) == 0)) {
+		return;
+	}
+	struct switch_contig64_ctx *ctx = switch_contig64_find_ctx(current_thread());
+	if (ctx != NULL && ctx->object == object) {
+		ctx->pending_offset = offset;
+		ctx->has_pending = 1;
+	}
+}
+
+static vm_page_t
+switch_contig64_grab_for_thread(void)
+{
+	struct switch_contig64_ctx *ctx = switch_contig64_find_ctx(current_thread());
+	if (ctx == NULL || !ctx->has_pending) {
+		return VM_PAGE_NULL;
+	}
+	ctx->has_pending = 0;
+	const uint64_t bid = switch_vm_contig_block_id(ctx->pending_offset, ctx->phase, PAGE_SHIFT);
+	const uint8_t slot = switch_vm_contig_subpage(ctx->pending_offset, ctx->phase, PAGE_SHIFT);
+	if (ctx->has_block && ctx->block_id == bid) {
+		vm_page_t m = ctx->pages[slot];
+		ctx->pages[slot] = VM_PAGE_NULL;
+		return m;
+	}
+	if (ctx->has_block) {
+		switch_contig64_release_unused(ctx->pages);
+		ctx->has_block = 0;
+	}
+	if (slot != 0) {
+		return VM_PAGE_NULL;
+	}
+	if (!switch_contig64_pop_block(ctx->pages)) {
+		return VM_PAGE_NULL;
+	}
+	ctx->block_id = bid;
+	ctx->has_block = 1;
+	vm_page_t m = ctx->pages[0];
+	ctx->pages[0] = VM_PAGE_NULL;
+	return m;
+}
+#else
+void
+switch_vm_contig64_ctx_enter(switch_vm_contig64_saved_t *saved, vm_object_t object __unused)
+{
+	saved->active = 0;
+	saved->slot = -1;
+}
+
+void
+switch_vm_contig64_ctx_leave(switch_vm_contig64_saved_t *saved __unused)
+{
+}
+#endif
 
 /*
  *	Routine:	vm_page_create
@@ -2396,6 +2781,9 @@ vm_page_lookup(
 #if DEBUG_VM_PAGE_LOOKUP
 		OSAddAtomic64(1, &vm_page_lookup_stats.vpl_empty_obj);
 #endif
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+		switch_contig64_note_miss(object, offset);
+#endif
 		return VM_PAGE_NULL;
 	}
 
@@ -2460,6 +2848,9 @@ vm_page_lookup(
 	if (!bucket->page_list) {
 #if DEBUG_VM_PAGE_LOOKUP
 		OSAddAtomic64(1, &vm_page_lookup_stats.vpl_bucket_NULL);
+#endif
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+		switch_contig64_note_miss(object, offset);
 #endif
 		return VM_PAGE_NULL;
 	}
@@ -2530,6 +2921,10 @@ vm_page_lookup(
 		assert(VM_PAGE_OBJECT(mem) == object);
 
 		object->memq_hint = mem;
+	} else {
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+		switch_contig64_note_miss(object, offset);
+#endif
 	}
 	return mem;
 }
@@ -3198,6 +3593,39 @@ vm_page_grab_options(
 {
 	vm_page_t       mem;
 
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	if (__improbable((grab_options & VM_PAGE_GRAB_Q_LOCK_HELD) == 0 &&
+	    os_atomic_load(&switch_contig64_active_threads, relaxed) != 0)) {
+		mem = switch_contig64_grab_for_thread();
+		if (mem != VM_PAGE_NULL) {
+			vm_page_grab_diags();
+			counter_inc(&vm_page_grab_count);
+			VM_DEBUG_EVENT(vm_page_grab, VM_PAGE_GRAB, DBG_FUNC_NONE, grab_options, 0, 0, 0);
+			VM_PAGE_ZERO_PAGEQ_ENTRY(mem);
+			mem->vmp_q_state = VM_PAGE_NOT_ON_Q;
+			assert(mem->vmp_listq.next == 0 && mem->vmp_listq.prev == 0);
+			assert(mem->vmp_tabled == FALSE);
+			assert(mem->vmp_object == 0);
+			assert(!mem->vmp_laundry);
+			assert(mem->vmp_busy);
+			assert(!mem->vmp_pmapped);
+			assert(!mem->vmp_wpmapped);
+			assert(!pmap_is_noencrypt(VM_PAGE_GET_PHYS_PAGE(mem)));
+			assert(!mem->vmp_realtime);
+			vm_page_validate_no_references(mem);
+			task_t cur_task = current_task_early();
+			if (cur_task && cur_task != kernel_task) {
+				if (cur_task->donates_own_pages) {
+					vm_page_assign_special_state(mem, VM_PAGE_SPECIAL_Q_DONATE);
+				} else {
+					vm_page_assign_special_state(mem, VM_PAGE_SPECIAL_Q_BG);
+				}
+			}
+			return mem;
+		}
+	}
+#endif
+
 restart:
 	disable_preemption();
 
@@ -3275,6 +3703,20 @@ restart:
 	}
 
 	vm_free_page_lock_spin();
+
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	if (__improbable(switch_contig64_blocks > 0 &&
+	    vm_page_free_count <= vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN)) {
+		unsigned int burst = SWITCH_CONTIG64_SPLIT_BURST;
+		if (vm_page_free_count <= vm_page_free_reserved) {
+			unsigned int need = (vm_page_free_reserved - vm_page_free_count) / SWITCH_CONTIG64_PAGES + 4u;
+			if (need > burst) {
+				burst = MIN(need, 32u);
+			}
+		}
+		switch_contig64_split_locked(burst);
+	}
+#endif
 
 	/*
 	 *	Only let privileged threads (involved in pageout)
@@ -3809,6 +4251,12 @@ vm_page_release(
 #endif /* CONFIG_SECLUDED_MEMORY */
 	} else {
 		mem->vmp_lopage = FALSE;
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+		if (vm_page_free_wanted == 0 && vm_page_free_wanted_privileged == 0 &&
+		    switch_contig64_try_coalesce_locked(mem, VM_PAGE_GET_PHYS_PAGE(mem))) {
+			goto switch_contig64_released;
+		}
+#endif
 		mem->vmp_q_state = VM_PAGE_ON_FREE_Q;
 
 		color = VM_PAGE_GET_COLOR(mem);
@@ -3853,6 +4301,10 @@ vm_page_release(
 			vm_page_free_wanted--;
 			need_wakeup = 1;
 		}
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+switch_contig64_released:
+		;
+#endif
 	}
 	vm_pageout_vminfo.vm_page_pages_freed++;
 
@@ -3914,6 +4366,11 @@ vm_page_release_startup(
 #endif /* CONFIG_SECLUDED_MEMORY */
 	} else {
 		mem->vmp_lopage = FALSE;
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+		if (switch_contig64_startup_try_absorb(mem, VM_PAGE_GET_PHYS_PAGE(mem))) {
+			return;
+		}
+#endif
 		mem->vmp_q_state = VM_PAGE_ON_FREE_Q;
 		vm_page_free_count++;
 		queue_free = &vm_page_queue_free[VM_PAGE_GET_COLOR(mem)].qhead;
@@ -4431,6 +4888,7 @@ vm_page_free_list(
 
 			vm_free_page_lock_spin();
 
+			int enqueued_count = 0;
 			while (mem) {
 				int     color;
 
@@ -4440,6 +4898,13 @@ vm_page_free_list(
 				assert(mem->vmp_busy);
 				assert(!mem->vmp_realtime);
 				mem->vmp_lopage = FALSE;
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+				if (vm_page_free_wanted == 0 && vm_page_free_wanted_privileged == 0 &&
+				    switch_contig64_try_coalesce_locked(mem, VM_PAGE_GET_PHYS_PAGE(mem))) {
+					mem = nxt;
+					continue;
+				}
+#endif
 				mem->vmp_q_state = VM_PAGE_ON_FREE_Q;
 
 				color = VM_PAGE_GET_COLOR(mem);
@@ -4449,10 +4914,11 @@ vm_page_free_list(
 				vm_page_queue_enter(&vm_page_queue_free[color].qhead,
 				    mem, vmp_pageq);
 #endif
+				enqueued_count++;
 				mem = nxt;
 			}
 			vm_pageout_vminfo.vm_page_pages_freed += pg_count;
-			vm_page_free_count += pg_count;
+			vm_page_free_count += enqueued_count;
 			avail_free_count = vm_page_free_count;
 
 			VM_DEBUG_CONSTANT_EVENT(vm_page_release, VM_PAGE_RELEASE, DBG_FUNC_NONE, pg_count, 0, 0, 0);
@@ -6015,6 +6481,13 @@ full_scan_again:
 
 	vm_page_lock_queues();
 	vm_free_page_lock();
+
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	if (switch_contig64_blocks > 0 &&
+	    vm_page_free_count <= vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN) {
+		switch_contig64_split_locked(SWITCH_CONTIG64_SPLIT_BURST);
+	}
+#endif
 
 	RESET_STATE_OF_RUN();
 

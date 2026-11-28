@@ -364,11 +364,14 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 			system = true;
 		} else {
 			if (!charge.refused) {
+				constexpr uint64_t kHintBytes = 64ULL << 10;
 				uint64_t align = (in->flags & TegraGM20BBoContiguous)
 							 ? 1ULL << in->align_log2
 							 : 0;
 				if (in->bytes >= kChunkBytes && align < kChunkBytes)
 					align = kChunkBytes;
+				else if (in->bytes >= kHintBytes && align < kHintBytes)
+					align = kHintBytes;
 				bo->pool_va = tgm_pool_alloc_ready(
 					in->bytes, align, charge.readyReserve, &bo->pool_pa);
 			}

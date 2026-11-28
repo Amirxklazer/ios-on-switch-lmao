@@ -792,6 +792,21 @@ extern bool             vm_pool_low(void);
  */
 extern vm_page_t        vm_page_grab_options(vm_grab_options_t options);
 
+typedef struct switch_vm_contig64_saved {
+	int             slot;
+	vm_object_t     prev_object;
+	uint8_t         prev_phase;
+	uint8_t         prev_has_pending;
+	vm_object_offset_t prev_pending_offset;
+	uint8_t         active;
+} switch_vm_contig64_saved_t;
+
+extern void             switch_vm_contig64_ctx_enter(
+	switch_vm_contig64_saved_t *saved,
+	vm_object_t object);
+extern void             switch_vm_contig64_ctx_leave(
+	switch_vm_contig64_saved_t *saved);
+
 static inline vm_page_t
 vm_page_grab(void)
 {

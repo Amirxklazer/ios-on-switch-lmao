@@ -112,6 +112,30 @@
 #include <vm/vm_shared_region.h>
 
 #include <vm/vm_protos.h>
+#include <switch/pmap_hint.h>
+
+static void
+switch_sr_mark_contig_object(vm_object_t obj, uint64_t va, uint64_t obj_offset, bool force_phase)
+{
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	if (obj == VM_OBJECT_NULL) {
+		return;
+	}
+	const uint8_t phase = switch_vm_contig_phase(va, obj_offset, PAGE_SHIFT);
+	vm_object_lock(obj);
+	obj->object_is_shared_cache = true;
+	if (!obj->vo_contig_eligible || force_phase) {
+		obj->vo_contig_phase = phase;
+		obj->vo_contig_eligible = 1;
+	}
+	vm_object_unlock(obj);
+#else
+	(void)obj;
+	(void)va;
+	(void)obj_offset;
+	(void)force_phase;
+#endif
+}
 #if defined(XNU_SWITCH_VERIFIED_ROOT) && XNU_SWITCH_VERIFIED_ROOT && CONFIG_CODE_DECRYPTION
 /* bsd/vm/vm_unix.c (bsd headers are not visible here) */
 struct vnode;
@@ -1871,6 +1895,14 @@ vm_shared_region_map_file_setup(
 					mappings[i].sms_init_prot & VM_PROT_ALL,
 					mappings[i].sms_max_prot & VM_PROT_ALL,
 					VM_INHERIT_DEFAULT);
+				if (kr == KERN_SUCCESS &&
+				    !(mappings[i].sms_init_prot & VM_PROT_WRITE) &&
+				    !(mappings[i].sms_max_prot & VM_PROT_WRITE) &&
+				    !(mappings[i].sms_max_prot & VM_PROT_SLIDE)) {
+					switch_sr_mark_contig_object(file_object, mappings[i].sms_address,
+					    mappings[i].sms_file_offset,
+					    (mappings[i].sms_init_prot & VM_PROT_EXECUTE) != 0);
+				}
 #if defined(XNU_SWITCH_VERIFIED_ROOT) && XNU_SWITCH_VERIFIED_ROOT && CONFIG_CODE_DECRYPTION
 				/* a few known constants in the cache text: see switch_shared_cache_text_pager() */
 				if (kr == KERN_SUCCESS && (mappings[i].sms_init_prot & VM_PROT_EXECUTE)) {
@@ -2777,6 +2809,11 @@ vm_shared_region_slide_mapping(
 
 	/* map that pager over the portion of the mapping that needs sliding */
 	map_addr = tmp_entry->vme_start;
+	if (sr_pager->mo_control != MEMORY_OBJECT_CONTROL_NULL &&
+	    !(tmp_entry->protection & VM_PROT_WRITE)) {
+		switch_sr_mark_contig_object(memory_object_control_to_vm_object(sr_pager->mo_control),
+		    map_addr + sr->sr_base_address, 0, true);
+	}
 	vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
 	vmk_flags.vmkf_overwrite_immutable = true;
 	vmk_flags.vmf_permanent = shared_region_make_permanent(sr,

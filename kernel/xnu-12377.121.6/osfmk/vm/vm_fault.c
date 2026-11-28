@@ -121,6 +121,9 @@
 #include <switch/prefetch_vm.h>
 #include <switch/tiled_fault.h>
 #include <switch/vm_lazy_cow.h>
+#include <switch/pmap_hint.h>
+
+extern const struct memory_object_pager_ops vnode_pager_ops;
 
 #include <sys/codesign.h>
 #include <sys/code_signing.h>
@@ -1965,6 +1968,41 @@ vm_fault_page(
 				drop_floor = true;
 			}
 
+			vm_object_offset_t req_offset = vm_object_trunc_page(offset) + object->paging_offset;
+			memory_object_cluster_size_t req_length = PAGE_SIZE;
+			bool contig64_active = false;
+			bool contig64_boost_cluster = false;
+			vm_size_t contig64_orig_cluster_size = 0;
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+			if (object->vo_contig_eligible && !data_already_requested && object->paging_offset == 0) {
+				contig64_active = true;
+				uint64_t block_off = 0;
+				if (switch_vm_contig_block_start(vm_object_trunc_page(offset), object->vo_contig_phase,
+				    PAGE_SHIFT, &block_off) &&
+				    block_off >= fault_info->lo_offset &&
+				    block_off + SWITCH_PMAP_HINT_SIZE <= fault_info->hi_offset &&
+				    block_off + SWITCH_PMAP_HINT_SIZE <= object->vo_size) {
+					if (pager->mo_pager_ops != &vnode_pager_ops) {
+						bool all_absent = true;
+						for (uint64_t off_k = 0; off_k < SWITCH_PMAP_HINT_SIZE; off_k += PAGE_SIZE) {
+							if (vm_page_lookup(object, block_off + off_k) != VM_PAGE_NULL) {
+								all_absent = false;
+								break;
+							}
+						}
+						if (all_absent) {
+							req_offset = block_off;
+							req_length = (memory_object_cluster_size_t)SWITCH_PMAP_HINT_SIZE;
+						}
+					} else if (fault_info->cluster_size < SWITCH_PMAP_HINT_SIZE) {
+						contig64_orig_cluster_size = fault_info->cluster_size;
+						fault_info->cluster_size = SWITCH_PMAP_HINT_SIZE;
+						contig64_boost_cluster = true;
+					}
+				}
+			}
+#endif
+
 			vm_object_unlock(object);
 
 			/*
@@ -2023,15 +2061,26 @@ vm_fault_page(
 				fault_info->behavior = VM_BEHAVIOR_RANDOM;
 				fault_info->cluster_size = PAGE_SIZE;
 			}
+			switch_vm_contig64_saved_t contig64_saved = {};
+			if (contig64_active) {
+				switch_vm_contig64_ctx_enter(&contig64_saved, object);
+			}
 			/*
 			 * Call the memory manager to retrieve the data.
 			 */
 			rc = memory_object_data_request(
 				pager,
-				vm_object_trunc_page(offset) + object->paging_offset,
-				PAGE_SIZE,
+				req_offset,
+				req_length,
 				access_required | wants_copy_flag,
 				(memory_object_fault_info_t)fault_info);
+
+			if (contig64_active) {
+				switch_vm_contig64_ctx_leave(&contig64_saved);
+			}
+			if (contig64_boost_cluster) {
+				fault_info->cluster_size = contig64_orig_cluster_size;
+			}
 
 			if (data_already_requested == TRUE) {
 				fault_info->behavior = orig_behavior;
