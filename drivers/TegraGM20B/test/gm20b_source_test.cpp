@@ -820,7 +820,7 @@ TEST(GM20BRawReopenSource, ReopenKeepsTheHeapAndReplaysTheContext)
 			    .has("p.inc(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A,"));
 	const CodeText begin = Block(SourceText("../../TegraGM20BMetal/command_buffer.cpp"),
 				     "CommandBuffer *Device::begin()");
-	EXPECT_TRUE(begin.before("!reopen())", "p.m(INVALIDATE_SHADER_CACHES_NO_WFI,"));
+	EXPECT_TRUE(begin.before("!reopen())", "p.inc(INVALIDATE_SHADER_CACHES_NO_WFI,"));
 }
 
 // No spin for GPFIFO or push room: every wait for room sleeps until a fence's interrupt, and the fence reports GET to nvif
