@@ -237,3 +237,29 @@ host_test(
         ":gpu_chan",
     ],
 )
+
+host_library(
+    name = "ring_reserve_driver",
+    srcs = [
+        "switch_gpu_ring_reserve_driver.c",
+        "switch_gpu_ring_reserve_harness.h",
+        "//drivers/TegraGM20B:gpu_copy_reset.c",
+    ] + GPU_HEADERS,
+    c_std = "gnu11",
+    copts = GPU_HOST_COPTS,
+)
+
+host_test(
+    name = "switch_gpu_ring_reserve_test",
+    srcs = [
+        "switch_gpu_ring_reserve_harness.h",
+        "switch_gpu_ring_reserve_test.cpp",
+        "switch_gpu_exec_fixture.h",
+        "switch_gpu_exec_kernel.cpp",
+        "//drivers/TegraGM20B:TegraGM20BCopyResetABI.h",
+    ],
+    deps = [
+        ":nvif_chan",
+        ":ring_reserve_driver",
+    ],
+)

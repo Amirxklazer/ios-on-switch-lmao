@@ -45,7 +45,6 @@ protected:
     void TearDown() override
     {
         dev.trim();
-        dev.trim();
         for (Surface &s : surfaces) {
             CFRelease(s.owner);
             free(s.pages);
@@ -81,33 +80,34 @@ TEST_F(KeptImport, ASurfacesTextureEveryFrameTakesOneImport)
     EXPECT_EQ(kernel_model::model.freed.size(), freed);
 }
 
-TEST_F(KeptImport, ThirtyTwoAreKeptAndTrimGivesBackColdOnes)
+TEST_F(KeptImport, ThirtyTwoAreKeptAndTrimGivesBackIdleOnesImmediately)
 {
     std::vector<uint64_t> handles;
     for (const Surface &s : surfaces)
         handles.push_back(frame(s));
-    // the surfaces released in order: the two oldest given back, the rest kept
     const std::vector<uint64_t> &freed = kernel_model::model.freed;
     ASSERT_EQ(freed.size(), 2u);
     EXPECT_EQ(freed[0], handles[0]);
     EXPECT_EQ(freed[1], handles[1]);
-    EXPECT_EQ(frame(surfaces[kKept + 1]), handles[kKept + 1]);
-    // First trim marks warm kept imports cold without wiping active swapchain imports
+
+    // Hold one surface import active (refs > 0) while the rest sit idle in keptImports_.
+    gm20b::Texture active;
+    ASSERT_TRUE(dev.createSurfaceTexture(surfaces[kKept + 1].id, surfaces[kKept + 1].pages, kBytes,
+                                         surfaces[kKept + 1].owner, 0, kWidth, kHeight, kPitch, kRGBA8, active, true));
+    ASSERT_NE(active.import, nullptr);
+    EXPECT_EQ(active.import->bo.handle, handles[kKept + 1]);
+
     const gm20b::Device::Trimmed first = dev.trim();
-    EXPECT_EQ(first.keptImports, 0u);
-    EXPECT_EQ(freed.size(), 2u);
-    // Touching an import before the next trim keeps it warm across the eviction tick
-    EXPECT_EQ(frame(surfaces[kKept + 1]), handles[kKept + 1]);
-    const gm20b::Device::Trimmed second = dev.trim();
-    EXPECT_EQ(second.keptImports, kKept - 1u);
-    EXPECT_EQ(second.keptImportBytes, (kKept - 1u) * kBytes);
+    EXPECT_EQ(first.keptImports, kKept - 1u);
+    EXPECT_EQ(first.keptImportBytes, (kKept - 1u) * kBytes);
     EXPECT_EQ(freed.size(), kKept + 1u);
-    EXPECT_EQ(frame(surfaces[kKept + 1]), handles[kKept + 1]);
-    // Two idle trims without reuse give back the remaining kept import
-    EXPECT_EQ(dev.trim().keptImports, 0u);
-    const gm20b::Device::Trimmed finalTrim = dev.trim();
-    EXPECT_EQ(finalTrim.keptImports, 1u);
-    EXPECT_EQ(finalTrim.keptImportBytes, kBytes);
+    EXPECT_EQ(kernel_model::model.bos.count(handles[kKept + 1]), 1u);
+
+    dev.destroyTexture(active);
+    EXPECT_EQ(freed.size(), kKept + 1u);
+    const gm20b::Device::Trimmed second = dev.trim();
+    EXPECT_EQ(second.keptImports, 1u);
+    EXPECT_EQ(second.keptImportBytes, kBytes);
     EXPECT_EQ(freed.size(), kKept + 2u);
     EXPECT_EQ(dev.trim().keptImports, 0u);
 }
@@ -182,7 +182,6 @@ TEST_F(KeptImport, TeardownFreesWithTheDeviceLockLetGoAndAccurateHeld)
             << "Device::held() dropped evicted kept import bytes before BoFree finished";
 
     watch.reset();
-    EXPECT_EQ(dev.trim().keptImports, 0u);
     const gm20b::Device::Trimmed trimmed = dev.trim();
     EXPECT_EQ(trimmed.keptImports, kKept);
     EXPECT_EQ(FreeWatch::frees.load(), int(kKept));

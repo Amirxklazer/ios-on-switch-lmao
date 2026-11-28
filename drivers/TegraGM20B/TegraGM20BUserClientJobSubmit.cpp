@@ -302,6 +302,7 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	bool hostWritten = job.carryHostWritten || (head.flags & TegraGM20BJobHostWritten) ||
 			   (set && switch_gpu_set_take_host_written(set));
 	job.carryHostWritten = hostWritten;
+	bool usesHostWritten = false;
 	bool unlockedWrites = false, scanoutWrites = false;
 	constexpr uint32_t kUseAccess = TegraGM20BSurfaceRead | TegraGM20BSurfaceWrite;
 	constexpr uint32_t kUseFlags = kUseAccess | TegraGM20BSurfaceHostWritten |
@@ -325,7 +326,8 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 		}
 		job.useCache.restore(job.uses, useTotal, job.writes, writeCount, job.surfaces,
 				     surfaceCount, job.written, writtenCount, rangedUses,
-				     unlockedWrites);
+				     unlockedWrites, usesHostWritten);
+		hostWritten |= usesHostWritten;
 		for (uint32_t i = 0; i < writeCount; ++i)
 			scanoutWrites |= switch_gpu_backing_scanned(job.writes[i].backing) != 0;
 	} else {
@@ -356,7 +358,8 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 					why, refused, kIOReturnBadArgument, i, use.handle,
 					refused == SwitchGpuRefusal::UseReadOnly ? use.access
 										 : bytes));
-			hostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;
+			usesHostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;
+			hostWritten |= usesHostWritten;
 			const uint32_t access = use.access & kUseAccess;
 			if (bo->nativeView) {
 				++nativeReads;
@@ -413,7 +416,8 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	if (!sameUses && !nativeReads) {
 		job.useCache.save(chanUid, snapBindGen, snapBoGen, claim, head.set, job.uses,
 				  useTotal, job.writes, writeCount, job.surfaces, surfaceCount,
-				  job.written, writtenCount, rangedUses, unlockedWrites);
+				  job.written, writtenCount, rangedUses, unlockedWrites,
+				  usesHostWritten);
 #if TGM_STATS || SWITCH_GPU_PATH_STATS
 		job.useCache.named = head.shared_count;
 #endif

@@ -2,6 +2,7 @@
 #include "kernel_model.h"
 #include "../resource_set.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -678,6 +679,85 @@ TEST_F(ResourceSetTest, ConcurrentAddFreeViewAndRenewUnderTSan)
     EXPECT_TRUE(view.holds(tickets));
     EXPECT_TRUE(view.holds(ring));
     ASSERT_TRUE(job());
+}
+
+TEST_F(ResourceSetTest, LeavingAnExcludedMemberRemovesItAndReturnsTrue)
+{
+    gm20b::Bo leased;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, leased));
+    ASSERT_TRUE(set.add(kernel, {{&root, kWrite}, {&leased, kRead}}));
+    ASSERT_TRUE(kernel.cpuAccess(leased, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    set.view(view);
+    EXPECT_FALSE(view.holds(leased));
+
+    EXPECT_TRUE(set.leaving(leased.handle));
+    EXPECT_FALSE(set.leaving(leased.handle));
+    ASSERT_TRUE(kernel.cpuAccess(leased, 0, 0x1000, TegraGM20BCpuRead, false));
+    model.freeBo(leased.handle);
+
+    set.left(kernel);
+    EXPECT_EQ(set.counts().refusals, 0u);
+    ASSERT_TRUE(job());
+}
+
+TEST_F(ResourceSetTest, LeavingCandidateDuringSucceedingCreateResyncsWithoutFreedBo)
+{
+    gm20b::Bo candidate, extra;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, candidate));
+    ASSERT_TRUE(kernel.alloc(0x10000, true, extra));
+    ASSERT_TRUE(set.add(kernel, root, kWrite));
+
+    {
+        SetIoctlGate createGate(TegraGM20BMethodResourceSetCreate);
+        set.addLater({{&candidate, kRead}, {&extra, kRead}});
+        std::thread adder([&] {
+            set.addPending(kernel);
+        });
+        ASSERT_TRUE(createGate.waitHeld());
+
+        // The candidate is in addPending's local batch (not yet in members_), so leaving() returns false while
+        // recording it in leftDuringSync_. Release the gate without freeing in kernel_model so ResourceSetCreate
+        // succeeds first, then verify syncLocked immediately re-syncs without candidate.
+        EXPECT_FALSE(set.leaving(candidate.handle));
+
+        createGate.release();
+        adder.join();
+    }
+
+    set.view(view);
+    EXPECT_TRUE(view.holds(root));
+    EXPECT_TRUE(view.holds(extra));
+    EXPECT_FALSE(view.named(candidate.handle));
+    ASSERT_NE(view.set, 0u);
+    const auto &kernelMembers = model.sets[view.set - 1].members;
+    const auto hasKernelMember = [&](uint64_t handle) {
+        return std::any_of(kernelMembers.begin(), kernelMembers.end(), [&](const TegraGM20BAbiSurfaceUse &u) {
+            return u.handle == handle;
+        });
+    };
+    EXPECT_FALSE(hasKernelMember(candidate.handle))
+        << "BO freed during a succeeding ResourceSetCreate stayed registered in the kernel set";
+    EXPECT_TRUE(hasKernelMember(extra.handle));
+    EXPECT_EQ(set.counts().refusals, 0u);
+    model.freeBo(candidate.handle);
+    ASSERT_TRUE(job());
+}
+
+TEST_F(ResourceSetTest, LeftReleasesEmptyKernelSetWhenLastMemberLeaves)
+{
+    gm20b::Bo sole;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, sole));
+    ASSERT_TRUE(set.add(kernel, sole, kWrite));
+    set.view(view);
+    ASSERT_NE(view.set, 0u);
+    const uint32_t setId = view.set;
+    EXPECT_TRUE(model.sets[setId - 1].live);
+
+    kernel.free(sole);
+    set.view(view);
+    EXPECT_EQ(view.set, 0u);
+    EXPECT_FALSE(model.sets[setId - 1].live) << "empty resource set remained live in the kernel after last BO freed";
 }
 
 }  // namespace

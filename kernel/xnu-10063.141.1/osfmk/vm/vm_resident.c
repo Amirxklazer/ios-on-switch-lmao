@@ -923,6 +923,7 @@ static vm_page_t switch_contig64_stage[SWITCH_CONTIG64_PAGES];
 static ppnum_t switch_contig64_stage_base = 0;
 static unsigned int switch_contig64_stage_cnt = 0;
 static _Atomic uint32_t switch_contig64_active_threads = 0;
+static _Atomic uint32_t switch_contig64_bulk_alloc = 0;
 
 struct switch_contig64_ctx {
 	thread_t           owner;
@@ -1835,6 +1836,7 @@ static bool
 switch_contig64_try_coalesce_locked(vm_page_t mem, ppnum_t pnum)
 {
 	if (switch_contig64_blocks >= switch_contig64_target_blocks ||
+	    os_atomic_load(&switch_contig64_bulk_alloc, relaxed) != 0 ||
 	    vm_page_free_count <= vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN ||
 	    vm_pages_count < SWITCH_CONTIG64_PAGES) {
 		return false;
@@ -1957,7 +1959,8 @@ switch_contig64_release_unused(vm_page_t pages[SWITCH_CONTIG64_PAGES])
 	}
 	if (all_present) {
 		vm_free_page_lock_spin();
-		if (vm_page_free_count > vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN &&
+		if (os_atomic_load(&switch_contig64_bulk_alloc, relaxed) == 0 &&
+		    vm_page_free_count > vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN &&
 		    switch_contig64_blocks < switch_contig64_target_blocks) {
 			vm_page_t m0 = pages[0];
 			for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
@@ -7444,6 +7447,19 @@ vm_page_alloc_list(
 #if DEVELOPMENT || DEBUG
 	task_t          task;
 #endif /* DEVELOPMENT || DEBUG */
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	const bool      switch_contig64_bulk = (page_count >= SWITCH_CONTIG64_PAGES);
+
+	if (switch_contig64_bulk) {
+		os_atomic_inc(&switch_contig64_bulk_alloc, relaxed);
+		if (!(flags & KMA_LOMEM) && os_atomic_load(&switch_contig64_blocks, relaxed) > 0) {
+			unsigned int want = page_count >= (vm_size_t)(~0u - vm_page_free_target)
+			    ? ~0u
+			    : (unsigned int)(vm_page_free_target + page_count);
+			(void)switch_vm_contig64_reclaim(want);
+		}
+	}
+#endif
 
 	for (vm_size_t i = 0; i < page_count; i++) {
 		for (;;) {
@@ -7456,6 +7472,12 @@ vm_page_alloc_list(
 			if (mem != VM_PAGE_NULL) {
 				break;
 			}
+
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+			if (!(flags & KMA_LOMEM) && switch_vm_contig64_reclaim(~0u) > 0) {
+				continue;
+			}
+#endif
 
 			if (flags & KMA_NOPAGEWAIT) {
 				kr = KERN_RESOURCE_SHORTAGE;
@@ -7491,6 +7513,11 @@ vm_page_alloc_list(
 	}
 
 out:
+#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+	if (switch_contig64_bulk) {
+		os_atomic_dec(&switch_contig64_bulk_alloc, relaxed);
+	}
+#endif
 #if DEBUG || DEVELOPMENT
 	task = current_task_early();
 	if (task != NULL) {

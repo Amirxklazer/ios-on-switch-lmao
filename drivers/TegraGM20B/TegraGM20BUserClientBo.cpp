@@ -24,7 +24,7 @@ constexpr uint64_t kChunkBytes = SWITCH_GPU_BO_CHUNK_BYTES;
 // never opened (r7j). A refused BoAlloc is kIOReturnNoMemory, logged once per connection with the rule that refused it.
 constexpr uint64_t kPoolSmallBytes = 1ULL << 20, kPoolFloorBytes = 16ULL << 20;
 constexpr uint64_t kClientPoolBytes = 64ULL << 20, kPoolReserveBytes = 32ULL << 20;
-constexpr tgm_pool::SmmuCompLimits kSmmuCompLimits = {512ULL << 20, 192ULL << 20, 64ULL << 20};
+constexpr tgm_pool::SmmuCompLimits kSmmuCompLimits = {256ULL << 20, 96ULL << 20, 64ULL << 20};
 
 bool reserveSmmuCompressible(uint64_t bytes, uint64_t clientHeld, bool compositor, const char **why)
 {

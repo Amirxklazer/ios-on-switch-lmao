@@ -249,6 +249,12 @@ TEST(GM20BPoolPolicySource, CompressibleBosArePoolChunksNoTaskMaps)
 			    .has("bo->chunked || bo->smmuCompressible,"));
 }
 
+TEST(GM20BPoolPolicySource, SmmuCompressibleLimitsStayBounded)
+{
+	EXPECT_TRUE(clientCode().has(
+		"constexpr tgm_pool::SmmuCompLimits kSmmuCompLimits = {256ULL << 20, 96ULL << 20, 64ULL << 20};"));
+}
+
 TEST(GM20BPoolScrubSource, NoCpuClearOfTheReservedPool)
 {
 	const CodeText init = Block(SourceText("../shim/xnu_glue.cpp"),

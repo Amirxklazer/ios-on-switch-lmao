@@ -180,13 +180,13 @@ bool ResourceSet::eraseLocked(uint64_t handle)
     const auto gone = [&](const SetMember &m) {
         return m.handle == handle;
     };
-    const size_t before = members_.size() + outside_.size();
+    const size_t before = members_.size() + outside_.size() + excluded_.size();
     members_.erase(std::remove_if(members_.begin(), members_.end(), gone), members_.end());
     outside_.erase(std::remove_if(outside_.begin(), outside_.end(), gone), outside_.end());
     excluded_.erase(std::remove_if(excluded_.begin(), excluded_.end(), gone), excluded_.end());
     pendingHostWrites_.erase(std::remove(pendingHostWrites_.begin(), pendingHostWrites_.end(), handle),
                              pendingHostWrites_.end());
-    return members_.size() + outside_.size() != before;
+    return members_.size() + outside_.size() + excluded_.size() != before;
 }
 
 void ResourceSet::noteHostWrite(uint64_t handle)
@@ -276,9 +276,28 @@ bool ResourceSet::syncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, std::
                                   }),
                    list.end());
     };
+    const auto clearEmpty = [&] {
+        if (!members_.empty())
+            removals_ += uint32_t(members_.size());
+        members_.clear();
+        excluded_.clear();
+        outside_.clear();
+        refusal_.clear();
+        generation_ = 0;
+        mirror_ = nullptr;
+        version_.fetch_add(1, std::memory_order_release);
+        if (const uint32_t oldSet = set_) {
+            set_ = 0;
+            l.unlock();
+            k.releaseSet(oldSet);
+            l.lock();
+        }
+    };
     pruneLeft(trial);
-    if (trial.empty())
+    if (trial.empty()) {
+        clearEmpty();
         return true;
+    }
     std::vector<TegraGM20BAbiSurfaceUse> uses;
     uses.reserve(trial.size());
     bool again = false;
@@ -297,9 +316,13 @@ bool ResourceSet::syncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, std::
             std::vector<SetMember> nextOutside;
             uint32_t droppedExisting = 0;
             bool readmittedHostWrite = false;
+            bool leftRegistered = false;
             for (const SetMember &m : trial) {
-                if (std::find(leftDuringSync_.begin(), leftDuringSync_.end(), m.handle) != leftDuringSync_.end())
+                if (std::find(leftDuringSync_.begin(), leftDuringSync_.end(), m.handle) != leftDuringSync_.end()) {
+                    if (registered(uses, m.handle))
+                        leftRegistered = true;
                     continue;
+                }
                 if (registered(uses, m.handle)) {
                     if (!pendingHostWrites_.empty()) {
                         const auto hw = std::find(pendingHostWrites_.begin(), pendingHostWrites_.end(), m.handle);
@@ -345,6 +368,16 @@ bool ResourceSet::syncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, std::
             if (again)
                 rebuilds_.fetch_add(1, std::memory_order_relaxed);
             refusal_.clear();
+            if (leftRegistered) {
+                pruneLeft(trial);
+                if (trial.empty()) {
+                    clearEmpty();
+                    return true;
+                }
+                continue;
+            }
+            if (members_.empty() && excluded_.empty() && outside_.empty())
+                clearEmpty();
             return true;
         }
         if (kr != kIOReturnBadArgument) {
@@ -358,8 +391,10 @@ bool ResourceSet::syncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, std::
         if (named != uses.end() &&
             std::find(leftDuringSync_.begin(), leftDuringSync_.end(), named->handle) != leftDuringSync_.end()) {
             pruneLeft(trial);
-            if (trial.empty())
+            if (trial.empty()) {
+                clearEmpty();
                 return true;
+            }
             continue;
         }
         const bool wasNamed = refusedLocked(uses, trial, when, again);
@@ -373,8 +408,10 @@ bool ResourceSet::syncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, std::
             l.lock();
         }
         pruneLeft(trial);
-        if (trial.empty())
+        if (trial.empty()) {
+            clearEmpty();
             return true;
+        }
         again = true;
     }
     if (!set_)
@@ -425,6 +462,8 @@ void ResourceSet::dropPendingLocked(uint64_t handle)
                                       return p.first.handle == handle;
                                   }),
                    pending_.end());
+    if (pending_.empty())
+        hasPending_.store(false, std::memory_order_relaxed);
 }
 
 bool ResourceSet::addSyncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, const Candidate *first,
@@ -542,8 +581,19 @@ void ResourceSet::left(Kernel &k)
 {
     std::unique_lock<gm20b::Mutex> l(lock_);
     waitSyncLocked(l);
-    if (members_.empty() && excluded_.empty() && outside_.empty())
+    if (members_.empty() && excluded_.empty() && outside_.empty()) {
+        if (const uint32_t oldSet = set_) {
+            SyncGuard guard(*this);
+            set_ = 0;
+            generation_ = 0;
+            mirror_ = nullptr;
+            version_.fetch_add(1, std::memory_order_release);
+            l.unlock();
+            k.releaseSet(oldSet);
+            l.lock();
+        }
         return;
+    }
     SyncGuard guard(*this);
     std::vector<SetMember> trial = members_;
     appendExcludedLocked(trial);

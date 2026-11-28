@@ -298,9 +298,16 @@ static void push_kick(struct nvif_push *push)
 int nvif_chan906f_ctor(struct nvif_chan *chan, void *userd_map, void *gpfifo, u32 gpfifo_size,
 		       void *push, u64 push_addr, u32 push_size, void *sema, u64 sema_addr)
 {
+	chan->push.mem.object.map.ptr = push_words;
+	chan->push.hw.max = ARRAY_SIZE(push_words);
 	chan->push.bgn = chan->push.cur = push_words;
 	chan->push.end = push_words + ARRAY_SIZE(push_words);
 	chan->push.kick = push_kick;
+	chan->gpfifo.map.ptr = gpfifo;
+	chan->gpfifo.max = (gpfifo_size >> 3) - 1u;
+	chan->gpfifo.free = (s32)chan->gpfifo.max;
+	chan->sema.map.ptr = sema;
+	chan->sema.addr = sema_addr;
 	return 0;
 }
 

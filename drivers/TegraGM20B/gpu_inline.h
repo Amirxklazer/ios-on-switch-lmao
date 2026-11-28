@@ -305,11 +305,11 @@ static inline void gm20b_gpfifo_push(struct nvif_chan *c, bool main, u64 addr, u
 	entry[0] = lower_32_bits(addr);
 	entry[1] = upper_32_bits(addr) | (main ? 0u : (1u << 9)) | ((size >> 2) << 10) |
 		   (no_prefetch ? (1u << 31) : 0u);
-#endif
 	c->gpfifo.cur = (c->gpfifo.cur + 1u) & c->gpfifo.max;
 	c->gpfifo.free--;
 	if (!c->gpfifo.free)
 		c->push.end = c->push.cur;
+#endif
 }
 
 static inline void gm20b_gpfifo_post(struct nvif_chan *c)
@@ -393,12 +393,18 @@ static inline int gm20b_ring_room(struct nvif_chan *c, u32 gpfifo_nr, u32 push_n
 		const u32 cur = (u32)(push->cur - (u32 *)push->mem.object.map.ptr);
 		const u32 get = gm20b_push_read_get(c, &sema, &have_sema);
 
-		if (get <= cur ? push->hw.max - cur < nr && (!get || get - 1u < nr)
-			       : get - cur - 1u < nr)
+		if (get <= cur) {
+			if (push->hw.max - cur < nr) {
+				if (!get || get - 1u < nr)
+					return 0;
+				if (push->cur != push->bgn)
+					gpfifo_nr++;
+			}
+		} else if (get - cur - 1u < nr) {
 			return 0;
-		gpfifo_nr++;
+		}
 	}
-	if ((u32)c->gpfifo.free >= gpfifo_nr)
+	if (c->gpfifo.free >= 0 && (u32)c->gpfifo.free >= gpfifo_nr)
 		return 1;
 	{
 		s32 free =
@@ -406,7 +412,7 @@ static inline int gm20b_ring_room(struct nvif_chan *c, u32 gpfifo_nr, u32 push_n
 
 		if (free < 0)
 			free += (s32)c->gpfifo.max + 1;
-		return (u32)free >= gpfifo_nr;
+		return free >= 0 && (u32)free >= gpfifo_nr;
 	}
 }
 
@@ -424,11 +430,14 @@ static inline int gm20b_ring_reserve(struct nvif_chan *c, u32 gpfifo_nr, u32 pus
 	if (unlikely(push->cur + push_nr > push->end)) {
 		u32 *const map = (u32 *)push->mem.object.map.ptr;
 		const u32 nr = push_nr + GM20B_RING_POST_SIZE;
-		u32 cur = (u32)(push->cur - map);
+		const u32 cur = (u32)(push->cur - map);
 		const u32 get = gm20b_push_read_get(c, &sema, &have_sema);
 		u32 free = 0;
 		int wrap = 0;
+		int did_wrap = 0;
 		u32 need_gp = gpfifo_nr;
+		s32 gp_free = c->gpfifo.free;
+		int gp_updated = 0;
 
 		if (get <= cur) {
 			free = push->hw.max - cur;
@@ -439,7 +448,7 @@ static inline int gm20b_ring_reserve(struct nvif_chan *c, u32 gpfifo_nr, u32 pus
 					wrap = 1;
 					need_gp++;
 				}
-				cur = 0;
+				did_wrap = 1;
 				free = get - 1u;
 			}
 		} else {
@@ -447,32 +456,37 @@ static inline int gm20b_ring_reserve(struct nvif_chan *c, u32 gpfifo_nr, u32 pus
 			if (free < nr)
 				return -EAGAIN;
 		}
-		if ((u32)c->gpfifo.free < need_gp) {
-			s32 gp_free = (s32)gm20b_gpfifo_read_get(c, &sema, &have_sema) -
-				      (s32)c->gpfifo.cur - 1;
-
+		if (gp_free < 0 || (u32)gp_free < need_gp) {
+			gp_free = (s32)gm20b_gpfifo_read_get(c, &sema, &have_sema) -
+				  (s32)c->gpfifo.cur - 1;
 			if (gp_free < 0)
 				gp_free += (s32)c->gpfifo.max + 1;
-			c->gpfifo.free = gp_free;
-			if ((u32)gp_free < need_gp)
+			if (gp_free < 0 || (u32)gp_free < need_gp)
 				return -EAGAIN;
+			gp_updated = 1;
 		}
-		if (wrap)
-			gm20b_push_kick(c);
-		push->bgn = map + cur;
-		push->cur = push->bgn;
-		push->end = push->bgn + free - GM20B_RING_POST_SIZE;
+		if (gp_updated)
+			c->gpfifo.free = gp_free;
+		if (did_wrap) {
+			if (wrap)
+				gm20b_push_kick(c);
+			push->bgn = map;
+			push->cur = map;
+			push->end = map + free - GM20B_RING_POST_SIZE;
+		} else {
+			push->end = push->cur + free - GM20B_RING_POST_SIZE;
+		}
 		return 0;
 	}
-	if (unlikely((u32)c->gpfifo.free < gpfifo_nr)) {
+	if (unlikely(c->gpfifo.free < 0 || (u32)c->gpfifo.free < gpfifo_nr)) {
 		s32 gp_free =
 			(s32)gm20b_gpfifo_read_get(c, &sema, &have_sema) - (s32)c->gpfifo.cur - 1;
 
 		if (gp_free < 0)
 			gp_free += (s32)c->gpfifo.max + 1;
-		c->gpfifo.free = gp_free;
-		if ((u32)gp_free < gpfifo_nr)
+		if (gp_free < 0 || (u32)gp_free < gpfifo_nr)
 			return -EAGAIN;
+		c->gpfifo.free = gp_free;
 	}
 	return 0;
 }
@@ -493,9 +507,7 @@ static inline int chan_wait_room(struct tgm_chan *chan, u32 gpfifo_nr, u32 push_
 /* nvif's PUSH_WAIT for push_nr dwords, waited for as chan_wait_room does. */
 static inline int chan_push_wait(struct tgm_chan *chan, u32 push_nr)
 {
-	struct nvif_push *push = &chan->chan.push;
-
-	return push->cur + push_nr > push->end ? chan_wait_room(chan, 1, push_nr) : 0;
+	return chan_wait_room(chan, 1, push_nr);
 }
 
 static inline u32 chan_fence_visibility(struct tgm_chan *chan, int external)

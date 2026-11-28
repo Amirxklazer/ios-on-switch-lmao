@@ -101,7 +101,8 @@ bool resolveJob(CountingTables &tables, SwitchGpuUseCache<HostMemory> &cache, ui
 		}
 		cache.restore(out.uses.data(), out.useTotal, out.writes.data(), out.writeCount,
 			      out.surfaces.data(), out.surfaceCount, out.written.data(),
-			      out.writtenCount, out.rangedUses, out.unlockedWrites);
+			      out.writtenCount, out.rangedUses, out.unlockedWrites,
+			      out.hostWritten);
 		return true;
 	}
 	cache.invalidate();
@@ -145,7 +146,8 @@ bool resolveJob(CountingTables &tables, SwitchGpuUseCache<HostMemory> &cache, ui
 	}
 	cache.save(chanUid, snapBind, snapBo, claim, setId, out.uses.data(), out.useTotal,
 		   out.writes.data(), out.writeCount, out.surfaces.data(), out.surfaceCount,
-		   out.written.data(), out.writtenCount, out.rangedUses, out.unlockedWrites);
+		   out.written.data(), out.writtenCount, out.rangedUses, out.unlockedWrites,
+		   out.hostWritten);
 	return true;
 }
 }  // namespace
@@ -214,7 +216,7 @@ TEST(SwitchGpuUseCache, SecondJobWithSameUsesDoesZeroLookupsAndSurvivesInPlaceMu
 	EXPECT_EQ(second.writtenCount, 2u);
 	EXPECT_EQ(second.rangedUses, 1u);
 	EXPECT_TRUE(second.unlockedWrites);
-	EXPECT_FALSE(second.hostWritten);
+	EXPECT_TRUE(second.hostWritten);
 	EXPECT_EQ(second.uses[0].backing, bos[0].backing);
 	EXPECT_EQ(second.uses[0].reserved, 0u);
 	EXPECT_EQ(second.writes[0].offset, 0x2000u);
@@ -222,6 +224,16 @@ TEST(SwitchGpuUseCache, SecondJobWithSameUsesDoesZeroLookupsAndSurvivesInPlaceMu
 	EXPECT_EQ(second.surfaces[0].expected, 0u);
 	EXPECT_EQ(second.surfaces[0].descriptor, nullptr);
 	EXPECT_EQ(second.written[1], bos[5].coh);
+
+	const std::vector<TegraGM20BAbiSurfaceUse> plainInput = {
+		{10, TegraGM20BSurfaceRead, 0},
+	};
+	JobRun plainFirst(16);
+	ASSERT_TRUE(resolveJob(tables, cache, 99, 0, 1, false, plainInput, plainFirst));
+	EXPECT_FALSE(plainFirst.hostWritten);
+	JobRun plainSecond(16);
+	ASSERT_TRUE(resolveJob(tables, cache, 99, 0, 1, true, {}, plainSecond));
+	EXPECT_FALSE(plainSecond.hostWritten);
 
 	cache.release();
 }
@@ -269,7 +281,10 @@ TEST(SwitchGpuUseCacheSource, SubmitJobChecksGenerationsAndRecomputesScanoutWrit
 	EXPECT_TRUE(job.has("SwitchGpuRefusal::StaleUses, kIOReturnNotReady"));
 	EXPECT_TRUE(job.has("scanoutWrites |= switch_gpu_backing_scanned(job.writes[i].backing) "
 			    "!= 0;"));
+	EXPECT_TRUE(job.has("usesHostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;"));
+	EXPECT_TRUE(job.has("hostWritten |= usesHostWritten;"));
 	EXPECT_TRUE(job.has("if (!sameUses && !nativeReads) { job.useCache.save("));
+	EXPECT_TRUE(job.has("unlockedWrites, usesHostWritten);"));
 
 	EXPECT_TRUE(
 		Block(SourceText("../SwitchGpuClientRetirement.h"),

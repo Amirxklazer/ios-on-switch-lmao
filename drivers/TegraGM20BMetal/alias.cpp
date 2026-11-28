@@ -65,12 +65,20 @@ void Device::freeNow(Retired &r)
 {
     if (r.bo.handle)
         k_.free(r.bo);
-    if (r.va)
+    if (r.va && r.vaBytes) {
         k_.releaseVa(r.va, r.vaBytes);
-    if (r.host)
+        r.va = 0;
+        r.vaBytes = 0;
+    }
+    if (r.host && r.hostBytes) {
         vm_deallocate(mach_task_self(), vm_address_t(r.host), r.hostBytes);
-    if (r.owner)
+        r.host = nullptr;
+        r.hostBytes = 0;
+    }
+    if (r.owner) {
         CFRelease(r.owner);
+        r.owner = nullptr;
+    }
     switch (r.kind) {
     case RetireKind::None:
         break;
