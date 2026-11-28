@@ -316,6 +316,158 @@ widened_half_min_max(void)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_loops(nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_loop)
+            n++;
+      }
+   }
+   return n;
+}
+
+static void
+partial_loop_unroll_tests(void)
+{
+   /* Runtime-bounded counted loop unrolls into 4x main loop + remainder epilogue */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "partial-unroll");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *limit = nir_load_ssbo(&b, 1, 32, zero, zero);
+   nir_def *init_acc = nir_imm_float(&b, 0.0f);
+   nir_block *preheader = nir_cursor_current_block(b.cursor);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+   nir_phi_instr_add_src(iv_phi, preheader, zero);
+   nir_builder_instr_insert(&b, &iv_phi->instr);
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, preheader, init_acc);
+   nir_builder_instr_insert(&b, &acc_phi->instr);
+
+   nir_break_if(&b, nir_ige(&b, &iv_phi->def, limit));
+   nir_def *val = nir_load_ssbo(&b, 1, 32, zero, nir_ishl_imm(&b, &iv_phi->def, 2));
+   nir_def *next_acc = nir_ffma(&b, val, val, &acc_phi->def);
+   nir_def *next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_phi_instr_add_src(iv_phi, latch, next_iv);
+   nir_phi_instr_add_src(acc_phi, latch, next_acc);
+   nir_pop_loop(&b, loop);
+
+   nir_store_ssbo(&b, &acc_phi->def, zero, nir_imm_int(&b, 4));
+   nir_validate_shader(b.shader, "before partial unroll");
+
+   require(nak_nir_opt_loop_unroll_partial(b.shader), "runtime counted loop did not partially unroll");
+   nir_validate_shader(b.shader, "after partial unroll");
+   require(count_loops(b.shader) == 2, "expected 4x main loop + remainder epilogue");
+   require(count_alu(b.shader, nir_op_ffma, 32) == 5, "expected 4 main FFMAs + 1 epilogue FFMA");
+   require(!nak_nir_opt_loop_unroll_partial(b.shader), "partial unroll must be idempotent");
+   ralloc_free(b.shader);
+
+   /* Constant trip-count loop is skipped (left for nir_opt_loop_unroll) */
+   b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "partial-unroll-const");
+   zero = nir_imm_int(&b, 0);
+   preheader = nir_cursor_current_block(b.cursor);
+   loop = nir_push_loop(&b);
+   iv_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+   nir_phi_instr_add_src(iv_phi, preheader, zero);
+   nir_builder_instr_insert(&b, &iv_phi->instr);
+   nir_break_if(&b, nir_ige(&b, &iv_phi->def, nir_imm_int(&b, 16)));
+   next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+   nir_phi_instr_add_src(iv_phi, nir_loop_last_block(loop), next_iv);
+   nir_pop_loop(&b, loop);
+   nir_store_ssbo(&b, &iv_phi->def, zero, zero);
+   require(!nak_nir_opt_loop_unroll_partial(b.shader), "constant trip-count loop must not partial-unroll");
+   ralloc_free(b.shader);
+
+   /* Barrier inside loop body blocks partial unrolling */
+   b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "partial-unroll-barrier");
+   zero = nir_imm_int(&b, 0);
+   limit = nir_load_ssbo(&b, 1, 32, zero, zero);
+   preheader = nir_cursor_current_block(b.cursor);
+   loop = nir_push_loop(&b);
+   iv_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+   nir_phi_instr_add_src(iv_phi, preheader, zero);
+   nir_builder_instr_insert(&b, &iv_phi->instr);
+   nir_break_if(&b, nir_ige(&b, &iv_phi->def, limit));
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+   nir_phi_instr_add_src(iv_phi, nir_loop_last_block(loop), next_iv);
+   nir_pop_loop(&b, loop);
+   nir_store_ssbo(&b, &iv_phi->def, zero, zero);
+   require(!nak_nir_opt_loop_unroll_partial(b.shader), "barrier loop must not partial-unroll");
+   ralloc_free(b.shader);
+}
+
+static void
+shrink_interlock_tests(void)
+{
+   /* Non-ordered read-only SSBO load + ALU and guarded-if read-only load hoist
+    * ahead of begin_invocation_interlock, while ordered load/store stay inside.
+    */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "shrink-interlock");
+   b.shader->info.fs.pixel_interlock_ordered = true;
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *cond = nir_ine_imm(&b, nir_load_ubo(&b, 1, 32, zero, zero, .align_mul = 4), 0);
+
+   nir_begin_invocation_interlock(&b);
+   nir_def *ord_load = nir_load_ssbo(&b, 1, 32, zero, zero, .access = ACCESS_COHERENT);
+   nir_def *ro_load = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 1), zero,
+                                    .access = ACCESS_NON_WRITEABLE);
+   nir_def *ro_scaled = nir_iadd_imm(&b, ro_load, 7);
+
+   nir_push_if(&b, cond);
+   nir_def *branch_ro = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 2), zero,
+                                      .access = ACCESS_NON_WRITEABLE);
+   nir_def *combined = nir_iadd(&b, ord_load, branch_ro);
+   nir_store_ssbo(&b, combined, zero, zero, .access = ACCESS_COHERENT);
+   nir_push_else(&b, NULL);
+   nir_store_ssbo(&b, nir_iadd(&b, ord_load, ro_scaled), zero, zero,
+                  .access = ACCESS_COHERENT);
+   nir_pop_if(&b, NULL);
+
+   nir_def *post_only = nir_iadd_imm(&b, ord_load, 42);
+   nir_end_invocation_interlock(&b);
+   nir_store_output(&b, post_only, zero, .write_mask = 1);
+
+   nir_validate_shader(b.shader, "before shrink_interlock");
+   require(nak_nir_shrink_interlock(b.shader), "shrink_interlock made no progress");
+   nir_validate_shader(b.shader, "after shrink_interlock");
+
+   /* Count how many non-writeable SSBO loads remain between begin and end. */
+   bool inside = false;
+   unsigned ro_inside = 0;
+   unsigned ord_inside = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_begin_invocation_interlock) {
+            inside = true;
+         } else if (intr->intrinsic == nir_intrinsic_end_invocation_interlock) {
+            inside = false;
+         } else if (inside && intr->intrinsic == nir_intrinsic_load_ssbo) {
+            if (nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE)
+               ro_inside++;
+            else
+               ord_inside++;
+         }
+      }
+   }
+   require(ro_inside == 0, "non-writeable loads remained inside interlock");
+   require(ord_inside == 1, "ordered load must remain inside interlock");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -336,8 +488,10 @@ main(void)
    half_phis();
    widened_half_curve();
    widened_half_min_max();
+   partial_loop_unroll_tests();
+   shrink_interlock_tests();
    require(strips(1u << 1), "a half target's output kept its rounding");
    require(!strips(1u << 0), "another target's output lost its rounding");
-   printf("%u float tests, 3 half target outputs, 2 phis, a half curve, a half clamp and 2 strips passed\n", n);
+   printf("%u float tests, 3 half target outputs, 2 phis, a half curve, a half clamp, partial unroll, shrink interlock and 2 strips passed\n", n);
    return 0;
 }

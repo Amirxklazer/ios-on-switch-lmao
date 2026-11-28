@@ -214,12 +214,60 @@ fn generate_order(
     (instr_order, u64::from(current_cycle))
 }
 
+fn boost_branch_induction_priority(g: &mut DepGraph, instrs: &[Instr]) {
+    const INDUCTION_PRIORITY_BOOST: u32 = 32;
+    let mut pred_producers = vec![false; instrs.len()];
+    let mut induction_producers = vec![false; instrs.len()];
+
+    for (ip, instr) in instrs.iter().enumerate() {
+        let is_branch_pred = matches!(
+            instr.op,
+            Op::ISetP(_)
+                | Op::FSetP(_)
+                | Op::HSetP2(_)
+                | Op::PSetP(_)
+                | Op::PLop3(_)
+        ) && g.nodes[ip].outgoing_edges.iter().any(|e| {
+            matches!(
+                instrs[e.head_idx].op,
+                Op::Bra(_) | Op::Brk(_) | Op::Cont(_) | Op::Exit(_)
+            ) && e.label.latency > 0
+        });
+        if is_branch_pred {
+            pred_producers[ip] = true;
+        }
+    }
+
+    for (ip, instr) in instrs.iter().enumerate() {
+        if matches!(
+            instr.op,
+            Op::IAdd2(_) | Op::IAdd3(_) | Op::Lea(_)
+        ) && g.nodes[ip]
+            .outgoing_edges
+            .iter()
+            .any(|e| pred_producers[e.head_idx] && e.label.latency > 0)
+        {
+            induction_producers[ip] = true;
+        }
+    }
+
+    for ip in 0..instrs.len() {
+        if pred_producers[ip] || induction_producers[ip] {
+            g.nodes[ip].label.cycles_to_end = g.nodes[ip]
+                .label
+                .cycles_to_end
+                .saturating_add(INDUCTION_PRIORITY_BOOST);
+        }
+    }
+}
+
 fn sched_buffer(
     sm: &ShaderModelInfo,
     instrs: Vec<Instr>,
 ) -> (impl Iterator<Item = Instr> + use<>, u64) {
     let mut g = generate_dep_graph(sm, &instrs);
     let init_ready_list = calc_statistics(&mut g);
+    boost_branch_induction_priority(&mut g, &instrs);
     // save_graphviz(&instrs, &g).unwrap();
     g.reverse();
     let (new_order, cycle_count) = generate_order(&mut g, init_ready_list);
@@ -266,5 +314,97 @@ impl Shader<'_> {
         for f in &mut self.functions {
             self.info.num_static_cycles += f.opt_instr_sched_postpass(self.sm);
         }
+    }
+}
+
+#[cfg(all(test, nak_host_tests))]
+mod postpass_sched_tests {
+    use super::*;
+
+    fn gpr(r: u32) -> RegRef {
+        RegRef::new(RegFile::GPR, r, 1)
+    }
+
+    fn pred(p: u32) -> RegRef {
+        RegRef::new(RegFile::Pred, p, 1)
+    }
+
+    fn ffma(dst: u32, a: u32, b: u32, c: u32) -> Instr {
+        Instr::new(OpFFma {
+            dst: Dst::Reg(gpr(dst)),
+            srcs: [
+                Src::from(gpr(a)),
+                Src::from(gpr(b)),
+                Src::from(gpr(c)),
+            ],
+            dnz: false,
+            ftz: false,
+            rnd_mode: FRndMode::NearestEven,
+            saturate: false,
+        })
+    }
+
+    #[test]
+    fn loop_induction_and_isetp_hoist_ahead_of_independent_ffmas() {
+        let sm = ShaderModelInfo::new(53, 64);
+        let mut labels = LabelAllocator::new();
+        let target = labels.alloc();
+
+        let mut bra = Instr::new(OpBra {
+            target,
+            cond: SrcRef::True.into(),
+        });
+        bra.pred = Pred {
+            pred_ref: PredRef::Reg(pred(0)),
+            pred_inv: false,
+        };
+
+        let instrs = vec![
+            ffma(10, 10, 20, 21),
+            ffma(11, 11, 20, 21),
+            ffma(12, 12, 20, 21),
+            ffma(13, 13, 20, 21),
+            ffma(14, 14, 20, 21),
+            ffma(15, 15, 20, 21),
+            Instr::new(OpIAdd2 {
+                dst: Dst::Reg(gpr(2)),
+                carry_out: Dst::None,
+                srcs: [Src::from(gpr(2)), Src::from(1u32)],
+            }),
+            Instr::new(OpISetP {
+                dst: Dst::Reg(pred(0)),
+                set_op: PredSetOp::And,
+                cmp_op: IntCmpOp::Lt,
+                cmp_type: IntCmpType::I32,
+                ex: false,
+                srcs: [Src::from(gpr(2)), Src::from(gpr(3))],
+                accum: SrcRef::True.into(),
+                low_cmp: SrcRef::True.into(),
+            }),
+            bra,
+        ];
+
+        let (scheduled, _cycles) = sched_buffer(&sm, instrs);
+        let out: Vec<Instr> = scheduled.collect();
+
+        let iadd_pos = out
+            .iter()
+            .position(|i| matches!(i.op, Op::IAdd2(_)))
+            .expect("IAdd2 present");
+        let isetp_pos = out
+            .iter()
+            .position(|i| matches!(i.op, Op::ISetP(_)))
+            .expect("ISetP present");
+        let bra_pos = out
+            .iter()
+            .position(|i| matches!(i.op, Op::Bra(_)))
+            .expect("Bra present");
+
+        assert_eq!(bra_pos, out.len() - 1);
+        assert!(iadd_pos < isetp_pos);
+        assert!(
+            bra_pos - isetp_pos >= 5,
+            "ISetP must hoist ahead of independent FFMAs (got iadd={iadd_pos}, isetp={isetp_pos}, bra={bra_pos})"
+        );
     }
 }

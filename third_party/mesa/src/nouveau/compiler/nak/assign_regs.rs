@@ -4,7 +4,7 @@
 use crate::api::{GetDebugFlags, DEBUG};
 use crate::ir::*;
 use crate::liveness::{BlockLiveness, Liveness, SimpleLiveness};
-use crate::reg_banks::{bank, defines_values_out, BankPartners, NUM_BANKS};
+use crate::reg_banks::{bank, BankPartners, NUM_BANKS};
 
 use compiler::bitset::BitSet;
 use compiler::union_find::UnionFind;
@@ -154,12 +154,12 @@ impl SSAUseMap {
     pub fn for_block(
         b: &BasicBlock,
         bank_sm: Option<u8>,
-        live_out: impl Fn(&SSAValue) -> bool,
+        loop_depth: usize,
     ) -> SSAUseMap {
         let mut am = SSAUseMap {
             ssa_map: Default::default(),
             banks: bank_sm
-                .and_then(|sm| BankPartners::for_block(b, sm, live_out)),
+                .and_then(|sm| BankPartners::for_block(b, sm, loop_depth)),
             fixed_regs: Default::default(),
         };
         am.add_block(b);
@@ -183,13 +183,11 @@ impl SSAUseMap {
 struct PhiWebs {
     uf: UnionFind<SSAValue, FxBuildHasher>,
     assignments: FxHashMap<SSAValue, u32>,
-    members: FxHashSet<SSAValue>,
 }
 
 impl PhiWebs {
     pub fn new(f: &Function) -> Self {
         let mut uf = UnionFind::new();
-        let mut members = FxHashSet::default();
 
         // Populate uf with phi equivalence classes
         //
@@ -220,8 +218,6 @@ impl PhiWebs {
                     assert_eq!(b.comps(), 1);
 
                     uf.union(a[0], b[0]);
-                    members.insert(a[0]);
-                    members.insert(b[0]);
                 }
             }
         }
@@ -229,12 +225,7 @@ impl PhiWebs {
         PhiWebs {
             uf,
             assignments: Default::default(),
-            members,
         }
-    }
-
-    pub fn contains(&self, ssa: SSAValue) -> bool {
-        self.members.contains(&ssa)
     }
 
     pub fn get(&mut self, ssa: SSAValue) -> Option<u32> {
@@ -502,12 +493,12 @@ impl RegAllocator {
         if let Some(banks) = sum
             .banks
             .as_ref()
-            .filter(|_| !sum.has_placed_use(ssa) && !phi_webs.contains(ssa))
+            .filter(|_| !sum.has_placed_use(ssa))
         {
-            let taken = banks.taken_banks(ssa, ip, |p| self.try_get_reg(p));
-            if taken != 0 {
+            let costs = banks.bank_costs(ssa, ip, |p| self.try_get_reg(p));
+            if costs.iter().any(|&c| c > 0) {
                 if let Some(reg) =
-                    self.try_find_unused_reg_outside(taken, &sum.fixed_regs)
+                    self.try_find_best_bank_reg(&costs, &sum.fixed_regs)
                 {
                     self.assign_reg(ssa, reg);
                     return reg;
@@ -522,22 +513,27 @@ impl RegAllocator {
         reg
     }
 
-    /// The lowest unused register whose bank is not in `taken` (one bit a
-    /// bank), leaving alone the registers the block's fixed-register uses
-    /// (its outputs) wait for.
-    fn try_find_unused_reg_outside(
+    /// The unused register minimizing `(costs[bank(reg)], reg)` while leaving
+    /// alone registers reserved for fixed-register outputs in the block.
+    fn try_find_best_bank_reg(
         &self,
-        taken: u32,
+        costs: &[u64; NUM_BANKS as usize],
         fixed: &FxHashSet<u32>,
     ) -> Option<u32> {
-        if taken.count_ones() == NUM_BANKS {
-            return None;
+        let mut best: Option<(u64, u32)> = None;
+        for reg in 0..self.num_regs {
+            if self.reg_is_used(reg) || fixed.contains(&reg) {
+                continue;
+            }
+            let cost = costs[bank(reg) as usize];
+            if best.is_none_or(|(best_cost, _)| cost < best_cost) {
+                best = Some((cost, reg));
+                if cost == 0 {
+                    break;
+                }
+            }
         }
-        (0..self.num_regs).find(|&reg| {
-            !self.reg_is_used(reg)
-                && taken & (1 << bank(reg)) == 0
-                && !fixed.contains(&reg)
-        })
+        best.map(|(_, reg)| reg)
     }
 }
 
@@ -1341,6 +1337,7 @@ impl AssignRegsBlock {
         pred_ra: Option<&PerRegFile<RegAllocator>>,
         phi_webs: &mut PhiWebs,
         bank_sm: Option<u8>,
+        loop_depth: usize,
     ) {
         // Populate live in from the register file we're handed.  We'll add more
         // live in when we process the OpPhiDst, if any.
@@ -1361,7 +1358,7 @@ impl AssignRegsBlock {
             }
         }
 
-        let sum = SSAUseMap::for_block(b, bank_sm, |ssa| bl.is_live_out(ssa));
+        let sum = SSAUseMap::for_block(b, bank_sm, loop_depth);
 
         let mut instrs = Vec::new();
         let mut srcs_killed = KillSet::new();
@@ -1597,24 +1594,15 @@ impl Shader<'_> {
             let bl = live.block_live(b_idx);
 
             let mut arb = AssignRegsBlock::new(&limit, tmp_gprs);
-            // A block flowing into a merge must leave the values it defines
-            // for later blocks where the merge expects them, so those keep
-            // first-fit registers
-            let into_merge = f
-                .blocks
-                .succ_indices(b_idx)
-                .iter()
-                .any(|&s| f.blocks.pred_indices(s).len() > 1);
-            let leaves =
-                defines_values_out(&f.blocks[b_idx], |ssa| bl.is_live_out(ssa));
-            let bank_sm = (self.sm.reg_banks() && (!into_merge || !leaves))
-                .then_some(self.sm.sm());
+            let bank_sm = self.sm.reg_banks().then_some(self.sm.sm());
+            let loop_depth = f.blocks.loop_depth(b_idx);
             arb.first_pass(
                 &mut f.blocks[b_idx],
                 bl,
                 pred_ra,
                 &mut phi_webs,
                 bank_sm,
+                loop_depth,
             );
 
             assert!(blocks.len() == b_idx);

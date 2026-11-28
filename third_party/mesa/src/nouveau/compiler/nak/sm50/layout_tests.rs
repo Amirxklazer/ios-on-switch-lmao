@@ -92,7 +92,7 @@ fn a_block_starts_in_the_group_its_predecessor_ends_in() {
     assert_eq!(bra >> 48, 0xe240);
     assert_eq!((bra >> 20) & 0xff_ffff, 0, "the branch lands on 0x10");
     assert_eq!(exit >> 48, 0xe300);
-    assert_eq!((stall(&code, 0x08), stall(&code, 0x10)), (13, 15));
+    assert_eq!((stall(&code, 0x08), stall(&code, 0x10)), (5, 15));
 }
 
 #[test]
@@ -102,4 +102,104 @@ fn no_instruction_address_is_a_scheduling_word() {
         assert_ne!(instr_address(n) % 32, 0);
         assert_eq!(instr_address(n + 1) - instr_address(n), step);
     }
+}
+
+fn reg(i: u32, comps: u8) -> RegRef {
+    RegRef::new(RegFile::GPR, i, comps)
+}
+
+fn fadd(dst: u32, a: u32, b: u32) -> Instr {
+    Instr::new(OpFAdd {
+        dst: reg(dst, 1).into(),
+        srcs: [reg(a, 1).into(), reg(b, 1).into()],
+        saturate: false,
+        rnd_mode: FRndMode::NearestEven,
+        ftz: false,
+    })
+}
+
+fn ldg_instr(dst: u32, addr: u32) -> Instr {
+    Instr::new(OpLd {
+        dst: reg(dst, 1).into(),
+        addr: reg(addr, 2).into(),
+        uniform_addr: SrcRef::Zero.into(),
+        pred: SrcRef::True.into(),
+        offset: 0,
+        stride: OffsetStride::X1,
+        access: MemAccess {
+            mem_type: MemType::B32,
+            space: MemSpace::Global(MemAddrType::A64),
+            order: MemOrder::Strong(MemScope::GPU),
+            eviction_priority: MemEvictionPriority::Normal,
+        },
+    })
+}
+
+#[test]
+fn sm53_dual_issue_pairs_independent_pipes_and_respects_hazards_and_boundaries() {
+    let sm_info = ShaderModelInfo::new(53, 64);
+    let mut labels = LabelAllocator::new();
+
+    // Valid pair at slot 0: FADD (r10=bank2, r11=bank3) + LDG (r12..13=bank0..1).
+    let mut s = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![fadd(0, 10, 11), ldg_instr(1, 12), Instr::new(OpExit {})],
+        }],
+    );
+    s.calc_instr_deps();
+    let instrs = &s.functions[0].blocks[0].instrs;
+    assert_eq!(instrs[0].deps.delay, 0);
+    assert!(instrs[0].deps.yld);
+    assert!(instrs[1].deps.delay >= 1);
+    let code = encode_sm50_shader(&ShaderModel50::new(53), &s);
+    assert_eq!(word(&code, 0) & 0x1f, 0x10);
+
+    // RAW dependency must NOT dual-issue: FADD writes r12, LDG reads r12..13.
+    let mut s_raw = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![fadd(12, 10, 11), ldg_instr(1, 12), Instr::new(OpExit {})],
+        }],
+    );
+    s_raw.calc_instr_deps();
+    assert!(s_raw.functions[0].blocks[0].instrs[0].deps.delay >= 1);
+
+    // Register bank conflict must NOT dual-issue: FADD reads r8 (bank0), LDG reads r12 (bank0).
+    let mut s_bank = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![fadd(0, 8, 11), ldg_instr(1, 12), Instr::new(OpExit {})],
+        }],
+    );
+    s_bank.calc_instr_deps();
+    assert!(s_bank.functions[0].blocks[0].instrs[0].deps.delay >= 1);
+
+    // Slot 2 boundary must NOT dual-issue across scheduling word: pad slots 0 and 1 with
+    // same-pipe FADDs so FADD at slot 2 cannot pair with LDG at slot 3 (next bundle slot 0).
+    let mut s_slot2 = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![
+                fadd(2, 14, 15),
+                fadd(3, 14, 15),
+                fadd(0, 10, 11),
+                ldg_instr(1, 12),
+                Instr::new(OpExit {}),
+            ],
+        }],
+    );
+    s_slot2.calc_instr_deps();
+    assert!(
+        s_slot2.functions[0].blocks[0].instrs[2].deps.delay >= 1,
+        "slot 2 must never dual-issue across control-word boundary"
+    );
 }

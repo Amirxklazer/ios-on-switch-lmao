@@ -541,3 +541,21 @@ rust_test(
     },
     deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
+
+rust_test(
+    name = "coherent_scope_test",
+    args = [
+        "spirv::builder::tests::coherent_",
+        "lower::sync::memory_model::tests::",
+        "lower::arith::extended_range::table::tests::",
+        "lower::sampler::bicubic::tests::",
+        "lower::sampler::constexpr::tests::",
+        "lower::simd::tests::",
+        "--skip",
+        "the_vulkan_model_is_checked_against_the_profile",
+    ],
+    compile_data = glob(["tests/**"]),
+    crate = ":metal2vulkan",
+    data = ["//third_party/m2v:translation_test_inputs"],
+    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+)

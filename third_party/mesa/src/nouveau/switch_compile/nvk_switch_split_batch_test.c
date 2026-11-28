@@ -255,6 +255,110 @@ test_local_array(unsigned index, bool branch, unsigned replacement)
    ralloc_free(b.shader);
 }
 
+static void
+test_far_ubo_and_uniform_if_phi(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "split-if-phi");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *sel = nir_ldc_nv(&b, 1, 32, zero, zero, .base = PUSH_START, .align_mul = 4);
+   nir_def *ubo_a = nir_ldc_nv(&b, 1, 32, nir_imm_int(&b, 1), zero, .base = 0, .align_mul = 4);
+   nir_def *ubo_b = nir_ldc_nv(&b, 1, 32, nir_imm_int(&b, 1), zero, .base = 4, .align_mul = 4);
+
+   nir_push_if(&b, nir_ine_imm(&b, sel, 0));
+   nir_def *then_v = nir_iadd_imm(&b, ubo_a, 10);
+   nir_push_else(&b, NULL);
+   nir_def *else_v = nir_iadd_imm(&b, ubo_b, 20);
+   nir_pop_if(&b, NULL);
+   nir_def *merged = nir_if_phi(&b, then_v, else_v);
+
+   nir_def *pixel = nir_load_frag_coord(&b);
+   nir_def *out = nir_iadd(&b, merged, nir_f2u32(&b, nir_channel(&b, pixel, 0)));
+   nir_store_output(&b, out, zero, .write_mask = 1);
+   nir_validate_shader(b.shader, "before uniform if split");
+
+   struct nvk_cbuf_map map = {.cbuf_count = 2};
+   map.cbufs[0].type = NVK_CBUF_TYPE_ROOT_DESC;
+   map.cbufs[1].type = NVK_CBUF_TYPE_UBO_DESC;
+   map.cbufs[1].desc_set = 0;
+   map.cbufs[1].desc_offset = 0x400; /* far set-0 UBO */
+
+   struct switch_nvk_split_nir split_out;
+   if (!switch_nvk_split_nir(b.shader, &map, &split_out)) {
+      fprintf(stderr, "far set-0 UBO + uniform if/phi failed to split\n");
+      abort();
+   }
+
+   /* The dead per-draw if must be gone from the rewritten fragment shader. */
+   nir_function_impl *fs_impl = nir_shader_get_entrypoint(split_out.fs);
+   foreach_list_typed(nir_cf_node, node, node, &fs_impl->body) {
+      if (node->type == nir_cf_node_if) {
+         fprintf(stderr, "dead per-draw if remained in split fragment shader\n");
+         abort();
+      }
+   }
+
+   /* Fold the generated prologue on both branches. */
+   struct model m = {0};
+   put(m.header, RECORD_VA, 8);
+   put(m.header + 8, 2, 4);
+   put(m.header + 12, SWITCH_SPLIT_BATCH_RECORD_BYTES, 4);
+   for (unsigned row = 0; row < 2; row++) {
+      m.size[row] = 16;
+      put(m.records[row], row, 4); /* sel = 0 on row 0, sel = 1 on row 1 */
+      put(m.records[row] + SWITCH_SPLIT_FRONTIER_ADDRESS, FRONTIER_VA + 256 * row, 8);
+      put(m.records[row] + SWITCH_SPLIT_BATCH_BUFFERS + 16, SOURCE_VA + 0x1000 * row, 8);
+      put(m.records[row] + SWITCH_SPLIT_BATCH_BUFFERS + 24, m.size[row], 4);
+      put(m.input[row] + 0, 100 + row, 4); /* ubo_a */
+      put(m.input[row] + 4, 200 + row, 4); /* ubo_b */
+   }
+   run(split_out.prologue, &m, 0);
+   run(split_out.prologue, &m, 1);
+
+   uint32_t got0 = 0, got1 = 0;
+   for (unsigned i = 0; i < 4; i++) {
+      got0 |= (uint32_t)m.output[0][i] << (8 * i);
+      got1 |= (uint32_t)m.output[1][i] << (8 * i);
+   }
+   if (got0 != 220 || got1 != 111) {
+      fprintf(stderr, "uniform if/phi folded wrong outputs: got (%u, %u), want (220, 111)\n",
+              got0, got1);
+      abort();
+   }
+
+   ralloc_free(split_out.fs);
+   ralloc_free(split_out.prologue);
+   ralloc_free(b.shader);
+}
+
+static void
+test_occupancy_wins(void)
+{
+   /* Same 8-GPR occupancy bucket (28 vs 30 GPRs -> both 64 warps/SM on GM20B) wins. */
+   struct nak_shader_info whole = {.num_instrs = 100, .num_static_cycles = 200, .num_gprs = 28};
+   struct nak_shader_info part = {.num_instrs = 80, .num_static_cycles = 180, .num_gprs = 30};
+   if (!switch_split_wins(&whole, &part)) {
+      fprintf(stderr, "same-occupancy GPR increase was rejected\n");
+      abort();
+   }
+
+   /* Crossing an occupancy cliff (32 -> 40 GPRs: 64 -> 48 warps/SM) without big cycle win loses. */
+   struct nak_shader_info cliff_whole = {.num_instrs = 100, .num_static_cycles = 200, .num_gprs = 32};
+   struct nak_shader_info cliff_part = {.num_instrs = 90, .num_static_cycles = 180, .num_gprs = 40};
+   if (switch_split_wins(&cliff_whole, &cliff_part)) {
+      fprintf(stderr, "occupancy-losing split without sufficient cycle savings should not win\n");
+      abort();
+   }
+
+   /* Crossing an occupancy cliff WITH large cycle win (>10% occupancy-adjusted) wins. */
+   cliff_part.num_static_cycles = 120;
+   if (!switch_split_wins(&cliff_whole, &cliff_part)) {
+      fprintf(stderr, "high-cycle-saving split should win despite lower occupancy\n");
+      abort();
+   }
+}
+
 int
 main(void)
 {
@@ -266,7 +370,9 @@ main(void)
          test_local_array(index, branch, 7);
          test_local_array(index, branch, 113);
       }
+   test_far_ubo_and_uniform_if_phi();
+   test_occupancy_wins();
    glsl_type_singleton_decref();
-   puts("33 batched NIR records, 31 inactive lanes, bounded partial and unaligned reads passed");
+   puts("33 batched NIR records, 31 inactive lanes, far UBO, uniform if/phi, occupancy wins passed");
    return 0;
 }

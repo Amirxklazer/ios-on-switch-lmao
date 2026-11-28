@@ -134,12 +134,9 @@ vectorize_filter_cb(const nir_instr *instr, const void *data)
    case nir_op_fsign:
    case nir_op_fsat:
       return bit_size == 16 ? 2 : 1;
-   /* ios-on-switch-lmao: SM53's half min and max select a register, one
-    * half at a time (nak/from_nir.rs)
-    */
    case nir_op_fmax:
    case nir_op_fmin:
-      return bit_size == 16 && (nak->sm < 53 || nak->sm >= 70) ? 2 : 1;
+      return bit_size == 16 ? 2 : 1;
    default:
       return 1;
    }
@@ -239,6 +236,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
       LOOP_OPT(nir, nir_opt_phi_to_bool);
       if (nir->options->max_unroll_iterations != 0) {
          LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_loop_unroll);
+         LOOP_OPT_NOT_IDEMPOTENT(nir, nak_nir_opt_loop_unroll_partial);
       }
       LOOP_OPT(nir, nir_opt_remove_phis);
       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_gcm, false);

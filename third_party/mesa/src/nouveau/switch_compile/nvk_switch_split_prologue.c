@@ -68,30 +68,96 @@ store_frontier(struct prologue *p, nir_def *value, uint32_t at)
 }
 
 static void
-build_prologue_body(struct split *s, struct prologue *p)
+emit_frontier_stores(struct split *s, struct prologue *p, nir_def *def)
+{
+   if (!BITSET_TEST(s->frontier, def->index))
+      return;
+   nir_def *v = _mesa_hash_table_search(p->remap, def)->data;
+   const nir_component_mask_t read = nir_def_components_read(def);
+   u_foreach_bit(c, read)
+      store_frontier(p, nir_channel(&p->b, v, c),
+                     s->slot[def->index] + c * slot_bytes(def));
+}
+
+static nir_def *
+phi_src_for_pred(nir_phi_instr *phi, nir_block *pred)
+{
+   nir_foreach_phi_src(src, phi) {
+      if (src->pred == pred)
+         return src->src.ssa;
+   }
+   UNREACHABLE("missing phi predecessor");
+}
+
+static void
+build_prologue_cf_list(struct split *s, struct prologue *p, struct exec_list *list)
 {
    nir_builder *b = &p->b;
-   nir_foreach_block(block, s->impl) {
-      nir_foreach_instr(instr, block) {
-         nir_def *def = nir_instr_def(instr);
-         if (def == NULL || !BITSET_TEST(s->computed, def->index))
-            continue;
-         if (instr->type == nir_instr_type_intrinsic) {
-            nir_def *v = prologue_ldc(s, p, nir_instr_as_intrinsic(instr));
-            _mesa_hash_table_insert(p->remap, def, v);
-         } else {
-            nir_instr *copy = nir_instr_clone_deep(b->shader, instr, p->remap);
-            nir_builder_instr_insert(b, copy);
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_phi)
+               continue;
+            nir_def *def = nir_instr_def(instr);
+            if (def == NULL || !BITSET_TEST(s->computed, def->index))
+               continue;
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_def *v = prologue_ldc(s, p, nir_instr_as_intrinsic(instr));
+               _mesa_hash_table_insert(p->remap, def, v);
+            } else {
+               nir_instr *copy = nir_instr_clone_deep(b->shader, instr, p->remap);
+               nir_builder_instr_insert(b, copy);
+            }
+            emit_frontier_stores(s, p, def);
          }
-         if (!BITSET_TEST(s->frontier, def->index))
-            continue;
-         nir_def *v = _mesa_hash_table_search(p->remap, def)->data;
-         const nir_component_mask_t read = nir_def_components_read(def);
-         u_foreach_bit(c, read)
-            store_frontier(p, nir_channel(b, v, c),
-                           s->slot[def->index] + c * slot_bytes(def));
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (s->computed_ifs != NULL && _mesa_set_search(s->computed_ifs, nif)) {
+            nir_def *cond = _mesa_hash_table_search(p->remap, nif->condition.ssa)->data;
+            nir_if *pro_if = nir_push_if(b, cond);
+            build_prologue_cf_list(s, p, &nif->then_list);
+            nir_push_else(b, pro_if);
+            build_prologue_cf_list(s, p, &nif->else_list);
+            nir_pop_if(b, pro_if);
+
+            nir_block *after = nir_cf_node_as_block(nir_cf_node_next(node));
+            nir_block *orig_then = nir_if_last_then_block(nif);
+            nir_block *orig_else = nir_if_last_else_block(nif);
+            nir_foreach_phi(phi, after) {
+               if (!BITSET_TEST(s->computed, phi->def.index))
+                  continue;
+               nir_def *tval =
+                  _mesa_hash_table_search(p->remap, phi_src_for_pred(phi, orig_then))->data;
+               nir_def *eval =
+                  _mesa_hash_table_search(p->remap, phi_src_for_pred(phi, orig_else))->data;
+               nir_def *v = nir_if_phi(b, tval, eval);
+               _mesa_hash_table_insert(p->remap, &phi->def, v);
+            }
+            nir_foreach_phi(phi, after)
+               emit_frontier_stores(s, p, &phi->def);
+         } else {
+            build_prologue_cf_list(s, p, &nif->then_list);
+            build_prologue_cf_list(s, p, &nif->else_list);
+         }
+         break;
+      }
+      case nir_cf_node_loop:
+         build_prologue_cf_list(s, p, &nir_cf_node_as_loop(node)->body);
+         break;
+      default:
+         UNREACHABLE("unknown cf node");
       }
    }
+}
+
+static void
+build_prologue_body(struct split *s, struct prologue *p)
+{
+   build_prologue_cf_list(s, p, &s->impl->body);
 }
 
 static bool

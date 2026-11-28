@@ -195,6 +195,7 @@ mesa_cc_library(
     sources = [
         "nvk_switch_split_batch_test.c",
         "nvk_switch_split_fold.c",
+        "nvk_switch_split_nir.c",
         "nvk_switch_split_prologue.c",
     ],
 )

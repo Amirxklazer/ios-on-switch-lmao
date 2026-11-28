@@ -805,11 +805,15 @@ impl BlockDelayScheduler<'_> {
         }
     }
 
-    fn process_instr(&mut self, loc: InstrIdx, reg_uses: &mut DelayRegTracker) {
+    fn process_instr(
+        &mut self,
+        loc: InstrIdx,
+        reg_uses: &mut DelayRegTracker,
+        exec_step: u32,
+    ) {
         let instr = &self.f[loc];
 
-        let mut min_start =
-            self.current_cycle + self.sm.exec_latency(&instr.op);
+        let mut min_start = self.current_cycle + exec_step;
 
         // Wait on rd/wr barriers
         if let Some(bar) = instr.deps.rd_bar() {
@@ -914,7 +918,192 @@ impl BlockDelayScheduler<'_> {
     }
 }
 
-fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaxwellPipe {
+    None,
+    Alu,
+    SfuCvt,
+    LdSt,
+    Tex,
+}
+
+fn maxwell_pipe(op: &Op) -> MaxwellPipe {
+    match op {
+        Op::FAdd(_)
+        | Op::FMul(_)
+        | Op::FFma(_)
+        | Op::FMnMx(_)
+        | Op::FSet(_)
+        | Op::FSetP(_)
+        | Op::HAdd2(_)
+        | Op::HMul2(_)
+        | Op::HFma2(_)
+        | Op::HSetP2(_)
+        | Op::IAdd2(_)
+        | Op::IAdd3(_)
+        | Op::IMnMx(_)
+        | Op::ISetP(_)
+        | Op::Lea(_)
+        | Op::Lop2(_)
+        | Op::Lop3(_)
+        | Op::Shf(_)
+        | Op::Shl(_)
+        | Op::Shr(_)
+        | Op::Sel(_)
+        | Op::Prmt(_)
+        | Op::PopC(_)
+        | Op::Flo(_)
+        | Op::Bfe(_)
+        | Op::IMul(_)
+        | Op::Xmad(_)
+        | Op::PSetP(_)
+        | Op::Copy(_)
+        | Op::Mov(_) => MaxwellPipe::Alu,
+        Op::MuFu(_)
+        | Op::Rro(_)
+        | Op::F2F(_)
+        | Op::F2I(_)
+        | Op::I2F(_)
+        | Op::I2I(_) => MaxwellPipe::SfuCvt,
+        Op::Ld(_)
+        | Op::St(_)
+        | Op::Ldc(_)
+        | Op::SuLd(_)
+        | Op::SuSt(_)
+        | Op::Atom(_)
+        | Op::SuAtom(_)
+        | Op::ALd(_)
+        | Op::ASt(_)
+        | Op::Ipa(_)
+        | Op::S2R(_)
+        | Op::Shfl(_) => MaxwellPipe::LdSt,
+        Op::Tex(_)
+        | Op::Tld(_)
+        | Op::Tld4(_)
+        | Op::Tmml(_)
+        | Op::Txd(_)
+        | Op::Txq(_) => MaxwellPipe::Tex,
+        _ => MaxwellPipe::None,
+    }
+}
+
+fn reg_ref_overlaps(a: RegRef, b: RegRef) -> bool {
+    if a.file() != b.file() {
+        return false;
+    }
+    let a_end = a.base_idx() + u32::from(a.comps());
+    let b_end = b.base_idx() + u32::from(b.comps());
+    a.base_idx() < b_end && b.base_idx() < a_end
+}
+
+fn collect_instr_rw(instr: &Instr) -> (Vec<RegRef>, Vec<RegRef>, bool) {
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    let mut reads_cbuf = false;
+
+    if let PredRef::Reg(r) = instr.pred.pred_ref {
+        reads.push(r);
+    }
+    for src in instr.srcs() {
+        match src.src_ref {
+            SrcRef::Reg(r) => reads.push(r),
+            SrcRef::CBuf(_) => reads_cbuf = true,
+            _ => {}
+        }
+    }
+    for dst in instr.dsts() {
+        if let Dst::Reg(r) = dst {
+            writes.push(*r);
+        }
+    }
+    (reads, writes, reads_cbuf)
+}
+
+fn has_gpr_bank_conflict(reads_a: &[RegRef], reads_b: &[RegRef]) -> bool {
+    let mut seen: [Option<u32>; 4] = [None; 4];
+    for r in reads_a.iter().chain(reads_b.iter()) {
+        if r.file() != RegFile::GPR {
+            continue;
+        }
+        for c in 0..u32::from(r.comps()) {
+            let idx = r.base_idx() + c;
+            if idx == 255 {
+                continue;
+            }
+            let bank = (idx & 3) as usize;
+            match seen[bank] {
+                None => seen[bank] = Some(idx),
+                Some(prev) if prev == idx => {}
+                Some(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+fn can_dual_issue_maxwell(
+    sm: &ShaderModelInfo,
+    a: &Instr,
+    b: &Instr,
+    slot: usize,
+) -> bool {
+    // A dual-issue pair cannot cross Maxwell's 3-instruction control-word boundary.
+    if slot == 2 {
+        return false;
+    }
+    if a.deps.delay != 1 || a.needs_yield() || b.needs_yield() {
+        return false;
+    }
+    if sm.exec_latency(&a.op) != 1 || sm.exec_latency(&b.op) != 1 {
+        return false;
+    }
+    if b.deps.wt_bar_mask != 0 {
+        return false;
+    }
+    if (a.deps.rd_bar().is_some() && b.deps.rd_bar().is_some())
+        || (a.deps.wr_bar().is_some() && b.deps.wr_bar().is_some())
+    {
+        return false;
+    }
+
+    let pa = maxwell_pipe(&a.op);
+    let pb = maxwell_pipe(&b.op);
+    if pa == MaxwellPipe::None
+        || pb == MaxwellPipe::None
+        || pa == pb
+        || (pa != MaxwellPipe::Alu && pb != MaxwellPipe::Alu)
+    {
+        return false;
+    }
+
+    let (ra, wa, cbuf_a) = collect_instr_rw(a);
+    let (rb, wb, cbuf_b) = collect_instr_rw(b);
+    if cbuf_a && cbuf_b {
+        return false;
+    }
+    if wa
+        .iter()
+        .any(|w| rb.iter().any(|r| reg_ref_overlaps(*w, *r)))
+        || ra
+            .iter()
+            .any(|r| wb.iter().any(|w| reg_ref_overlaps(*r, *w)))
+        || wa
+            .iter()
+            .any(|w1| wb.iter().any(|w2| reg_ref_overlaps(*w1, *w2)))
+    {
+        return false;
+    }
+    if has_gpr_bank_conflict(&ra, &rb) {
+        return false;
+    }
+    true
+}
+
+fn solve_instr_cycles(
+    f: &Function,
+    sm: &ShaderModelInfo,
+    dual_first: Option<&[Vec<bool>]>,
+) -> Vec<Vec<u32>> {
     let mut instr_cycles: Vec<Vec<u32>> =
         f.blocks.iter().map(|b| vec![0; b.instrs.len()]).collect();
 
@@ -927,10 +1116,6 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
         .try_into()
         .expect("Latency upper bound too large!");
 
-    // Compute instruction delays using an optimistic backwards data-flow
-    // algorithm.  For back-cycles we assume the best and recompute when
-    // new data is available.  This is yields correct results as long as
-    // the data flow analysis is run until completion.
     BackwardDataflow {
         cfg: &f.blocks,
         block_in: &mut state_in[..],
@@ -941,10 +1126,6 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
             let mut sched = BlockDelayScheduler {
                 sm,
                 f,
-                // Barriers are handled by `assign_barriers`, and it does
-                // not handle cross-block barrier signal/wait.
-                // We can safely assume that no barrier is active at the
-                // start and end of the block
                 bars: [0_u32; 6],
                 current_cycle: 0_u32,
                 instr_cycles: &mut instr_cycles,
@@ -952,15 +1133,20 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
 
             for ip in (0..block.instrs.len()).rev() {
                 let loc = InstrIdx::new(block_idx, ip);
-                sched.process_instr(loc, &mut uses);
+                let is_dual = dual_first
+                    .is_some_and(|df| df[block_idx][ip]);
+                let step = if is_dual {
+                    0
+                } else {
+                    sm.exec_latency(&block.instrs[ip].op)
+                };
+                sched.process_instr(loc, &mut uses, step);
             }
 
-            // Update accumulated delay
             let block_cycles = sched.current_cycle;
             uses.retain(|reg_use| {
                 reg_use.map.retain(|(_rw, k), v| {
                     let overcount = if k.loc.block_idx as usize == block_idx {
-                        // Only instrs before instr_idx must be counted
                         instr_cycles[k.loc.block_idx as usize]
                             [k.loc.instr_idx as usize]
                     } else {
@@ -969,15 +1155,9 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
                     let instr_executed = (block_cycles - overcount)
                         .try_into()
                         .unwrap_or(u8::MAX);
-                    // We only care about the accumulated delay until it
-                    // is bigger than the maximum delay of an instruction.
-                    // after that, it cannot cause hazards.
                     let (added, overflow) =
                         (*v).overflowing_add(instr_executed);
                     *v = added;
-                    // Stop keeping track of entries that happened too
-                    // many cycles "in the future", and cannot affect
-                    // scheduling anymore
                     !overflow && added <= latency_upper_bound
                 });
                 !reg_use.map.is_empty()
@@ -991,18 +1171,74 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
             }
         },
         join: |curr_in, succ_out| {
-            // We start with an optimistic assumption and gradually make it
-            // less optimistic.  So in the join operation we need to keep
-            // the "worst" accumulated latency, that is the lowest one.
-            // i.e. if an instruction has an accumulated latency of 2 cycles,
-            // it can interfere with the next block, while if it had 200 cycles
-            // it's highly unlikely that it could interfere.
             curr_in.merge_with(succ_out, |a, b| {
                 a.merge_with(b, |ai, bi| (*ai).min(*bi))
             });
         },
     }
     .solve();
+
+    instr_cycles
+}
+
+fn apply_maxwell_dual_issue(f: &mut Function, sm: &ShaderModelInfo) {
+    let mut dual_first: Vec<Vec<bool>> =
+        f.blocks.iter().map(|b| vec![false; b.instrs.len()]).collect();
+    let mut any_pair = false;
+    let mut global_idx = 0usize;
+
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut ip = 0usize;
+        while ip + 1 < b.instrs.len() {
+            let slot = (global_idx + ip) % 3;
+            if can_dual_issue_maxwell(sm, &b.instrs[ip], &b.instrs[ip + 1], slot)
+            {
+                dual_first[bi][ip] = true;
+                any_pair = true;
+                ip += 2;
+            } else {
+                ip += 1;
+            }
+        }
+        global_idx += b.instrs.len();
+    }
+
+    if !any_pair {
+        return;
+    }
+
+    // Re-solve exact cross-block and intra-block latencies with dual-issue
+    // pairs taking 0 inter-instruction delay so no prior hazard is violated.
+    let cycles = solve_instr_cycles(f, sm, Some(&dual_first));
+    let max_delay = u32::from(sm.max_instr_delay());
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bc = &cycles[bi];
+        for ip in 0..b.instrs.len() {
+            let d = bc[ip] - bc.get(ip + 1).copied().unwrap_or(0);
+            if d > max_delay {
+                return;
+            }
+        }
+    }
+
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        let bc = &cycles[bi];
+        for (ip, instr) in b.instrs.iter_mut().enumerate() {
+            let d = (bc[ip] - bc.get(ip + 1).copied().unwrap_or(0)) as u8;
+            if dual_first[bi][ip] && d == 0 {
+                instr.deps.delay = 0;
+                // SM50 control-word bit 4 is active-low yield: 1 disables yield,
+                // required on Maxwell when stall == 0 to dual-issue the pair.
+                instr.deps.yld = true;
+            } else {
+                instr.deps.delay = d.max(MIN_INSTR_DELAY);
+            }
+        }
+    }
+}
+
+fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
+    let instr_cycles = solve_instr_cycles(f, sm, None);
 
     // Update the deps.delay for each instruction and compute
     for (bi, b) in f.blocks.iter_mut().enumerate() {
@@ -1061,6 +1297,10 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
             [instr].into()
         }
     });
+
+    if sm.is_maxwell() {
+        apply_maxwell_dual_issue(f, sm);
+    }
 
     min_num_static_cycles
 }

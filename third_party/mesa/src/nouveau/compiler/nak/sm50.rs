@@ -111,14 +111,12 @@ impl ShaderModel for ShaderModel50 {
         false
     }
 
-    // nv50_ir's GM107 scheduler (SchedDataCalculatorGM107::setDelay) and
-    // UAM's, which compiles for GM20B, stall 13 after a branch-class op and 15
-    // after EXIT, BAR and MEMBAR, with no NOP behind either. CCTL and OUT keep
-    // the 15 they had as 13 and a NOP of 2.
+    // Maxwell BRA resolves its target in 5 cycles; SSY/SYNC/BRK/PBK/CONT/PCNT/KILL
+    // stall 13 and EXIT/BAR/MEMBAR/CCTL/OUT stall 15, with no trailing NOP.
     fn exec_latency(&self, op: &Op) -> u32 {
         match op {
-            Op::Bra(_)
-            | Op::SSy(_)
+            Op::Bra(_) => 5,
+            Op::SSy(_)
             | Op::Sync(_)
             | Op::Brk(_)
             | Op::PBk(_)

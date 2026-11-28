@@ -147,6 +147,7 @@ mesa_cc_library(
         "nak_nir_lower_vtg_io.c",
         "nak_nir_mark_lcssa_invariants.c",
         "nak_nir_narrow_half_phis.c",
+        "nak_nir_opt_loop_unroll_partial.c",
         "nak_nir_rematerialize_compares.c",
         "nak_nir_rematerialize_load_const.c",
         "nak_nir_rematerialize_uniforms.c",
@@ -452,6 +453,30 @@ py_test(
     main = "run_host_test.py",
 )
 
+py_test(
+    name = "reg_bank_test",
+    size = "small",
+    srcs = ["run_host_test.py"],
+    args = [
+        "$(rootpath :nak_sm53_half_test_bin)",
+        "reg_banks::reg_bank_tests",
+    ],
+    data = [":nak_sm53_half_test_bin"],
+    main = "run_host_test.py",
+)
+
+py_test(
+    name = "postpass_sched_test",
+    size = "small",
+    srcs = ["run_host_test.py"],
+    args = [
+        "$(rootpath :nak_sm53_half_test_bin)",
+        "opt_instr_sched_postpass::postpass_sched_tests",
+    ],
+    data = [":nak_sm53_half_test_bin"],
+    main = "run_host_test.py",
+)
+
 mesa_cc_library(
     name = "nak_fs_depth_test_objects",
     testonly = True,
@@ -601,6 +626,8 @@ mesa_cc_library(
         "nak_rules_test.c",
         "nak_nir_algebraic.c",
         "nak_nir_narrow_half_phis.c",
+        "nak_nir_opt_loop_unroll_partial.c",
+        "nak_nir_shrink_interlock.c",
         "nak_nir_strip_half_rounding.c",
     ],
 )

@@ -92,6 +92,8 @@ for op in ['fadd', 'fmul']:
             x = ('fneg', ('f2f32', 'a@16')) if na else ('f2f32', 'a@16')
             y = ('fneg', ('f2f32', 'b@16')) if nb else ('f2f32', 'b@16')
             algebraic_lowering += [
+                (('f2f16_rtne', ('~' + op, x, y)),
+                    (op, ('fneg', a) if na else a, ('fneg', b) if nb else b), half_exact),
                 (('f2f16_rtne', (op, x, y)),
                     ('!' + op, ('fneg', a) if na else a, ('fneg', b) if nb else b), half_exact),
             ]

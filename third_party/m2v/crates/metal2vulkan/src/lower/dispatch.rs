@@ -524,7 +524,7 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
     cx.facts.insert(RuntimeFact::ThreadsPerThreadgroup);
     cx.facts.insert(RuntimeFact::LocalSizeLimits);
     cx.facts.insert(RuntimeFact::IndirectGroupCount);
-    if local_size == LocalSizeForm::Flat {
+    if local_size == LocalSizeForm::Flat && !crate::lower::simd::sm53_direct_partial(cx) {
         let req = subgroup::requirement(tier, cx.stage, &cx.profile.fields().subgroup);
         cx.facts.insert(RuntimeFact::LocalSizeConstraint {
             multiple: req.local_size_multiple,

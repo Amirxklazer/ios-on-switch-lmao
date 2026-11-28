@@ -498,23 +498,13 @@ macro_rules! pass {
     }};
 }
 
-fn cost(s: &Shader<'_>) -> (usize, usize) {
-    let instrs: usize = s
-        .functions
-        .iter()
-        .flat_map(|f| f.blocks.iter())
-        .map(|b| b.instrs.len())
-        .sum();
-    (instrs + crate::reg_banks::extra_reads(s), instrs)
-}
-
 fn compile_backend<'a>(
     nak: &nak_compiler,
     nir: &'a nir_shader,
     sm: &'a ShaderModelInfo,
     has_task_shader: bool,
     fs_key: Option<&nak_fs_key>,
-) -> (Shader<'a>, bool) {
+) -> (Shader<'a>, u64) {
     let mut s = nak_shader_from_nir(nak, nir, sm, has_task_shader);
     if let Some(key) = fs_key {
         s.opt_unorm_outputs(key.unorm_targets);
@@ -538,6 +528,9 @@ fn compile_backend<'a>(
     let half_rewrites = if sm53_probe {
         pass!(s, opt_sm53_half_probe)
     } else {
+        if nak.sm >= 53 && nak.sm < 70 {
+            pass!(s, opt_sm53_half_ftz);
+        }
         0
     };
     pass!(s, opt_lop);
@@ -552,7 +545,7 @@ fn compile_backend<'a>(
     pass!(s, opt_dce);
     pass!(s, opt_instr_sched_prepass);
     pass!(s, assign_regs);
-    let moved = crate::reg_banks::moves_values(&s);
+    let parcopy_moves = crate::reg_banks::weighted_parcopy_moves(&s);
     pass!(s, lower_par_copies);
     pass!(s, lower_copy_swap);
     if nak.sm >= 70 {
@@ -567,7 +560,7 @@ fn compile_backend<'a>(
     pass!(s, calc_instr_deps);
 
     s.gather_info();
-    (s, moved)
+    (s, parcopy_moves)
 }
 
 fn nak_compile_shader_internal(
@@ -592,16 +585,19 @@ fn nak_compile_shader_internal(
 
     let sm = ShaderModelInfo::new(nak.sm, nak.warps_per_sm);
     let first_fit = sm.first_fit();
-    let (mut s, moved) =
+    let (mut s, bank_moves) =
         compile_backend(nak, nir, &sm, has_task_shader, fs_key);
-    // Spreading sources over register banks can cost a parallel copy that
-    // first-fit avoids: where the allocation moved any value, compile again
-    // first-fit and keep the cheaper program (an extra MOV and an extra
-    // same-bank read each cost a cycle on GM20B), the shorter on a tie
-    if sm.reg_banks() && moved {
-        let (f, _) =
+    if sm.reg_banks() && bank_moves > 0 {
+        let (f, first_fit_moves) =
             compile_backend(nak, nir, &first_fit, has_task_shader, fs_key);
-        if cost(&f) < cost(&s) {
+        let bank_conflicts = crate::reg_banks::weighted_extra_reads(&s);
+        let first_fit_conflicts = crate::reg_banks::weighted_extra_reads(&f);
+        if !crate::reg_banks::should_keep_bank_alloc(
+            bank_conflicts,
+            first_fit_conflicts,
+            bank_moves,
+            first_fit_moves,
+        ) {
             s = f;
         }
     }

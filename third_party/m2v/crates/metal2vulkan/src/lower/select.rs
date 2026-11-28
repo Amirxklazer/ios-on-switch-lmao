@@ -1631,7 +1631,12 @@ fn finish(
     // selects.
     let model = &p.fields().subgroup;
     let variant = cx.inputs.emulated_simdgroups && stage == Stage::Kernel;
-    let tier = if variant || (cx.entry.lockstep.emulated && stage == Stage::Kernel) {
+    let sm53_partial = simd::sm53_direct_partial(&cx)
+        && subgroup::tier(&cx.simd, stage, model) == Ok(Tier::Direct);
+    let tier = if sm53_partial {
+        cx.facts.insert(RuntimeFact::EmulatedSimdgroups);
+        Tier::Direct
+    } else if variant || (cx.entry.lockstep.emulated && stage == Stage::Kernel) {
         if variant {
             cx.facts.insert(RuntimeFact::EmulatedSimdgroups);
         }
@@ -1665,11 +1670,22 @@ fn finish(
     }
     // A fragment function's group operations run full quads, as Metal runs its helpers.
     simd::full_quads(&mut cx)?;
+    let base_req = subgroup::requirement(tier, stage, &p.fields().subgroup);
     let requirement = SubgroupRequirement {
         // A vertex function's subgroups its driver runs as Metal does without the stage listed: its
         // module needs that fact in place of the stage.
         metal_vertex_simdgroups: cx.families.simd.prefix_lane,
-        ..subgroup::requirement(tier, stage, &p.fields().subgroup)
+        full_subgroups: if sm53_partial {
+            false
+        } else {
+            base_req.full_subgroups
+        },
+        local_size_multiple: if sm53_partial {
+            1
+        } else {
+            base_req.local_size_multiple
+        },
+        ..base_req
     };
     let dispatch = match stage {
         Stage::Kernel | Stage::Object | Stage::Mesh => Some(dispatch::plan_kernel(&mut cx, tier)?),

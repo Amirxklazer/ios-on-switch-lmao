@@ -236,6 +236,49 @@ impl Shader<'_> {
         rewritten
     }
 
+    pub fn opt_sm53_half_ftz(&mut self) -> usize {
+        if self.sm.sm() < 53 || self.sm.sm() >= 70 {
+            return 0;
+        }
+        let mut rewritten = 0;
+        for f in &mut self.functions {
+            for b in &mut f.blocks {
+                for instr in &mut b.instrs {
+                    let Op::F2F(op) = &instr.op else {
+                        continue;
+                    };
+                    if op.src_type == FloatType::F16
+                        && op.dst_type == FloatType::F32
+                        && op.ftz
+                        && !op.integer_rnd
+                        && matches!(&op.src.src_ref, SrcRef::SSA(ssa) if ssa.comps() == 1)
+                        && matches!(&op.dst, Dst::SSA(dst) if dst.comps() == 1)
+                    {
+                        let swizzle = if op.src.src_swizzle == SrcSwizzle::Yy {
+                            SrcSwizzle::Yy
+                        } else {
+                            SrcSwizzle::Xx
+                        };
+                        instr.op = OpHAdd2 {
+                            dst: op.dst.clone(),
+                            srcs: [
+                                op.src.clone().swizzle(swizzle),
+                                Src::ZERO.fneg(),
+                            ],
+                            saturate: false,
+                            ftz: false,
+                            f32: true,
+                            a_f32: false,
+                        }
+                        .into();
+                        rewritten += 1;
+                    }
+                }
+            }
+        }
+        rewritten
+    }
+
     pub fn stamp_sm53_probe(
         &mut self,
         half_rewrites: usize,
@@ -405,6 +448,38 @@ mod sm53_half_tests {
         assert!(matches!(&ops[3].op, Op::F2F(_)));
         assert_eq!(proof_word(1, 0), 0x5353_0100);
         assert_eq!(proof_word(256, usize::MAX), 0x5353_ffff);
+    }
+
+    #[test]
+    fn half_ftz_widening_lowers_only_ftz_f16_to_f32() {
+        let sm = ShaderModelInfo::new(53, 64);
+        let mut alloc = SSAValueAllocator::new();
+        let v: Vec<_> = (0..5).map(|_| alloc.alloc(RegFile::GPR)).collect();
+        let mut ftz_lo = convert(v[1], v[0], false);
+        if let Op::F2F(op) = &mut ftz_lo.op {
+            op.ftz = true;
+        }
+        let mut ftz_hi = convert(v[2], v[0], false);
+        if let Op::F2F(op) = &mut ftz_hi.op {
+            op.ftz = true;
+            op.src = op.src.clone().swizzle(SrcSwizzle::Yy);
+        }
+        let exact = convert(v[3], v[0], false);
+        let narrow = convert(v[4], v[1], true);
+
+        let mut s = shader(&sm, vec![ftz_lo, ftz_hi, exact, narrow]);
+        assert_eq!(s.opt_sm53_half_ftz(), 2);
+        let ops = &s.functions[0].blocks[0].instrs;
+        assert!(matches!(
+            &ops[0].op,
+            Op::HAdd2(h) if h.f32 && !h.a_f32 && h.srcs[0].src_swizzle == SrcSwizzle::Xx
+        ));
+        assert!(matches!(
+            &ops[1].op,
+            Op::HAdd2(h) if h.f32 && !h.a_f32 && h.srcs[0].src_swizzle == SrcSwizzle::Yy
+        ));
+        assert!(matches!(&ops[2].op, Op::F2F(f) if !f.ftz));
+        assert!(matches!(&ops[3].op, Op::F2F(f) if f.dst_type == FloatType::F16));
     }
 }
 
