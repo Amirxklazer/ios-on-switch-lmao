@@ -77,7 +77,7 @@ IOReturn SwitchEMC::retickAction(OSObject *owner, void *, void *, void *, void *
     if (!self->governing)
         return kIOReturnSuccess;
     if (!switchperf::running())
-        self->moveTo(self->count - 1, SWITCH_EMC_REASON_UNTICKED);
+        self->moveTo(self->topRow(), SWITCH_EMC_REASON_UNTICKED);
     self->program();
     return kIOReturnSuccess;
 }

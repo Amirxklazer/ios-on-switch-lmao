@@ -27,7 +27,8 @@ TegraSMMUIdentityTable *TegraSMMURamViewEnv::makeTable()
     }
     bzero(users, TegraSMMUDomain::kEntries * sizeof(uint16_t));
     const uint64_t at = static_cast<uint64_t>(chunkUsed++) * TegraSMMUDomain::kPage;
-    *table = {reinterpret_cast<uint32_t *>(chunk.va + at), chunk.pa + at, 0, users, 0, 0, nullptr, 0, 0, 0, {}};
+    *table = {
+        reinterpret_cast<uint32_t *>(chunk.va + at), chunk.pa + at, 0, users, 0, 0, nullptr, 0, 0, 0, {}, 0, false};
     return table;  // kept for good with its chunk: a view's tables outlive every hold
 }
 

@@ -131,15 +131,41 @@ TEST_F(SmmuFlushRange, ASmallMapAcrossSectionsFlushesOnlyItsPteGroupsAndSections
         << "the table bytes reach memory before the first flush";
 }
 
-// 768 entries (3 MiB = 96 PTC lines > 8): collapses to whole-PTC + whole-ASID TLB flush (2 MMIO writes).
-TEST_F(SmmuFlushRange, AThreeMiBMapCollapsesToWholeAsidFlush)
+// 900 entries (~3.68 MiB 720p framebuffer = 113 PTC lines <= 128): stays targeted and never triggers global PTC_FLUSH_ALL.
+TEST_F(SmmuFlushRange, AThreePointEightMiBFramebufferStaysTargetedWithoutGlobalPtcFlushAll)
 {
-    std::vector<uint64_t> pages(768);
+    std::vector<uint64_t> pages(900);
     for (uint32_t i = 0; i < pages.size(); ++i)
         pages[i] = 0x90000000ULL + i * 4096ULL;
     const uint64_t iova = kWindow + (2ULL << 20);
-    ASSERT_TRUE(domain.map(iova, pages.data(), 768, true));
-    const uintptr_t low = entryVa(iova), high = entryVa(iova + 767 * 4096ULL) + 4;
+    ASSERT_TRUE(domain.map(iova, pages.data(), 900, true));
+    switch_smmu_publish(domain, kAsid, SWITCH_DCACHE_CLEAN);
+
+    unsigned ptcAll = 0, ptcAddr = 0, tlbSection = 0;
+    for (const Event &e : mcAccesses()) {
+        if (e.kind == "write" && e.at == kPtcFlush) {
+            if (e.value & 1u)
+                ++ptcAddr;
+            else
+                ++ptcAll;
+        }
+        if (e.kind == "write" && e.at == kTlbFlush && (e.value & 3u) == kSectionMatch)
+            ++tlbSection;
+    }
+    EXPECT_EQ(ptcAll, 0u) << "a 720p framebuffer must never trigger global PTC_FLUSH_ALL";
+    EXPECT_EQ(ptcAddr, 113u);
+    EXPECT_EQ(tlbSection, 2u);
+}
+
+// 1280 entries (5 MiB = 160 PTC lines > 128): collapses to whole-PTC + whole-ASID TLB flush.
+TEST_F(SmmuFlushRange, AFiveMiBMapCollapsesToWholeAsidFlush)
+{
+    std::vector<uint64_t> pages(1280);
+    for (uint32_t i = 0; i < pages.size(); ++i)
+        pages[i] = 0x90000000ULL + i * 4096ULL;
+    const uint64_t iova = kWindow + (2ULL << 20);
+    ASSERT_TRUE(domain.map(iova, pages.data(), 1280, true));
+    const uintptr_t low = entryVa(iova), high = entryVa(iova + 1279 * 4096ULL) + 4;
     switch_smmu_publish(domain, kAsid, SWITCH_DCACHE_CLEAN);
 
     const std::vector<Event> expected = {mcWrite(kPtcFlush, kPtcNoWaitIdle), mcRead(kPtbAsid),
@@ -255,12 +281,12 @@ TEST_F(SmmuFlushRange, NothingChangedFlushesNothing)
 
 TEST_F(SmmuFlushRange, UnderTheMcLockNothingLocksSleepsWaitsOrAllocates)
 {
-    std::vector<uint64_t> pages(1024);
+    std::vector<uint64_t> pages(1280);
     for (uint32_t i = 0; i < pages.size(); ++i)
         pages[i] = 0x90000000ULL + i * 4096ULL;
-    ASSERT_TRUE(domain.map(kWindow + (3ULL << 20), pages.data(), 1024, true));
+    ASSERT_TRUE(domain.map(kWindow + (3ULL << 20), pages.data(), 1280, true));
     switch_smmu_publish(domain, kAsid, SWITCH_DCACHE_CLEAN);
-    domain.unmap(kWindow + (3ULL << 20), 1024);
+    domain.unmap(kWindow + (3ULL << 20), 1280);
     switch_smmu_publish(domain, kAsid, SWITCH_DCACHE_CLEAN_INVALIDATE);
     ASSERT_TRUE(domain.map(0x40000000, pages.data(), 1, true));
     switch_smmu_publish(domain, kAsid, SWITCH_DCACHE_CLEAN);
@@ -356,7 +382,7 @@ TEST(SmmuFlushRangeFields, AnEntryInAGroupsUpperHalfFlushesTheGroupsBase)
     EXPECT_EQ(io.events, expected);
 }
 
-TEST(SmmuFlushRangeFields, FlushTablesCollapsesAboveEightLines)
+TEST(SmmuFlushRangeFields, FlushTablesStaysTargetedThrough128LinesAndCollapsesAbove)
 {
     struct Recorder {
         std::vector<Event> events;
@@ -373,16 +399,27 @@ TEST(SmmuFlushRangeFields, FlushTablesCollapsesAboveEightLines)
         }
     } io;
 
-    const switch_smmu_table_flush small = {0x90001000ULL, 0xfULL, 0x10000000u};
-    switch_smmu::flushTables(io, 120, &small, 1);
-    EXPECT_EQ(io.events.size(), 1u + 8u + 1u + 1u);
+    const switch_smmu_table_flush fullTable = {0x90001000ULL, ~0ULL, 0x10000000u};
+    switch_smmu::flushTables(io, 120, &fullTable, 1);
+    EXPECT_EQ(io.events.size(), 1u + 128u + 1u + 1u);
 
     io.events.clear();
-    const switch_smmu_table_flush large = {0x90001000ULL, 0x1fULL, 0x10000000u};
-    switch_smmu::flushTables(io, 120, &large, 1);
+    const switch_smmu_table_flush overLimit[2] = {
+        {0x90001000ULL, ~0ULL, 0x10000000u},
+        {0x90002000ULL, 0x1ULL, 0x10400000u},
+    };
+    switch_smmu::flushTables(io, 120, overLimit, 2);
     const std::vector<Event> collapsed = {mcWrite(kPtcFlush, kPtcNoWaitIdle), mcRead(kPtbAsid),
                                           mcWrite(kTlbFlush, (1u << 31) | (120u << 24)), mcRead(kPtbAsid)};
     EXPECT_EQ(io.events, collapsed);
+
+    io.events.clear();
+    switch_smmu_table_flush manySections[9];
+    for (uint32_t i = 0; i < 9; ++i)
+        manySections[i] = {0x90001000ULL + i * 4096ULL, 0x1ULL, 0x10000000u + (i << 22)};
+    switch_smmu::flushTables(io, 120, manySections, 9);
+    EXPECT_EQ(io.events.size(), 1u + 18u + 1u + 1u);
+    EXPECT_EQ(io.events[io.events.size() - 2], mcWrite(kTlbFlush, (1u << 31) | (120u << 24)));
 }
 }  // namespace
 

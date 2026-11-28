@@ -113,3 +113,19 @@ TEST(TegraDfllLanding, CalibrationTimerStopsOnceSettled)
 			<< "settled DFLL must not keep firing its calibration timer";
 	});
 }
+
+TEST(TegraDfllLanding, SteppingDownTo1581MHzCalibratesAfterTuneCrossing)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		ASSERT_EQ(tegra_dfll_landing_start(1530 * kMHz, kPerLutStep, 1581 * kMHz), 0);
+		tegra_dfll_landing_run_ms(kSettleMs);
+		expectLanded(1581 * kMHz, "1581 MHz initial low-tune calibration");
+		askAndSettle(1683 * kMHz);
+		tegra_dfll_landing_set_floor(1560 * kMHz);
+		askAndSettle(1581 * kMHz);
+		expectLanded(1581 * kMHz, "1581 MHz stepped down from 1683 after floor shifted");
+		const unsigned int settledFires = tegra_dfll_landing_timer_fires();
+		tegra_dfll_landing_run_ms(10000);
+		EXPECT_EQ(tegra_dfll_landing_timer_fires(), settledFires);
+	});
+}

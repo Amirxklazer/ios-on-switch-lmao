@@ -86,9 +86,16 @@ struct SteeredSpi {
 constexpr SteeredSpi kSteered[] = {
     {32 + 14, 1},  // SDMMC1, the SD card (NativeSwitchBlock)
     {131, 1},      // the PCIe controller's MSI, Wi-Fi (SwitchWLAN)
-    {32 + 44, 2},  // XUDC (SwitchXUDC)
+    {32 + 37, 2},  // UART-B, Joy-Con (R) rail (SwitchJoyCon)
+    {32 + 38, 2},  // I2C1, thermal/fuel gauge (TegraI2C)
     {32 + 39, 2},  // XUSB host (SwitchXHCI)
     {32 + 40, 2},  // XUSB mailbox (SwitchXHCI)
+    {32 + 44, 2},  // XUDC (SwitchXUDC)
+    {32 + 46, 2},  // UART-C, Joy-Con (L) rail (SwitchJoyCon)
+    {32 + 84, 2},  // I2C2, ALS (SwitchBrightness)
+    {32 + 87, 2},  // GPIO5, Touch/IMU/Vol (TegraGPIO)
+    {32 + 92, 2},  // I2C3, Touch (SwitchTouch)
+    {32 + 93, 2},  // SPI4, IMU (TegraSPI)
     // Per-core Cortex-A57 PMUv3 overflow SPIs (INT_CPU1..3_PMU_INTR); CPU0's INTID 176 stays on CPU0.
     {32 + 145, 1},
     {32 + 146, 2},
@@ -568,8 +575,6 @@ int ArmGIC::getVectorType(IOInterruptVectorNumber vectorNumber, IOInterruptVecto
 void ArmGIC::maskLine(uint32_t intid)
 {
     writeBit(GICD_ICENABLER, intid);
-    if (licCovers(intid))
-        licWrite(licBank(intid), ICTLR_CPU_IER_CLR, 1U << (intid % 32));
 }
 
 void ArmGIC::disableVectorHard(IOInterruptVectorNumber vectorNumber, IOInterruptVector *)
@@ -594,8 +599,6 @@ void ArmGIC::enableVector(IOInterruptVectorNumber vectorNumber, IOInterruptVecto
         }
     }
     switchgic::unmask([this, intid] {
-        if (licCovers(intid))
-            licWrite(licBank(intid), ICTLR_CPU_IER_SET, 1U << (intid % 32));
         writeBit(GICD_ISENABLER, intid);
     });
 }
@@ -653,8 +656,11 @@ void ArmGIC::suspend()
         savedTarget[i] = read32(GICD_ITARGETSR + i * 4);
     }
     for (uint32_t bank = 0; lic != nullptr && bank < kLicBanks; ++bank) {
-        savedLicEnable[bank] = licRead(bank, ICTLR_CPU_IER);
         savedLicClass[bank] = licRead(bank, ICTLR_CPU_IEP_CLASS);
+        const uint32_t wakeMask = (kFirstSpi / 32 + bank < intids / 32) ? savedEnable[kFirstSpi / 32 + bank] : 0u;
+        savedLicEnable[bank] = wakeMask;
+        licWrite(bank, ICTLR_CPU_IER_CLR, ~wakeMask);
+        licWrite(bank, ICTLR_CPU_IER_SET, wakeMask);
     }
 }
 
@@ -680,9 +686,10 @@ void ArmGIC::resume()
     OSSynchronizeIO();
 }
 
-// ArmCpu, when logical CPU `cpu` first takes interrupts: the kSteered lines made before it was up move to it.
 void ArmGIC::cpuOnline(uint32_t cpu)
 {
+    if (!steering)
+        return;
     const uint8_t target = cpuTarget(cpu);
     if (!target)
         return;
@@ -694,6 +701,22 @@ void ArmGIC::cpuOnline(uint32_t cpu)
         write8(GICD_ITARGETSR + spi.intid, target);
         if ((__atomic_fetch_and(&steerPending[spi.intid / 32], ~bit, __ATOMIC_RELAXED) & bit) != 0u)
             __atomic_fetch_sub(&anySteerPending, 1U, __ATOMIC_RELAXED);
+    }
+    if (const uint8_t fTarget = frameTarget()) {
+        static constexpr uint32_t kFrameIntids[] = {
+            kDisplayAIntid, kDisplayBIntid, kGpuStallIntid, kGpuNonstallIntid, kHost1xSyncptIntid,
+        };
+        for (const uint32_t intid : kFrameIntids) {
+            if (intid >= intids)
+                continue;
+            const uint32_t bit = 1U << (intid % 32);
+            const bool pending = (__atomic_load_n(&steerPending[intid / 32], __ATOMIC_RELAXED) & bit) != 0u;
+            if (!pending && !vectors[intid].interruptRegistered)
+                continue;
+            write8(GICD_ITARGETSR + intid, fTarget);
+            if (pending && (__atomic_fetch_and(&steerPending[intid / 32], ~bit, __ATOMIC_RELAXED) & bit) != 0u)
+                __atomic_fetch_sub(&anySteerPending, 1U, __ATOMIC_RELAXED);
+        }
     }
     OSSynchronizeIO();
 }

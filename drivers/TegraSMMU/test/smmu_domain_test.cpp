@@ -332,3 +332,32 @@ TEST(TegraSMMUDomain, TracksDisjointDirtyRangesAndOverflowsCleanly)
     EXPECT_TRUE(c.overflow);
     EXPECT_LT(c.dirtyLow, c.dirtyHigh);
 }
+
+TEST(TegraSMMUDomain, ContiguousFourMiBMapPromotesToSectionAndUnmapsCleanly)
+{
+    Buffer b(4, 0xe8000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 4));
+    std::vector<uint64_t> pages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        pages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+    ASSERT_TRUE(d.map(0x0040'0000ULL, pages.data(), 1024, true));
+    EXPECT_EQ(d.used, 1u) << "4 MiB contiguous span consumes no L2 page table";
+    EXPECT_EQ(b.words[1] & NEXT, 0u);
+    EXPECT_EQ(d.translate(0x0040'1234ULL), 0x1'0040'1234ULL);
+    EXPECT_EQ(d.translate(0x007f'fffcULL), 0x1'007f'fffcULL);
+
+    d.unmap(0x0040'1000ULL, 1);
+    EXPECT_EQ(d.used, 2u) << "partial unmap splits section into L2 page table";
+    EXPECT_EQ(b.words[1] & NEXT, NEXT);
+    EXPECT_EQ(d.translate(0x0040'1000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x0040'0000ULL), 0x1'0040'0000ULL);
+    EXPECT_EQ(d.translate(0x0040'2000ULL), 0x1'0040'2000ULL);
+
+    ASSERT_TRUE(d.map(0x0080'0000ULL, pages.data(), 1024, false));
+    EXPECT_EQ(d.used, 2u);
+    d.unmap(0x0080'0000ULL, 1024);
+    EXPECT_EQ(d.used, 2u) << "full 4 MiB section unmap clears PDE without allocating a table";
+    EXPECT_EQ(b.words[2], 0u);
+    EXPECT_EQ(d.translate(0x0080'0000ULL), UINT64_MAX);
+}

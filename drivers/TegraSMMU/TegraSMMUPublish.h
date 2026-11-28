@@ -10,7 +10,7 @@
 
 namespace switch_smmu_detail {
 constexpr uint64_t kPtcGroupBytes = 32, kPtcSixteenBytes = 64, kTlbSectionBytes = 4ULL << 20;
-constexpr uint64_t kFlushCollapseLines = 8;
+constexpr uint64_t kFlushCollapseLines = 128;
 
 inline void cleanChanges(const TegraSMMUDomain::Changes &changes, switch_dcache_op op)
 {
@@ -41,17 +41,15 @@ inline void flushChanges(const TegraSMMUDomain::Changes &changes, uint32_t asid,
         switch_smmu_flush_range(asid, startPa, bytes, r.iovaLow, r.iovaHigh - r.iovaLow);
         return;
     }
-    uint64_t ptcSteps = 0, tlbSteps = 0;
+    uint64_t ptcSteps = 0;
     for (uint32_t i = 0; i < changes.count; ++i) {
         const auto &r = changes.ranges[i];
         const uint64_t ptcStart = r.pa & ~(kPtcSixteenBytes - 1);
         uint64_t ptcEnd = r.pa + (r.high - r.low);
         if (wholeGranules)
             ptcEnd = (ptcEnd + kPtcSixteenBytes - 1) & ~(kPtcSixteenBytes - 1);
-        const uint64_t tlbStart = r.iovaLow & ~(kTlbSectionBytes - 1);
         ptcSteps += (ptcEnd - ptcStart + kPtcGroupBytes - 1) / kPtcGroupBytes;
-        tlbSteps += (r.iovaHigh - tlbStart + kTlbSectionBytes - 1) / kTlbSectionBytes;
-        if (ptcSteps > kFlushCollapseLines || tlbSteps > kFlushCollapseLines) {
+        if (ptcSteps > kFlushCollapseLines) {
             tegra_smmu_flush(asid);
             return;
         }

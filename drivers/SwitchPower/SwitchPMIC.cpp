@@ -74,6 +74,7 @@
 #include "../TegraI2C/TegraI2C.h"
 #include "SwitchClocks.h"
 #include "SwitchEMC.h"
+#include "SwitchEMCGovernor.h"
 #include "SwitchMAX77620.h"
 #include "SwitchMonotonicClock.h"
 #include "SwitchPower.h"
@@ -769,7 +770,6 @@ extern "C" int switch_pmic_start(void)
 
     // Read-only: Horizon keeps its clock in the same RTC, and writing ours would shift it.
     constexpr unsigned rtcMode = 1;
-    constexpr unsigned emcKHz = 1600000;  // hekate's top stock MTC table, L4T's T210B01 core-DVFS "emc" ceiling
     uint8_t control = 0;
     int64_t rtcSecs = -1;
     uint64_t rtcStamp = 0;
@@ -794,7 +794,26 @@ extern "C" int switch_pmic_start(void)
 
     {
         char line[256];
-        const int emcErr = tegra_bpmp_emc_boot(emcKHz, line, sizeof(line));
+        unsigned targetKhz = SWITCH_EMC_STOCK_MAX_KHZ;
+        int emcErr = tegra_bpmp_emc_boot(0, line, sizeof(line));
+        if (!emcErr) {
+            uint32_t table[SWITCH_EMC_MAX_RATES * 2] = {};
+            const int rows = tegra_bpmp_emc_rates(table, sizeof(table) / sizeof(table[0]));
+            if (rows > 0) {
+                const auto chipProfile = switch_mmio_map(0x70000800, 0x100);
+                const auto emcProfile = switch_mmio_map(0x7001b000, 0x1000);
+                const uint32_t hidrev = chipProfile ? switch_mmio_read32(chipProfile, 4) : 0;
+                const uint32_t fbio = emcProfile ? switch_mmio_read32(emcProfile, 0x104) : 0;
+                uint8_t sd0 = 0;
+                const uint32_t coreMv =
+                    !err && !readByte(kPmic, 0x16, &sd0) ? 600u + static_cast<uint32_t>(sd0 & 0x7fu) * 25u / 2u : 0u;
+                targetKhz = switch_emc_unlock_ceiling(table, static_cast<unsigned>(rows), SWITCH_EMC_STOCK_MAX_KHZ,
+                                                      hidrev, fbio, coreMv, true);
+            }
+            emcErr = tegra_bpmp_emc_boot(targetKhz, line, sizeof(line));
+            if (emcErr && targetKhz > SWITCH_EMC_STOCK_MAX_KHZ)
+                emcErr = tegra_bpmp_emc_boot(SWITCH_EMC_STOCK_MAX_KHZ, line, sizeof(line));
+        }
         IOLog("SwitchEMC: %s\n", line);
         if (!emcErr) {
             reportClocks("after EMC");

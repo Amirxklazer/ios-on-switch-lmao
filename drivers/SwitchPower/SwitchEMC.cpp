@@ -18,6 +18,7 @@
 #include <os/log.h>
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../TegraBPMP/TegraBPMP.h"
+#include "../TegraI2C/TegraI2C.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchIdle/switch_idle.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
@@ -31,6 +32,7 @@
 #include "SwitchPerfGovernor.h"
 #include "SwitchDisplayBandwidth.h"
 #include "SwitchPower.h"
+#include "SwitchSocTherm.h"
 
 namespace {
 uint64_t gDisplayBytes = 78000000ULL * 4;
@@ -56,19 +58,21 @@ class SwitchEMC : public OSObject {
     // Hints' wakes: one source per CPU, signalled only from that CPU with interrupts masked, so interruptOccurred's
     // producer count has one producer each.
     IOInterruptEventSource *signal[switchperf::kSignalCpus] = {};
+    IOInterruptEventSource *memorySignal = nullptr;
     volatile uint8_t *regs = nullptr;
     SwitchMMIOWords mcRegs;
     switch_display::MemoryState memoryState, memoryCommitted;
-    uint32_t memorySeq = 0;
-    bool memoryQualified = false, memoryDirty = false, fixed = false;
+    switch_display_memory_head memoryPendingHeads[2] = {};
+    uint32_t memorySeq = 0, memoryPendingMask = 0, memoryPendingLock = 0;
+    bool memoryQualified = false, memoryDirty = false, memoryDirtyPublished = false, fixed = false;
     uint32_t memoryAppliedKhz = 0;
     volatile uint8_t *car = nullptr;
     uint32_t khz[SWITCH_EMC_MAX_RATES] = {};
-    unsigned count = 0, cur = 0;
-    bool governing = false, refusalLogged = false, planRefusalLogged = false;
+    unsigned count = 0, cur = 0, curPublished = 0;
+    bool governing = false, refusalLogged = false, planRefusalLogged = false, thermalBoostAllowed = true;
 
     // A hint's deadline in the slot of the CPU it ran on, written only there with interrupts masked.
-    struct HintSlot {
+    struct alignas(64) HintSlot {
         uint64_t until;
 #if SWITCH_STATS_POWER
         uint64_t asked;  // the first hint that found the EMC below its top rate, cleared by the loop that raised it
@@ -99,6 +103,7 @@ class SwitchEMC : public OSObject {
 
     static void actmonFired(OSObject *owner, IOInterruptEventSource *, int);
     static void signalFired(OSObject *owner, IOInterruptEventSource *, int);
+    static void memorySignalFired(OSObject *owner, IOInterruptEventSource *, int);
     bool held(uint64_t now);
     uint64_t hintUntil() const;
 #if SWITCH_STATS_POWER
@@ -106,6 +111,16 @@ class SwitchEMC : public OSObject {
     void noteWindow(uint64_t busy, bool topHeld);
     void account(uint64_t now);
 #endif
+    unsigned activeCount() const
+    {
+        return switch_emc_active_count(khz, count, thermalBoostAllowed);
+    }
+
+    unsigned topRow() const
+    {
+        return activeCount() - 1;
+    }
+
     void program();
     bool moveTo(unsigned asked, switch_emc_reason reason);
     unsigned reconcileRate(uint32_t observed, bool quiesced = false);
@@ -120,11 +135,23 @@ class SwitchEMC : public OSObject {
     uint64_t floorBytes() const;
     unsigned memoryFloor(unsigned first) const;
     void publishMemorySnapshot();
+    void lockMemoryPending();
+    void unlockMemoryPending();
+    int applyMemoryLocked(const switch_display_memory_head &request);
+    void drainPendingMemory(unsigned skipHead = 2);
+
+    void signalMemory()
+    {
+        if (memorySignal)
+            memorySignal->interruptOccurred(nullptr, nullptr, 0);
+    }
+
     void uncoveredDisplayMemory(uint32_t runningKhz, const char *why);
     bool programMemory(uint32_t before, uint32_t after, bool force = false);
     void programGpuMc(uint32_t dramKhz, bool logDump = false);
     static IOReturn memoryAction(OSObject *owner, void *request, void *result, void *, void *);
     static IOReturn displayAction(OSObject *owner, void *bytes, void *result, void *, void *);
+    static IOReturn thermalAction(OSObject *owner, void *millic, void *, void *, void *);
     bool setup(char *why, size_t size);
     void startActmon();
     void stopActmon();
@@ -141,6 +168,7 @@ public:
     void hint();
     void tick(uint64_t now, uint64_t busy);
     void retick();
+    void thermalUpdate(int socMillic);
     int reserveDisplay(uint64_t bytes);
     int reserveMemory(const switch_display_memory_head &request);
 
@@ -208,6 +236,7 @@ static void dropSource(IOWorkLoop *loop, IOEventSource *source)
 void SwitchEMC::free()
 {
     dropSource(loop, actmon);
+    dropSource(loop, memorySignal);
     for (IOInterruptEventSource *source : signal)
         dropSource(loop, source);
     OSSafeReleaseNULL(loop);
@@ -216,6 +245,13 @@ void SwitchEMC::free()
 
 bool SwitchEMC::setup(char *why, size_t size)
 {
+    mcRegs = SwitchMMIOWords(switch_mmio_map(0x70019000, 0x1000));
+    const auto emcProfile = switch_mmio_map(0x7001b000, 0x1000);
+    const auto chipProfile = switch_mmio_map(0x70000800, 0x100);
+    const uint32_t hidrev = chipProfile ? switch_mmio_read32(chipProfile, 4) : 0;
+    const uint32_t fbio = emcProfile ? switch_mmio_read32(emcProfile, 0x104) : 0;
+    memoryQualified = mcRegs && emcProfile && chipProfile && switch_display::memoryProfile(hidrev, fbio);
+
     uint32_t table[SWITCH_EMC_MAX_RATES * 2];
     unsigned now = 0;
     const int rows = tegra_bpmp_emc_rates(table, sizeof(table) / sizeof(table[0]));
@@ -228,25 +264,32 @@ bool SwitchEMC::setup(char *why, size_t size)
                      rows < 0 ? rows : err);
             return false;
         }
+        cur = 0;
     } else {
-        count = switch_emc_rates(table, static_cast<unsigned>(rows), now + now / 1000, khz);
-        if (count < 2 || switch_emc_row(khz, count, now) != count - 1) {
-            snprintf(why, size, "EMC at %u kHz is not the top of %u usable BPMP rates", now, count);
+        uint8_t sd0 = 0;
+        const uint32_t coreMv =
+            !tegra_i2c_init(5) && !tegra_i2c_read(5, 0x3c, 0x16, &sd0, 1) ? 600u + (sd0 & 0x7fu) * 25u / 2u : 0u;
+        const uint32_t baseCeiling = now > SWITCH_EMC_STOCK_MAX_KHZ ? now : SWITCH_EMC_STOCK_MAX_KHZ;
+        const uint32_t ceiling =
+            switch_emc_unlock_ceiling(table, static_cast<unsigned>(rows), baseCeiling, hidrev, fbio, coreMv, true);
+        count = switch_emc_rates(table, static_cast<unsigned>(rows), ceiling + ceiling / 1000, khz);
+        cur = switch_emc_row(khz, count, now);
+        if (count < 2 || cur >= count) {
+            snprintf(why, size, "EMC at %u kHz is not in %u usable BPMP rates", now, count);
             return false;
         }
+        int socMillic = 0;
+        if (!switch_soctherm_read(SWITCH_SOCTHERM_PLLX, &socMillic))
+            thermalBoostAllowed = switch_emc_thermal_safe(true, socMillic);
     }
-    cur = count - 1;
-    mcRegs = SwitchMMIOWords(switch_mmio_map(0x70019000, 0x1000));
-    const auto emcProfile = switch_mmio_map(0x7001b000, 0x1000);
-    const auto chipProfile = switch_mmio_map(0x70000800, 0x100);
-    const uint32_t hidrev = chipProfile ? switch_mmio_read32(chipProfile, 4) : 0;
-    const uint32_t fbio = emcProfile ? switch_mmio_read32(emcProfile, 0x104) : 0;
-    memoryQualified = mcRegs && emcProfile && chipProfile && switch_display::memoryProfile(hidrev, fbio);
-    if (!memoryQualified)
+    publishMemorySnapshot();
+    if (!memoryQualified) {
         IOLog("SwitchEMC: display memory admission off: HIDREV %#x FBIO_CFG5 %#x is not a T21x with LPDDR4\n", hidrev,
               fbio);
-    else
+    } else {
+        switch_mc::initClientMcPtsa(mcRegs);
         programGpuMc(khz[cur], true);
+    }
     if (fixed)
         IOLog("SwitchEMC: no BPMP firmware: the EMC stays at %u kHz (%s), where display memory admission plans\n", now,
               switchclk::emcSourceName(switchclk::readEmc(car).source));
@@ -254,10 +297,13 @@ bool SwitchEMC::setup(char *why, size_t size)
     loop = IOWorkLoop::workLoop();
     IOService *nub = switch_interrupt_nub(kActmonIntid, false);
     actmon = IOInterruptEventSource::interruptEventSource(this, &SwitchEMC::actmonFired, nub, 0);
-    if (!regs || !loop || !actmon || loop->addEventSource(actmon) != kIOReturnSuccess) {
+    memorySignal = IOInterruptEventSource::interruptEventSource(this, &SwitchEMC::memorySignalFired);
+    if (!regs || !loop || !actmon || !memorySignal || loop->addEventSource(actmon) != kIOReturnSuccess ||
+        loop->addEventSource(memorySignal) != kIOReturnSuccess) {
         snprintf(why, size, "no ACTMON mapping or work loop");
         return false;
     }
+    memorySignal->enable();
     for (IOInterruptEventSource *&source : signal) {
         source = IOInterruptEventSource::interruptEventSource(this, &SwitchEMC::signalFired);
         if (!source || loop->addEventSource(source) != kIOReturnSuccess) {
@@ -267,7 +313,7 @@ bool SwitchEMC::setup(char *why, size_t size)
         source->enable();
     }
     nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_HINT_HOLD_US} * NSEC_PER_USEC, &holdTicks);
-    nanoseconds_to_absolutetime(uint64_t{100} * NSEC_PER_MSEC, &holdState.frame_ticks);
+    nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_FRAME_HOLD_MS} * NSEC_PER_MSEC, &holdState.frame_ticks);
     nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_BUSY_FLOOR_US} * NSEC_PER_USEC, &holdState.busy_floor);
     return true;
 }
@@ -287,16 +333,18 @@ void SwitchEMC::programGpuMc(uint32_t dramKhz, bool logDump)
     (void)logDump;
 #endif
     switch_mc::programGpuMc(mcRegs, dramKhz);
+    switch_mc::programClientMcLa(mcRegs, dramKhz);
 #if DEVELOPMENT || DEBUG
     if (logDump) {
         const switch_mc::GpuMcSnapshot after = switch_mc::captureGpuMc(mcRegs);
         os_log(OS_LOG_DEFAULT,
-               "SwitchEMC: GPU MC @ %u kHz: LA_GPU_0 %#x->%#x LA_GPU2_0 %#x GK_PTSA rate=%#x min=%#x->%#x "
-               "max=%#x->%#x GK2_PTSA rate=%#x min=%#x max=%#x OUT_REQ %#x RING3 %#x NISO %#x MISC0 %#x "
+               "SwitchEMC: GPU MC @ %u kHz: LA_GPU_0 %#x->%#x LA_GPU2_0 %#x->%#x GK_PTSA rate=%#x min=%#x->%#x "
+               "max=%#x->%#x GK2_PTSA rate=%#x min=%#x->%#x max=%#x->%#x OUT_REQ %#x RING3 %#x NISO %#x MISC0 %#x "
                "THROT r3=%#x niso=%#x GRANT_DEC %#x",
-               dramKhz, before.gpu0, after.gpu0, after.gpu2, after.gkRate, before.gkMin, after.gkMin, before.gkMax,
-               after.gkMax, after.gk2Rate, after.gk2Min, after.gk2Max, after.outstandingReq, after.outstandingRing3,
-               after.outstandingNiso, after.arbMisc0, after.ring3Throttle, after.nisoThrottle, after.grantDec);
+               dramKhz, before.gpu0, after.gpu0, before.gpu2, after.gpu2, after.gkRate, before.gkMin, after.gkMin,
+               before.gkMax, after.gkMax, after.gk2Rate, before.gk2Min, after.gk2Min, before.gk2Max, after.gk2Max,
+               after.outstandingReq, after.outstandingRing3, after.outstandingNiso, after.arbMisc0, after.ring3Throttle,
+               after.nisoThrottle, after.grantDec);
     }
 #endif
 }
@@ -306,19 +354,22 @@ void SwitchEMC::program()
 {
     const bool keep = switch_emc_hold_program(&holdState, mach_absolute_time(), hintUntil(), switch_idle_last_frame(),
                                               switchperf::running());
-    switch_emc_wmarks w = switch_emc_watermarks(khz, count, cur, keep);
+    const unsigned active = activeCount();
+    const unsigned effCount = cur < active ? active : cur + 1;
+    switch_emc_wmarks w = switch_emc_watermarks(khz, effCount, cur, keep);
     if (cur <= memoryFloor(0))
         w.down_on = false;
     const uint32_t base = kMcAll;
+    switch_mmio_write32(regs, kGlbPeriodCtrl, w.sample_ms - 1);
     switch_mmio_write32(regs, base + kUpWmark, w.up);
     switch_mmio_write32(regs, base + kDownWmark, w.down);
-    switch_mmio_write32(regs, base + kInitAvg, khz[cur] * SWITCH_EMC_SAMPLE_MS);
+    switch_mmio_write32(regs, base + kInitAvg, khz[cur] * w.sample_ms);
     switch_mmio_write32(regs, base + kIntrStatus, ~0u);
     switch_mmio_write32(regs, base + kCtrl,
                         kCtrlEnable | kCtrlPeriodic | (kAvgWindowLog2 - 1) << kCtrlKShift |
                             (SWITCH_EMC_DOWN_SAMPLES - 1) << kCtrlDownNumShift | 0u << kCtrlUpNumShift |
                             (w.up_on ? kCtrlUpWmark : 0) | (w.down_on ? kCtrlDownWmark : 0));
-    const bool topHeld = cur + 1 == count && !w.down_on;
+    const bool topHeld = cur + 1 >= active && !w.down_on;
     __atomic_store_n(&gTopHeld, topHeld, __ATOMIC_RELEASE);
     if (topHeld)
         __atomic_store_n(&gRaisePending, false, __ATOMIC_RELEASE);
@@ -351,6 +402,7 @@ int SwitchEMC::reserveDisplay(uint64_t bytes)
 void SwitchEMC::actmonFired(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *self = static_cast<SwitchEMC *>(owner);
+    self->drainPendingMemory();
     if (!self->governing)
         return;
     const uint32_t status = switch_mmio_read32(self->regs, kGlbStatus) & kGlbMcAll
@@ -359,14 +411,22 @@ void SwitchEMC::actmonFired(OSObject *owner, IOInterruptEventSource *, int)
     switch_mmio_write32(self->regs, kMcAll + kIntrStatus, status);
     const uint32_t events =
         (status & kIntrUp ? SWITCH_EMC_EVENT_UP : 0) | (status & kIntrDown ? SWITCH_EMC_EVENT_DOWN : 0);
-    self->moveTo(switch_emc_next(self->count, self->cur, events, self->held(mach_absolute_time())),
-                 SWITCH_EMC_REASON_ACTMON);
+    const unsigned active = self->activeCount();
+    const unsigned next =
+        switch_emc_next(active, self->cur < active ? self->cur : active - 1, events, self->held(mach_absolute_time()));
+    self->moveTo(next, SWITCH_EMC_REASON_ACTMON);
     self->program();
+}
+
+void SwitchEMC::memorySignalFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    static_cast<SwitchEMC *>(owner)->drainPendingMemory();
 }
 
 void SwitchEMC::signalFired(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *self = static_cast<SwitchEMC *>(owner);
+    self->drainPendingMemory();
     if (!self->governing) {
         __atomic_store_n(&gRaisePending, false, __ATOMIC_RELEASE);
         return;
@@ -375,7 +435,8 @@ void SwitchEMC::signalFired(OSObject *owner, IOInterruptEventSource *, int)
     const unsigned before = self->cur;
     const uint64_t bpmp = mach_absolute_time();
 #endif
-    self->moveTo(self->count - 1, SWITCH_EMC_REASON_HINT);
+    const unsigned target = self->topRow();
+    self->moveTo(target, SWITCH_EMC_REASON_HINT);
 #if SWITCH_STATS_POWER
     const uint64_t asked = self->takeAsked();
     if (before != self->cur && asked) {
@@ -388,11 +449,36 @@ void SwitchEMC::signalFired(OSObject *owner, IOInterruptEventSource *, int)
 #endif
     self->program();
     __atomic_store_n(&gRaisePending, false, __ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&gTopHeld, __ATOMIC_ACQUIRE) && self->cur + 1 < self->count &&
+    if (!__atomic_load_n(&gTopHeld, __ATOMIC_ACQUIRE) && self->cur < self->topRow() &&
         self->held(mach_absolute_time())) {
-        self->moveTo(self->count - 1, SWITCH_EMC_REASON_HINT);
+        self->moveTo(self->topRow(), SWITCH_EMC_REASON_HINT);
         self->program();
     }
+}
+
+IOReturn SwitchEMC::thermalAction(OSObject *owner, void *millicArg, void *, void *, void *)
+{
+    auto *self = static_cast<SwitchEMC *>(owner);
+    const int socMillic = *static_cast<const int *>(millicArg);
+    const bool allow = switch_emc_thermal_safe(self->thermalBoostAllowed, socMillic);
+    if (allow == self->thermalBoostAllowed || self->fixed)
+        return kIOReturnSuccess;
+    self->thermalBoostAllowed = allow;
+    if (!self->governing)
+        return kIOReturnSuccess;
+    const unsigned target = self->topRow();
+    if (!allow && self->cur > target)
+        self->moveTo(target, SWITCH_EMC_REASON_ACTMON);
+    else if (allow && self->cur < target && self->held(mach_absolute_time()))
+        self->moveTo(target, SWITCH_EMC_REASON_HINT);
+    self->program();
+    return kIOReturnSuccess;
+}
+
+void SwitchEMC::thermalUpdate(int socMillic)
+{
+    if (!fixed && count > 1 && khz[count - 1] > SWITCH_EMC_STOCK_MAX_KHZ + SWITCH_EMC_STOCK_MAX_KHZ / 1000u)
+        loop->runAction(&SwitchEMC::thermalAction, this, &socMillic);
 }
 
 #include "SwitchEMCHints.h"
@@ -527,6 +613,12 @@ extern "C" void switch_emc_resume(void)
 {
     if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE))
         emc->govern(true);
+}
+
+extern "C" void switch_emc_thermal_update(int soc_millic)
+{
+    if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE))
+        emc->thermalUpdate(soc_millic);
 }
 
 #if SWITCH_STATS_POWER

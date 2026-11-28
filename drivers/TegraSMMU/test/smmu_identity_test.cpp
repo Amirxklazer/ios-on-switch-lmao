@@ -27,8 +27,8 @@ struct ModelEnv {
             return nullptr;
         pages.emplace_back(new uint32_t[1024]());
         users.emplace_back(new uint16_t[1024]());
-        tables.emplace_back(
-            new TegraSMMUIdentityTable{pages.back().get(), nextPa, 0, users.back().get(), 0, 0, nullptr, 0, 0, 0, {}});
+        tables.emplace_back(new TegraSMMUIdentityTable{
+            pages.back().get(), nextPa, 0, users.back().get(), 0, 0, nullptr, 0, 0, 0, {}, 0, false});
         nextPa += 4096;
         events.emplace_back("table");
         return tables.back().get();
@@ -279,5 +279,36 @@ TEST_F(SmmuIdentity, OneCommitsReleasesAcrossTablesShareOneReadBack)
                                 return e.rfind("flush asid 113 table", 0) == 0;
                             }),
               3);
+}
+
+TEST_F(SmmuIdentity, FullFourMiBSpanPromotesToSectionAndDemotesOnPartialRelease)
+{
+    for (const uint64_t base : {0x90000000ULL, 0x100400000ULL}) {
+        ASSERT_TRUE(core.hold(base, 4ULL << 20));
+        core.commit();
+        const uint32_t *dir = (base >> 32) ? high : low;
+        const uint32_t pde = dir[(base >> 22) & 1023];
+        EXPECT_EQ(pde & TegraSMMUDomain::kNext, 0u) << "full 4 MiB span promoted to section";
+        EXPECT_EQ(pde, static_cast<uint32_t>(base >> 12) | TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
+                           TegraSMMUDomain::kNonSecure);
+        EXPECT_EQ(core.translate(base), base);
+        EXPECT_EQ(core.translate(base + 0x123456ULL), base + 0x123456ULL);
+        EXPECT_EQ(core.translate(base + (4ULL << 20) - 4), base + (4ULL << 20) - 4);
+
+        env.outOfMemory = true;
+        ASSERT_TRUE(core.release(base + 0x1000ULL, 0x1000ULL));
+        core.commit();
+        env.outOfMemory = false;
+        EXPECT_EQ(dir[(base >> 22) & 1023] & TegraSMMUDomain::kNext, TegraSMMUDomain::kNext)
+            << "partial release demotes section back to L2 table without allocation";
+        EXPECT_EQ(core.translate(base + 0x1000ULL), UINT64_MAX);
+        EXPECT_EQ(core.translate(base), base);
+        EXPECT_EQ(core.translate(base + 0x2000ULL), base + 0x2000ULL);
+
+        ASSERT_TRUE(core.hold(base + 0x1000ULL, 0x1000ULL));
+        core.commit();
+        EXPECT_EQ(dir[(base >> 22) & 1023] & TegraSMMUDomain::kNext, 0u) << "re-holding completes 4 MiB section again";
+        EXPECT_EQ(core.translate(base + 0x1000ULL), base + 0x1000ULL);
+    }
 }
 }  // namespace

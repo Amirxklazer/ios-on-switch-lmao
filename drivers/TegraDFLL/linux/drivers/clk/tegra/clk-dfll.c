@@ -2020,7 +2020,9 @@ static void dfll_set_frequency_request(struct tegra_dfll *td,
  * -EPERM if the DFLL driver has not yet been initialized, or -EINVAL
  * if @rate is outside the DFLL's tunable range.
  */
-static bool dfll_needs_calibration(struct tegra_dfll *td)
+static bool dfll_needs_calibration(struct tegra_dfll *td,
+				   unsigned long prev_rate,
+				   bool tune_crossed)
 {
 	int floor_idx = td->thermal_floor_index;
 	u8 out_min = dfll_get_output_min(td);
@@ -2028,7 +2030,9 @@ static bool dfll_needs_calibration(struct tegra_dfll *td)
 		? (td->tune_high_dvco_rate_floors[floor_idx] != 0)
 		: (td->dvco_rate_floors[floor_idx] != 0);
 
-	if (!calibrated)
+	if (!calibrated || tune_crossed)
+		return true;
+	if (td->last_req.rate < prev_rate)
 		return true;
 	if (td->last_req.dvco_target_rate <= td->dvco_rate_min + td->ref_rate / 2)
 		return true;
@@ -2042,6 +2046,7 @@ static int dfll_request_rate(struct tegra_dfll *td, unsigned long rate)
 	int ret;
 	struct dfll_rate_req req;
 	bool dvco_min_updated;
+	const unsigned long prev_rate = td->last_req.rate;
 
 	if (td->mode == DFLL_UNINITIALIZED) {
 		dev_err(td->dev, "%s: Cannot set DFLL rate in %s mode\n",
@@ -2075,12 +2080,13 @@ static int dfll_request_rate(struct tegra_dfll *td, unsigned long rate)
 	if (td->mode == DFLL_CLOSED_LOOP) {
 		dfll_set_close_loop_config(td, &td->last_req);
 		dfll_set_frequency_request(td, &td->last_req);
-		/* SWITCH: defer opportunistic calibration to the timer, and only arm it when uncalibrated or
-		 * near/at the DVCO floor so upward ramps never block on monitor sleeps. */
-		if (dfll_needs_calibration(td)) {
+		/* SWITCH: defer opportunistic calibration to the timer so upward ramps never block on
+		 * monitor sleeps; keep it armed across downward steps and tune crossings. */
+		if (dfll_needs_calibration(td, prev_rate, dvco_min_updated)) {
 			td->calibration_retries = 0;
 			calibration_timer_update(td);
 		} else {
+			dfll_set_force_output_enabled(td, false);
 			del_timer(&td->calibration_timer);
 		}
 	}

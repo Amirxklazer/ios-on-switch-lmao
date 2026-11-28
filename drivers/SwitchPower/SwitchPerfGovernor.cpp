@@ -59,7 +59,7 @@ namespace {
 constexpr uint32_t kCpuWindowUs = 8000;       // two windows per 60 Hz frame
 constexpr uint32_t kCpuUpPermille = 900;      // ondemand's up_threshold is 80-95 %
 constexpr uint32_t kCpuTargetPermille = 750;  // schedutil aims at 80 % (util x 1.25)
-constexpr uint32_t kCpuDownHoldUs = 80000;    // five frames
+constexpr uint32_t kCpuDownHoldUs = 280000;   // ~17 frames; avoids intra-burst DFLL drops
 constexpr uint32_t kBoostTouchUs = 600000;    // refreshed by every touch event while a finger moves
 constexpr uint32_t kBoostFrameUs = 1000000;   // after a frame that took two refresh periods or more
 constexpr uint32_t kBoostLaunchUs = 1500000;  // after an exec
@@ -262,8 +262,9 @@ switch_cpu_load gLoad[kCpus];
 switch_cpu_load gLoadEfficiency[kCpus];
 #endif
 Boost gTouch, gFrame, gLaunch[kCpus];
-uint32_t gApplied, gAppliedKhz;
-uint32_t gDecided;
+alignas(64) uint32_t gApplied;
+uint32_t gAppliedKhz;
+alignas(64) uint32_t gDecided;
 #if SWITCH_STATS_POWER
 uint32_t gBootHints;
 #endif

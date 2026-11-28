@@ -5,6 +5,7 @@
 // word (gLimits) and one deadline (gBootUntil).
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include "SwitchEMC.h"
 #include "SwitchPerfGovernorState.h"
 #include "SwitchPower.h"
 
@@ -76,7 +77,7 @@ void wakeIfMoved(uint64_t now)
 
 namespace switchperf {
 IOLock *gThreadLock;
-uint32_t gLimits;
+alignas(64) uint32_t gLimits;
 uint64_t gBootUntil;
 bool gBootDone;
 }  // namespace switchperf
@@ -106,7 +107,11 @@ bool switchperf::closeBootWindow(uint64_t now)
     IOLockLock(gThreadLock);
     __atomic_store_n(&gBootUntil, 0, __ATOMIC_RELAXED);
     IOLockUnlock(gThreadLock);
-    return !__atomic_exchange_n(&gBootDone, true, __ATOMIC_SEQ_CST);
+    if (!__atomic_exchange_n(&gBootDone, true, __ATOMIC_SEQ_CST)) {
+        switch_emc_hint(SWITCH_PERF_HINT_BOOT_DONE);
+        return true;
+    }
+    return false;
 }
 
 void switchperf::limits(unsigned floorMv, unsigned capMv)

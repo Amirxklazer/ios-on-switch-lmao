@@ -62,15 +62,35 @@ void (*switch_cpu_wake_handler)() = nullptr;
 bool switch_cpu_sleep_hook_present = false;
 }
 
+struct alignas(64) ArmCpuCoreIrqCounts {
+    volatile uint32_t timer;
+    volatile uint32_t sgi;
+    volatile uint32_t spi;
+};
+
+static ArmCpuCoreIrqCounts gCoreIrqCounts[8];
+
 extern "C" {
 volatile uint32_t armcpu_gic_version = 0;
 volatile uint32_t armcpu_registered = 0;
 volatile uint32_t armcpu_gic_ready = 0;
 volatile uint32_t armcpu_core_timer[8],
-    armcpu_core_sgi[8];  // per logical core: architectural timer interrupts and SGI 0 taken
+    armcpu_core_sgi[8];  // per logical core: exported mirror for NativeSwitchBlock root-wait diagnostics
 #if DEVELOPMENT || DEBUG
-volatile uint32_t armcpu_core_spi[8];  // per logical core: SPIs taken (SwitchPowerStats' 10 s line)
+volatile uint32_t armcpu_core_spi[8];
 #endif
+
+void armcpu_read_core_irq_counts(uint32_t cpu, uint32_t *timer, uint32_t *sgi, uint32_t *spi)
+{
+    if (cpu >= 8) {
+        *timer = *sgi = *spi = 0;
+        return;
+    }
+    *timer = __atomic_load_n(&gCoreIrqCounts[cpu].timer, __ATOMIC_RELAXED);
+    *sgi = __atomic_load_n(&gCoreIrqCounts[cpu].sgi, __ATOMIC_RELAXED);
+    *spi = __atomic_load_n(&gCoreIrqCounts[cpu].spi, __ATOMIC_RELAXED);
+}
+
 volatile uint32_t armcpu_quiesce_calls = 0, armcpu_halt_calls = 0;
 // Secondary-CPU bring-up evidence. Step values: 1 nub started, 2 registered, 3 start thread running,
 // 4 PSCI CPU_ON issued, 5 entered initCPU on the new core, 6 local GIC ready,
@@ -1106,7 +1126,7 @@ void ArmCpu::interrupt()
             void other(uint32_t intid) const
             {
 #if DEVELOPMENT || DEBUG
-                countOwn(armcpu_core_spi[cpu->logicalId]);
+                countOwn(gCoreIrqCounts[cpu->logicalId].spi);
 #endif
                 ArmCpu::otherInterrupt(distributor, intid);
             }
@@ -1136,7 +1156,10 @@ void ArmCpu::timerInterrupt() const
 {
     rtclock_intr(0);
 #if DEVELOPMENT || DEBUG
-    countOwn(armcpu_core_timer[logicalId]);
+    countOwn(gCoreIrqCounts[logicalId].timer);
+    const uint32_t v = __atomic_load_n(&gCoreIrqCounts[logicalId].timer, __ATOMIC_RELAXED);
+    if ((v & 63u) == 1u)
+        __atomic_store_n(&armcpu_core_timer[logicalId], v, __ATOMIC_RELAXED);
 #endif
 }
 
@@ -1146,7 +1169,10 @@ void ArmCpu::ipiInterrupt() const
         ipi_handler();
     }
 #if DEVELOPMENT || DEBUG
-    countOwn(armcpu_core_sgi[logicalId]);
+    countOwn(gCoreIrqCounts[logicalId].sgi);
+    const uint32_t v = __atomic_load_n(&gCoreIrqCounts[logicalId].sgi, __ATOMIC_RELAXED);
+    if ((v & 63u) == 1u)
+        __atomic_store_n(&armcpu_core_sgi[logicalId], v, __ATOMIC_RELAXED);
 #endif
 }
 

@@ -257,8 +257,12 @@ void tegra_gm20b_perf_hint(unsigned int hint)
 void tegra_gm20b_idle_tick(void)
 {}
 
-void switch_emc_hint(unsigned int)
-{}
+std::atomic<unsigned> gEmcHint{0};
+
+void switch_emc_hint(unsigned int hint)
+{
+    gEmcHint.store(hint, std::memory_order_relaxed);
+}
 
 void switch_emc_tick(uint64_t, uint64_t busy)
 {
@@ -323,7 +327,7 @@ TEST_F(SwitchPerfCallouts, TheTouchFilterTakesNoLockAndNoReadModifyWrite)
 // A touch while the clock idles low: the owner, woken by the filter, applies the top at once, with no tick between.
 TEST_F(SwitchPerfCallouts, ATouchRaisesTheClockAtOnce)
 {
-    load(5, 30);
+    load(5, 40);
     ASSERT_LT(switchperf::take(nullptr, 0), kTop) << "an idle load lowered the clock";
     own();
     const unsigned signals = gSignals.load();
@@ -339,7 +343,7 @@ TEST_F(SwitchPerfCallouts, ATouchRaisesTheClockAtOnce)
 // A finger moving: one wake for its first interrupt, none for the rest while the clock is at the top.
 TEST_F(SwitchPerfCallouts, AMovingFingerWakesTheOwnerOnce)
 {
-    load(5, 30);
+    load(5, 40);
     own();
     const unsigned signals = gSignals.load();
     for (unsigned i = 0; i < 60; ++i) {
@@ -354,7 +358,7 @@ TEST_F(SwitchPerfCallouts, AMovingFingerWakesTheOwnerOnce)
 // top at once and the GPU's idle clock takes it as a launch; another role is no launch.
 TEST_F(SwitchPerfCallouts, AForegroundRoleBoostsLikeALaunch)
 {
-    load(5, 30);
+    load(5, 40);
     ASSERT_LT(switchperf::take(nullptr, 0), kTop) << "an idle load lowered the clock";
     gGpuHint = 0;
     switch_perf_role(false);
@@ -534,12 +538,14 @@ TEST(SwitchPerfBootWindow, TheFallbackWakesTheOwnerWhenTheClockStays)
         tick(gNow);
         REQUIRE(own() == kTop);
         REQUIRE(!switch_perf_boot_done());
+        gEmcHint = 0;
         gNow = uint64_t{switchperf::kBootFallbackSeconds} * 1000 * kMs + 8 * kMs;
         const unsigned signals = gSignals.load();
         tick(gNow);
         EXPECT_GT(gSignals.load(), signals) << "the tick past the fallback woke the owner";
         EXPECT_EQ(own(), kTop);
         EXPECT_TRUE(switch_perf_boot_done());
+        EXPECT_EQ(gEmcHint.load(), unsigned{SWITCH_PERF_HINT_BOOT_DONE});
         switchperf::stop();
     });
 }

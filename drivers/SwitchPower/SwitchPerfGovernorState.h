@@ -46,7 +46,7 @@ extern switch_cpu_load gLoadEfficiency[kCpus];
 
 // A boost's deadline, one writer each: the touch filter, the display gate, exec and a foreground role in the slot of the
 // CPU they ran on.
-struct Boost {
+struct alignas(64) Boost {
     uint64_t until;
 #if SWITCH_STATS_POWER
     uint32_t hints, wakes;  // since boot, by the same writer
@@ -57,13 +57,14 @@ struct Boost {
 extern Boost gTouch, gFrame, gLaunch[kCpus];
 
 extern IOLock *gThreadLock;
-extern uint32_t gLimits;     // lo | hi << 8
-extern uint64_t gBootUntil;  // the boot window's end, 0 once it closed
-extern bool gBootDone;       // read from any context; written under gThreadLock
+alignas(64) extern uint32_t gLimits;  // lo | hi << 8
+extern uint64_t gBootUntil;           // the boot window's end, 0 once it closed
+extern bool gBootDone;                // read from any context; written under gThreadLock
 
-extern uint32_t gApplied, gAppliedKhz;
+alignas(64) extern uint32_t gApplied;
+extern uint32_t gAppliedKhz;
 
-extern uint32_t gDecided;  // the tick's index | gGeneration << 8
+alignas(64) extern uint32_t gDecided;  // the tick's index | gGeneration << 8
 
 #if SWITCH_STATS_POWER
 extern uint32_t gBootHints;  // under gThreadLock

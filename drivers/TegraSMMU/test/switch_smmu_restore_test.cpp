@@ -66,7 +66,7 @@ TEST_F(SmmuRestore, RestoresRetainedDirectoryAndEveryClientAfterFirmwareStateCha
         if (offset == switch_smmu::kPtcFlush)
             EXPECT_EQ(value, 1u << 3) << "flush all, PTC_NO_WAIT_IDLE_FLUSH left at its reset 1";
     }
-    EXPECT_EQ(flushes, 2u);
+    EXPECT_EQ(flushes, 1u);
 }
 
 TEST_F(SmmuRestore, StaleOrUnownedIdentityCannotReplaceLiveAttachment)
@@ -196,7 +196,7 @@ TEST_F(SmmuRestore, ASplitAttachmentNamesAnAsidPerFieldAndProgramsEachDirectoryO
             flushed.push_back(value >> 24 & 0x7f);
     }
     EXPECT_EQ(directories, (std::vector<uint32_t>{0x80001001, 0x80001002, 0x80001003, 0x80001004}));
-    EXPECT_EQ(flushed, (std::vector<uint32_t>{115, 114, 117, 116, 115, 114, 117, 116}));
+    EXPECT_EQ(flushed, (std::vector<uint32_t>{115, 114, 117, 116}));
 }
 
 TEST_F(SmmuRestore, AWideAttachmentProgramsItsOneDirectoryOnce)

@@ -155,22 +155,62 @@ struct TegraSMMUDomain {
     // count pages (physical addresses) from iova on; their tables must exist or be installable.
     bool map(uint64_t iova, const uint64_t *pagesPa, uint32_t count, bool writable)
     {
-        for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0; i < count;) {
             const uint64_t at = iova + static_cast<uint64_t>(i) * kPage;
+            if (va && at < kLimit && ((at | pagesPa[i]) & (kSpan - 1)) == 0 && count - i >= kEntries &&
+                va[at >> 22] == 0) {
+                bool contiguous = true;
+                for (uint32_t k = 1; k < kEntries; ++k) {
+                    if (pagesPa[i + k] != pagesPa[i] + static_cast<uint64_t>(k) * kPage) {
+                        contiguous = false;
+                        break;
+                    }
+                }
+                if (contiguous && section(at, pagesPa[i], writable)) {
+                    i += kEntries;
+                    continue;
+                }
+            }
             uint32_t *p = pte(at, true);
             if (!p)
                 return false;
             setPte(p, at, entry(pagesPa[i], writable));
+            ++i;
         }
         return true;
     }
 
     void unmap(uint64_t iova, uint32_t count)
     {
-        for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0; i < count;) {
             const uint64_t at = iova + static_cast<uint64_t>(i) * kPage;
+            if (!va || at >= kLimit) {
+                ++i;
+                continue;
+            }
+            uint32_t &pde = va[at >> 22];
+            if (pde != 0 && !(pde & kNext)) {
+                if ((at & (kSpan - 1)) == 0 && count - i >= kEntries) {
+                    pde = 0;
+                    touch(&pde, sizeof(pde));
+                    i += kEntries;
+                    continue;
+                }
+                if (used == pages)
+                    return;
+                const uint64_t base = static_cast<uint64_t>(pde & kPfnMask) << 12;
+                const bool writable = (pde & kWrite) != 0;
+                const uint32_t index = used++;
+                uint32_t *t = table(index);
+                for (uint32_t e = 0; e < kEntries; ++e)
+                    t[e] = entry(base + static_cast<uint64_t>(e) * kPage, writable);
+                touch(t, kPage);
+                pde = static_cast<uint32_t>(tablePa(index) >> 12) | kRead | kWrite | kNonSecure | kNext;
+                touch(&pde, sizeof(pde));
+            }
             if (uint32_t *p = pte(at, false); p && *p)
                 setPte(p, at, 0);
+            ++i;
         }
     }
 

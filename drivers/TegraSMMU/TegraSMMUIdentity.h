@@ -41,6 +41,8 @@ struct TegraSMMUIdentityTable {
     uint64_t published;  // held at the last commit: the groups the PTC or TLB may hold
     uint64_t touched;    // groups written since the last commit
     uint8_t valid[64];   // held entries per group
+    uint16_t validPages;
+    bool section;  // directory entry promoted to a 4 MiB section (kNext == 0)
 };
 
 template <class Env> struct TegraSMMUIdentityCore {
@@ -166,8 +168,11 @@ template <class Env> struct TegraSMMUIdentityCore {
             return UINT64_MAX;
         const Half &h = halves[pa >> 32];
         const uint32_t pde = h.directory[(pa >> 22) & (kEntries - 1)];
-        if (!(pde & TegraSMMUDomain::kNext))
-            return UINT64_MAX;
+        if (!(pde & TegraSMMUDomain::kNext)) {
+            return (pde & TegraSMMUDomain::kRead)
+                       ? (static_cast<uint64_t>(pde & TegraSMMUDomain::kPfnMask) << 12) + (pa & (kSpan - 1))
+                       : UINT64_MAX;
+        }
         const TegraSMMUIdentityTable *t = tables[(pa - kRamBase) / kSpan];
         if (!t || (static_cast<uint64_t>(pde & TegraSMMUDomain::kPfnMask) << 12) != t->pa)
             return UINT64_MAX;
@@ -252,6 +257,8 @@ private:
         made->held = made->published = made->touched = 0;
         for (uint8_t &v : made->valid)
             v = 0;
+        made->validPages = 0;
+        made->section = false;
         Half &h = halves[pa >> 32];
         h.directory[(pa >> 22) & (kEntries - 1)] = static_cast<uint32_t>(made->pa >> 12) | TegraSMMUDomain::kRead |
                                                    TegraSMMUDomain::kWrite | TegraSMMUDomain::kNonSecure |
@@ -268,9 +275,28 @@ private:
         const uint64_t group = 1ULL << g;
         if (value) {
             ++t->valid[g];
+            ++t->validPages;
             t->held |= group;
-        } else if (--t->valid[g] == 0) {
-            t->held &= ~group;
+            if (t->validPages == kEntries && !t->section) {
+                Half &h = halves[t->base >> 32];
+                h.directory[(t->base >> 22) & (kEntries - 1)] = static_cast<uint32_t>(t->base >> 12) |
+                                                                TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
+                                                                TegraSMMUDomain::kNonSecure;
+                h.directoryDirty = true;
+                t->section = true;
+            }
+        } else {
+            --t->validPages;
+            if (--t->valid[g] == 0)
+                t->held &= ~group;
+            if (t->section) {
+                Half &h = halves[t->base >> 32];
+                h.directory[(t->base >> 22) & (kEntries - 1)] = static_cast<uint32_t>(t->pa >> 12) |
+                                                                TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
+                                                                TegraSMMUDomain::kNonSecure | TegraSMMUDomain::kNext;
+                h.directoryDirty = true;
+                t->section = false;
+            }
         }
         t->touched |= group;
         if (t->dirtyLow >= t->dirtyHigh) {

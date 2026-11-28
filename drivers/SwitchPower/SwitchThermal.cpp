@@ -157,6 +157,7 @@
 #include "SwitchPllxStart.h"
 #include "SwitchPower.h"
 #include "SwitchEMC.h"
+#include "SwitchEMCGovernor.h"
 #include "SwitchPowerStats.h"
 #include "SwitchMAX77620.h"
 #include "SwitchSocTherm.h"
@@ -583,6 +584,7 @@ void SwitchThermal::failSafe(const char *what, int err)
     limits.invalidate();
     storeReading(false, 0, 0);
     restoreCpu(what, CpuDown::Again);  // no raised clocks without a working sensor: up again once it reads
+    switch_emc_thermal_update(SWITCH_EMC_THERMAL_CAP_MC);
     if (!reportedFailure)
         IOLog("SwitchThermal: %s (%d), fan at full speed\n", what, err);
     reportedFailure = true;
@@ -677,6 +679,10 @@ bool SwitchThermal::armAlert(int soc, int pcb)
     } else if (perfRaised && socUp > kPerfTripMilliC) {
         socUp = kPerfTripMilliC;
     }
+    if (soc < SWITCH_EMC_THERMAL_CAP_MC && socUp > SWITCH_EMC_THERMAL_CAP_MC)
+        socUp = SWITCH_EMC_THERMAL_CAP_MC;
+    if (soc >= SWITCH_EMC_THERMAL_CAP_MC && socDown < SWITCH_EMC_THERMAL_CLEAR_MC)
+        socDown = SWITCH_EMC_THERMAL_CLEAR_MC;
     if (perfPending() && soc >= kPerfTripMilliC - kPerfHysteresisMilliC &&
         socDown < kPerfTripMilliC - kPerfHysteresisMilliC) {
         socDown = kPerfTripMilliC - kPerfHysteresisMilliC;  // ALERT once the CPU may go up again
@@ -747,6 +753,7 @@ bool SwitchThermal::evaluate()
     }
 #endif
     setDrive(target);
+    switch_emc_thermal_update(soc);
     if (perfRaised && dfllMode)
         updateDfllThermal(soc);
     if (perfRaised && !dfllMode && soc >= kPerfTripMilliC) {
@@ -1480,6 +1487,16 @@ void SwitchThermal::trace(const char *format, ...) const
     IOSleep(kTraceMS);
 }
 
+static void armThermalTimer(IOTimerEventSource *timer, uint32_t ms)
+{
+    uint64_t interval = 0;
+    uint64_t leeway = 0;
+    const uint32_t leewayMs = ms >= 1000 ? (ms / 5 > 5000 ? 5000 : ms / 5) : (ms >= 4 ? ms / 4 : 1);
+    nanoseconds_to_absolutetime(uint64_t{ms} * NSEC_PER_MSEC, &interval);
+    nanoseconds_to_absolutetime(uint64_t{leewayMs} * NSEC_PER_MSEC, &leeway);
+    timer->setTimeout(kIOTimeOptionsWithLeeway, interval, leeway);
+}
+
 // The staleness re-read (and the sensor's (re)initialization). A pending ALERT that never reached the
 // CPU panics here rather than being picked up silently by the re-read.
 void SwitchThermal::timerFired(OSObject *owner, IOTimerEventSource *sender)
@@ -1493,7 +1510,7 @@ void SwitchThermal::timerFired(OSObject *owner, IOTimerEventSource *sender)
         tegra_gpio_check_delivery(TEGRA_GPIO_TEMP_ALERT, "SwitchThermal TMP451 ALERT");
     const bool ok = self->evaluate();
     if (const uint32_t ms = self->nextTickMS(ok))
-        sender->setTimeoutMS(ms);
+        armThermalTimer(sender, ms);
 }
 
 // Shared work loop with SOC_THERM: a die group moved a degree, so evaluate directly when already on our loop.
@@ -1507,10 +1524,10 @@ void SwitchThermal::socThermMoved(void *ctx, enum switch_soctherm_group group, i
     if (self->loop && self->loop->inGate() && self->announced) {
         const bool ok = self->evaluate();
         if (const uint32_t ms = self->nextTickMS(ok))
-            self->timer->setTimeoutMS(ms);
+            armThermalTimer(self->timer, ms);
         return;
     }
-    self->timer->setTimeoutMS(1);
+    armThermalTimer(self->timer, 1);
 }
 
 namespace {
@@ -1584,7 +1601,7 @@ void SwitchThermal::alertFired(OSObject *owner, IOInterruptEventSource *sender, 
     sender->disable();
     if (!self->evaluate()) {
         self->alertArmed = false;
-        self->timer->setTimeoutMS(self->sensorReady ? kConversionMS : kRetryMS);
+        armThermalTimer(self->timer, self->sensorReady ? kConversionMS : kRetryMS);
         return;
     }
     self->alertRelease->setTimeoutMS(kConversionMS);
@@ -1624,16 +1641,16 @@ bool SwitchThermal::start(IOService *provider)
     if (govLoop) {
         if (thread_t govThread = govLoop->getThread()) {
             thread_set_thread_name(govThread, "SwitchPerfGovernor");
-            // BASEPRI_PREEMPT (92) - BASEPRI_KERNEL (81) = 11: decouples governor DFLL ramps from slow TMP451 I2C.
-            thread_precedence_policy_data_t policy = {.importance = 11};
+            // BASEPRI_KERNEL (81) - 7 = 74: below NativeLegacyDisplay (81) so DFLL ramps never preempt flips.
+            thread_precedence_policy_data_t policy = {.importance = -7};
             (void)thread_policy_set(govThread, THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t>(&policy),
                                     THREAD_PRECEDENCE_POLICY_COUNT);
         }
     }
     timer = loop ? IOTimerEventSource::timerEventSource(this, &SwitchThermal::timerFired) : nullptr;
     alertRelease = loop ? IOTimerEventSource::timerEventSource(this, &SwitchThermal::alertReleased) : nullptr;
-    govRestore = loop ? IOInterruptEventSource::interruptEventSource(this, &SwitchThermal::governorRestoreFired)
-                      : nullptr;
+    govRestore =
+        loop ? IOInterruptEventSource::interruptEventSource(this, &SwitchThermal::governorRestoreFired) : nullptr;
     if (!timer || !alertRelease || !govRestore || loop->addEventSource(timer) != kIOReturnSuccess ||
         loop->addEventSource(alertRelease) != kIOReturnSuccess ||
         loop->addEventSource(govRestore) != kIOReturnSuccess) {

@@ -25,6 +25,7 @@ void switch_emc_retick(void);
 // SC7, from switch_thermal_suspend/resume (thread context).
 void switch_emc_suspend(void);
 void switch_emc_resume(void);
+void switch_emc_thermal_update(int soc_millic);
 
 // Thread context. Raise before arming a larger scanout; lower only after the old scanout retires.
 int switch_emc_display_reserve(uint64_t bytes_per_second);

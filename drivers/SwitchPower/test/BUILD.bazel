@@ -217,6 +217,8 @@ host_test(
     name = "switch_gpu_mc_la_test",
     srcs = [
         "switch_gpu_mc_la_test.cpp",
+        "//drivers/SwitchPower:SwitchDisplayMemory.h",
+        "//drivers/SwitchPower:SwitchDisplayMemoryMath.h",
         "//drivers/SwitchPower:SwitchGpuMcLa.h",
     ],
     data = [
