@@ -8,6 +8,13 @@
       "skillPath": "skills/afk/SKILL.md",
       "computedHash": "36877a032a45a6659b596031d530706c71bd062f294b8c106ad7b8b4570f542d"
     },
+    "agent-friendly-cli": {
+      "source": "x0c/agent-friendly-cli-skill",
+      "commit": "708014a421e77b2722b36ba36e1e59709cf818da",
+      "sourceType": "github",
+      "skillPath": "SKILL.md",
+      "computedHash": "3f8744263aab511889c4a23caf51cfbb3d782a2d8b5cc7de109408b9d67b34c7"
+    },
     "bazel": {
       "source": "mohitmishra786/low-level-dev-skills",
       "sourceType": "github",
