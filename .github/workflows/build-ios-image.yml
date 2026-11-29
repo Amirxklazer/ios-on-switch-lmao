@@ -21,6 +21,7 @@ jobs:
 
       - name: Free disk space
         run: |
+          set +e
           keep="${DEVELOPER_DIR%/Contents/Developer}"
           for app in /Applications/Xcode*.app; do
             [ -L "$app" ] && continue
