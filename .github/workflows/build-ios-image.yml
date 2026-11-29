@@ -30,6 +30,21 @@ jobs:
           sudo rm -rf /Library/Developer/CoreSimulator ~/Library/Android
           df -h /
 
+      - name: Skip files the scanner cannot open
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tools/gpu/shaders/crawl.py')
+          s = p.read_text()
+          old = "                self.file(path, str(path.relative_to(root)))\n"
+          new = ("                try:\n"
+                 "                    self.file(path, str(path.relative_to(root)))\n"
+                 "                except FileNotFoundError:\n"
+                 "                    print('skipped', path)\n")
+          assert s.count(old) == 1, 'crawl.py changed'
+          p.write_text(s.replace(old, new))
+          PY
+
       - name: Build the image
         run: bazel run //:image -- --out "$RUNNER_TEMP/sd"
 
