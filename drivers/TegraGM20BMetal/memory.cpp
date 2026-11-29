@@ -592,8 +592,12 @@ bool Device::newTiledChunk(std::vector<Chunk> &chunks, uint32_t kind, uint64_t s
         k_.free(ch.bo);
         made = false;
     }
-    if (made)
-        set_.add(k_, ch.bo, TegraGM20BSurfaceWrite);
+    if (made) {
+        if (dedicated)
+            set_.addLater({{&ch.bo, TegraGM20BSurfaceWrite}});
+        else
+            set_.add(k_, ch.bo, TegraGM20BSurfaceWrite);
+    }
     l.lock();
     if (!made) {
         if (--offLockChunkOps_ == 0)

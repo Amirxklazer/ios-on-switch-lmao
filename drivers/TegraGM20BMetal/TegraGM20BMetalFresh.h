@@ -44,4 +44,5 @@ bool freshBeforeTransfer(SwitchMetalTexture *t);
 // The encoder at `begin`: a fresh texture it reads before any command wrote it is counted and logged with the encoder that
 // wrote it first (a producer encoded after its consumer)
 void traceFreshUses(SwitchMetalCommandBuffer *cb, size_t begin);
+void forgetFreshTrace(SwitchMetalTexture *t);
 #endif

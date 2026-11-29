@@ -299,6 +299,13 @@ static void releaseDirectDeviceOwner(GM20BState &r)
     r.deviceOwnerChanges.changed();
 }
 
+static void releaseDirectActive(GM20BState &r, SwitchMetalQueue *queue)
+{
+    queue->_directActive.store(false, std::memory_order_seq_cst);
+    if (queue->_queuedOnSubmit.load(std::memory_order_seq_cst) != 0 && r.progress.progressed())
+        wakeSubmit((__bridge void *)queue, SwitchMetalRawProgress);
+}
+
 static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
 {
     GM20BState &r = *gRM;
@@ -307,14 +314,13 @@ static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
         !cb->_residencySnapshots.empty() || cb->_sampledShadows || cb->_standIns || cb->_borderSamplers ||
         cb->_enqueueState.load(std::memory_order_acquire) != 1 ||
         cb->_pipelineVeto.load(std::memory_order_acquire) != 0 ||
-        cb->_hasScheduledPresents.load(std::memory_order_acquire) ||
         cb->_plan.recordingError() != SwitchMetalPlanError::None || cb->_plan.empty() || !cb->_plan.events().empty() ||
         r.uncommittedCBs.load(std::memory_order_acquire) != 0 ||
         cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) != 0 ||
         (cb->_before &&
          (!cb->_before->_submittedAll.load(std::memory_order_acquire) || !cb->_before->_scheduledTurn.ran())) ||
-        r.raw->role() == gm20b::Device::Role::RenderServer || gm20bHasFreshPending() || r.raw->purgedArenas() ||
-        r.raw->privateMoveDue())
+        r.raw->role() == gm20b::Device::Role::RenderServer || !r.raw->canCommitDirect() || gm20bHasFreshPending() ||
+        r.raw->purgedArenas() || r.raw->privateMoveDue())
         return false;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     if (!cb->_probeOps.empty() || cb->_forceWholePrograms.load(std::memory_order_relaxed) ||
@@ -327,19 +333,19 @@ static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
     if (cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) != 0 ||
         (cb->_before &&
          (!cb->_before->_submittedAll.load(std::memory_order_acquire) || !cb->_before->_scheduledTurn.ran()))) {
-        cb->_queue->_directActive.store(false, std::memory_order_release);
+        releaseDirectActive(r, cb->_queue);
         return false;
     }
     if (!tryAcquireDirectDeviceOwner(r)) {
-        cb->_queue->_directActive.store(false, std::memory_order_release);
+        releaseDirectActive(r, cb->_queue);
         return false;
     }
     [cb closeEncoder];
     r.committed.fetch_add(1, std::memory_order_acq_rel);
-    if (r.raw->purgedArenas()) {
+    if (r.raw->purgedArenas() || !r.raw->canCommitDirect()) {
         r.committed.fetch_sub(1, std::memory_order_release);
         releaseDirectDeviceOwner(r);
-        cb->_queue->_directActive.store(false, std::memory_order_release);
+        releaseDirectActive(r, cb->_queue);
         return false;
     }
     if (cb->_retired == cb->_retirements.size())
@@ -352,13 +358,13 @@ static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
     if (res == SwitchMetalDirectResult::Fallback) {
         r.committed.fetch_sub(1, std::memory_order_release);
         releaseDirectDeviceOwner(r);
-        cb->_queue->_directActive.store(false, std::memory_order_release);
+        releaseDirectActive(r, cb->_queue);
         return false;
     }
     if (res == SwitchMetalDirectResult::Failed) {
         cancelPromises(cb);
         releaseDirectDeviceOwner(r);
-        cb->_queue->_directActive.store(false, std::memory_order_release);
+        releaseDirectActive(r, cb->_queue);
         NSError *error = nil;
         {
             std::lock_guard<gm20b::UnfairMutex> l(cb->_lock);
@@ -370,9 +376,9 @@ static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
     ++cb->_retired;
     cb->_submittedAll.store(true, std::memory_order_release);
     retireDirectRange(cb, &writes, std::move(cpu));
-    scheduled(cb);
     releaseDirectDeviceOwner(r);
-    cb->_queue->_directActive.store(false, std::memory_order_release);
+    scheduled(cb, true);
+    releaseDirectActive(r, cb->_queue);
     finish(cb, nil);
     return true;
 }
@@ -941,6 +947,10 @@ void submitLoop()
                 if (blocked)
                     wait = eventWait(cb);
                 error = failed();
+            }
+            if (!error && !blocked && cb->_queue->_directActive.load(std::memory_order_acquire)) {
+                blocked = true;
+                dependencies = SwitchMetalRawProgress;
             }
             if (!error && !blocked && cb->_segNext < cb->_segs.size()) {
                 gm20bPipelineSplit(cb);

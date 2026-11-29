@@ -446,7 +446,7 @@ TEST_P(DeviceAmplification, InstancedAmplificationIndirectUsesMacroInstancedMode
     EXPECT_EQ(scratchWords[SWITCH_GM20B_SCRATCH_AMP_BARRIER], uint32_t(SWITCH_GM20B_AMP_MODE_INSTANCED));
     EXPECT_EQ(scratchWords[SWITCH_GM20B_SCRATCH_AMP_COUNT], 2u);
     EXPECT_EQ(scratchWords[SWITCH_GM20B_SCRATCH_AMP_ID_WORD], 0u);
-    EXPECT_EQ(scratchWords[SWITCH_GM20B_SCRATCH_AMP_COUNT_WORD], 0u);
+    EXPECT_EQ(scratchWords[SWITCH_GM20B_SCRATCH_AMP_COUNT_WORD], 0x700u + 4u * 3u);
     EXPECT_EQ(rootWords[0x700 + 4 * 3], 2u);
     EXPECT_EQ(rootWords[0x700 + 4 * 6], 0u);
     EXPECT_EQ(rootWords[0x700 + 4 * 7], 1u);

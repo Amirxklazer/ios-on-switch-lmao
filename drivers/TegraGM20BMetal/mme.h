@@ -331,9 +331,15 @@ inline void fetchCommands(Push &push, bool on)
 {
     if (on)
         push.inc(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_FETCH_BEGIN),
-                 {kFetchBeginFirst, kFetchBeginNext, kFetchBeginContinued, 1});
+                 {kFetchBeginFirst, kFetchBeginNext, kFetchBeginContinued, SWITCH_GM20B_FETCH_ICB_ORDERED});
     else
-        push.m(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_FETCH_ICB), 0);
+        push.m(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_FETCH_ICB), SWITCH_GM20B_FETCH_ICB_NONE);
+}
+
+inline void icbAmpInstanced(Push &push, bool on)
+{
+    push.m(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_FETCH_ICB),
+           on ? SWITCH_GM20B_FETCH_ICB_AMP_INSTANCED : SWITCH_GM20B_FETCH_ICB_NONE);
 }
 
 // A fetch macro's call: its words, the call's data or the GPFIFO continuation the caller appends

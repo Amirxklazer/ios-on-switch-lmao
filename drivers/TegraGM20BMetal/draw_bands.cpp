@@ -74,7 +74,7 @@ void RenderEncoder::notePrice(uint64_t units, BandGrid, uint32_t) const
     if (units < kMeasureUnits || dev_->compositorClass() || pl.vertexStores)
         return;
     const bool learned = pl.bandRate.psPerUnit.load(std::memory_order_relaxed) != 0;
-    (learned ? dev_->stats.pricedLearned : dev_->stats.pricedStatic)++;
+    (learned ? cb_->counts_.pricedLearned : cb_->counts_.pricedStatic)++;
 }
 #endif
 
@@ -169,7 +169,7 @@ void RenderEncoder::emitDraw(bool indexed, uint32_t first, uint32_t count, uint3
                       uint16_t(area.y0), uint16_t(area.y1));
         cb_->bands += bands;
         SWITCH_METAL_DIAGNOSTIC(if (cb_->drawTimes_) timeDraw(count, instances, false));
-        SWITCH_METAL_DIAGNOSTIC(dev_->stats.bandedDraws++; dev_->stats.bands += bands);
+        SWITCH_METAL_DIAGNOSTIC(cb_->counts_.bandedDraws++; cb_->counts_.bands += bands);
         return;
     }
 #endif
@@ -229,7 +229,7 @@ void RenderEncoder::emitDraw(bool indexed, uint32_t first, uint32_t count, uint3
         cb_->batchWork_ = {};
     cb_->bands += bands;
     SWITCH_METAL_DIAGNOSTIC(if (cb_->drawTimes_) timeDraw(count, instances, false));
-    SWITCH_METAL_DIAGNOSTIC(dev_->stats.bandedDraws++; dev_->stats.bands += bands);
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.bandedDraws++; cb_->counts_.bands += bands);
 }
 
 void Device::noteCommittedTimings(std::vector<DrawTiming> &timings)

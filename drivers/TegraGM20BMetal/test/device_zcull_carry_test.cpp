@@ -346,4 +346,43 @@ TEST_F(DeviceZcullCarry, PersistentZcullSurvivesUnrelatedCbAndInvalidatesOnWrite
     dev.destroyTexture(otherColour);
 }
 
+#if SWITCH_METAL_DIAGNOSTICS
+TEST_F(DeviceZcullCarry, FragmentDepthProbeCountsKeptRuleAndSkipsBoundsOpen)
+{
+    gm20b::Pipeline *pl = state(0x2c01, "zdepth");
+    ASSERT_NE(pl, nullptr);
+    pl->fragmentDepth = true;
+    gm20b::DepthStencilDesc ds;
+    ds.depthCompare = 1;  // Less
+    ds.depthWrite = true;
+    const gm20b::DepthStencilState dsState(ds);
+    gm20b::PassDesc p = depthPass(true);
+    p.depthStencil.depthEnabled = true;
+
+    const auto drawWith = [&](uint32_t probeBits) {
+        dev.probeZcullKeep.store(probeBits, std::memory_order_relaxed);
+        return pass(p, [&](gm20b::RenderEncoder &e, const char **why) {
+            e.setPipeline(pl);
+            e.setDepthStencil(&dsState);
+            return e.draw(kTriangleStrip, 0, 4, 1, 0, why);
+        });
+    };
+
+    const uint64_t boundsBefore = dev.stats.nvnBoundsOpened.load();
+    const uint64_t keptBefore = dev.stats.zcullRulesKept.load();
+    ASSERT_FALSE(drawWith(0).empty());
+    EXPECT_EQ(dev.stats.nvnBoundsOpened.load() - boundsBefore, 1u);
+    EXPECT_EQ(dev.stats.zcullRulesKept.load() - keptBefore, 0u);
+
+    const uint64_t boundsProbe = dev.stats.nvnBoundsOpened.load();
+    const uint64_t keptProbe = dev.stats.zcullRulesKept.load();
+    const uint64_t invalProbe = dev.stats.zcullInvalidations.load();
+    ASSERT_FALSE(drawWith(gm20b::kZcullKeepFragmentDepth).empty());
+    EXPECT_EQ(dev.stats.nvnBoundsOpened.load() - boundsProbe, 0u);
+    EXPECT_EQ(dev.stats.zcullRulesKept.load() - keptProbe, 1u);
+    EXPECT_EQ(dev.stats.zcullInvalidations.load() - invalProbe, 0u);
+    dev.probeZcullKeep.store(0, std::memory_order_relaxed);
+}
+#endif
+
 }  // namespace

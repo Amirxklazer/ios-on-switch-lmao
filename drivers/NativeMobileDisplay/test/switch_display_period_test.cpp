@@ -264,9 +264,13 @@ TEST_F(DisplayPeriod, TheKicksMaskShadowFollowsEveryWriter)
     d.maskIdleFrameEnd();
     EXPECT_FALSE(frameEndUnmasked());
     const unsigned masked = d.intMaskLock->takes;
+    const unsigned wakes = d.frameEndWakes;
     kick();
     EXPECT_TRUE(frameEndUnmasked());
     EXPECT_EQ(d.intMaskLock->takes, masked + 1) << "the masked->unmasked edge under the lock";
+    EXPECT_EQ(d.frameEndWakes, wakes + 1) << "waking from masked idle signals the governor";
+    kick();
+    EXPECT_EQ(d.frameEndWakes, wakes + 1) << "already unmasked does not re-signal";
     d.writeIntMask(Display::kFrameEndInt, 0);
     kick();
     EXPECT_TRUE(frameEndUnmasked());

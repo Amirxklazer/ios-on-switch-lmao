@@ -262,7 +262,10 @@ uint8_t *Device::alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
     if (at + bytes > r.bo.bytes)
         at = 0;  // wrap: the tail [head, end) counts as used by the open command buffer
     // Below Ring::clear no span is in flight, the open command buffer's own included: no look at them there
-    if (overflowing_ || ((at < r.head || at + bytes > r.clear) && ownWords(r, at, bytes) && !outgrow(r, bytes, at))) {
+    if (overflowing_ || ((at < r.head || at + bytes > r.clear) && ownWords(r, at, bytes) &&
+                         (nonBlockingEncode_ || !outgrow(r, bytes, at)))) {
+        if (nonBlockingEncode_)
+            wouldBlock_ = true;
         overflowing_ = true;  // no larger ring: the command buffer is written to nowhere, and its commit refused
         overflow_.emplace_back(bytes);  // a block of its own: the encoder may still be writing an earlier one
         va = 0;
@@ -278,6 +281,13 @@ uint8_t *Device::alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
                 continue;
             }
             if (it->begin < at + bytes && at < it->end && it->submitted) {
+                if (nonBlockingEncode_) {
+                    wouldBlock_ = true;
+                    overflowing_ = true;
+                    overflow_.emplace_back(bytes);
+                    va = 0;
+                    return overflow_.back().data();
+                }
                 SWITCH_METAL_DIAGNOSTIC(stats.ringWaits++);
                 r.waited = true;
                 wait(it->seqno);

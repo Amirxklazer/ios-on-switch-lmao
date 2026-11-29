@@ -1620,6 +1620,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             switch_perf_hint(SWITCH_PERF_HINT_FRAME_MISS);
     }
 
+    static void noteFrameEndWake()
+    {
+        switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+    }
+
     // Under the gate, at a frame end: the first reason a later frame end has work (kNone: none). The first frame ends
     // prove the interrupt alive.
     switch_frame_end::Holder frameEndHolder()

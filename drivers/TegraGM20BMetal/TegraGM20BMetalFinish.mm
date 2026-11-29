@@ -153,8 +153,16 @@ static std::vector<SwitchMetalDeferredPresent> takeScheduledPresents(SwitchMetal
 
 // Its scheduled handlers, taken: run in its queue's order on the queue's handler queue, it scheduled once they ran
 static void dispatchScheduled(SwitchMetalCommandBuffer *cb, NSArray *handlers,
-                              std::vector<SwitchMetalDeferredPresent> scheduledPresents = {})
+                              std::vector<SwitchMetalDeferredPresent> scheduledPresents = {},
+                              bool inlinePresents = false)
 {
+    if (inlinePresents && !handlers.count && !scheduledPresents.empty() && cb->_queue->_handlerExec.idle() &&
+        (!cb->_before || cb->_before->_scheduledTurn.ran())) {
+        if (cb->_presents.load(std::memory_order_acquire))
+            for (const SwitchMetalDeferredPresent &p : scheduledPresents)
+                gm20bRunDeferredPresent(p);
+        scheduledPresents.clear();
+    }
     if (!handlers.count && scheduledPresents.empty()) {
 #if SWITCH_FRAME_TIMELINE
         cb->_frame.mark(switch_frame::Scheduled);
@@ -250,7 +258,7 @@ static void finishScheduledTurn(SwitchMetalCommandBuffer *cb);
 
 // A queue's command buffers' scheduled handlers run in its order, on its own serial queue: one that waits for another queue's
 // command buffer holds up none of that queue's handlers.
-void scheduled(SwitchMetalCommandBuffer *cb)
+void scheduled(SwitchMetalCommandBuffer *cb, bool inlinePresents)
 {
     unhold(cb);
     if (cb->_scheduledSent.exchange(true))
@@ -274,7 +282,7 @@ void scheduled(SwitchMetalCommandBuffer *cb)
     if (!cb->_presents.load(std::memory_order_acquire))
         scheduledPresents.clear();
     dispatchScheduled(cb, gm20bTakeHandlers(cb, cb->_scheduledHandlers, cb->_hasScheduledHandlers),
-                      std::move(scheduledPresents));
+                      std::move(scheduledPresents), inlinePresents);
     finishScheduledTurn(cb);
 #if SWITCH_METAL_STATS
     if (heldReturnUs)

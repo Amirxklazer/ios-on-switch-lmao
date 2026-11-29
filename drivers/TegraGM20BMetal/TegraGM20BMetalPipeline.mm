@@ -40,9 +40,17 @@ Ahead &ahead()
 #if SWITCH_METAL_DIAGNOSTICS
 uint32_t encodersBefore(SwitchMetalCommandBuffer *cb, size_t position)
 {
+    const SwitchMetalCommandPlan &plan = cb->_plan;
     uint32_t n = 0;
-    for (size_t at = 0; at < position; ++at)
-        n += SwitchMetalCommandPlan::isEncoderBegin(cb->_plan.operation(at).op);
+    for (size_t at = 0; at < position;) {
+        if (SwitchMetalCommandPlan::isEncoderBegin(plan.operation(at).op)) {
+            ++n;
+            const size_t end = plan.encoderEnd(at);
+            at = end > at ? end : at + 1;
+        } else {
+            ++at;
+        }
+    }
     return n;
 }
 #endif
@@ -132,22 +140,24 @@ void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         return;
     }
     if (!cb->_handedOnce) {
-        if (cb->_recordStartTicks && (mach_absolute_time() - cb->_recordStartTicks) < handOffDelayTicks()) {
+        if (!cb->_directIneligible && gRM->raw->role() != gm20b::Device::Role::RenderServer && cb->_recordStartTicks &&
+            (mach_absolute_time() - cb->_recordStartTicks) < handOffDelayTicks()) {
             cb->_handedCommands = kHandOff;
             cb->_published.store(published, std::memory_order_release);
             return;
         }
         cb->_handedCommands = 0;
-        SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs++);
+        SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs.fetch_add(1, std::memory_order_relaxed));
         prepareEnded(cb, length);
         cb->_handedOnce = true;
         cb->_published.store(published, std::memory_order_release);
-        SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffWakes += gRM->submitAsleep.load(std::memory_order_relaxed));
+        SWITCH_METAL_DIAGNOSTIC(if (gRM->submitAsleep.load(std::memory_order_relaxed))
+                                    gRM->stats.handoffWakes.fetch_add(1, std::memory_order_relaxed));
         gRM->schedule.push({SwitchMetalScheduleChange::Encoded, cb});
         return;
     }
     cb->_handedCommands = 0;
-    SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs++);
+    SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs.fetch_add(1, std::memory_order_relaxed));
     if (cb->_pipelineDeclined.load(std::memory_order_relaxed)) {
         cb->_published.store(published, std::memory_order_release);
         return;
@@ -155,7 +165,7 @@ void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
     // Dekker pair with submitLoop's submitAsleep.store(seq_cst) -> _published.load(seq_cst)
     cb->_published.store(published, std::memory_order_seq_cst);
     if (gRM->submitAsleep.load(std::memory_order_seq_cst)) {
-        SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffWakes++);
+        SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffWakes.fetch_add(1, std::memory_order_relaxed));
         gRM->schedule.wake();
     }
 }
@@ -171,11 +181,12 @@ void gm20bFlushAhead(__unsafe_unretained SwitchMetalCommandBuffer *cb)
     if (!(published >> 32))
         return;
     cb->_handedCommands = 0;
-    SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs++);
+    SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffs.fetch_add(1, std::memory_order_relaxed));
     prepareEnded(cb, length);
     cb->_handedOnce = true;
     cb->_published.store(published, std::memory_order_release);
-    SWITCH_METAL_DIAGNOSTIC(gRM->stats.handoffWakes += gRM->submitAsleep.load(std::memory_order_relaxed));
+    SWITCH_METAL_DIAGNOSTIC(if (gRM->submitAsleep.load(std::memory_order_relaxed))
+                                gRM->stats.handoffWakes.fetch_add(1, std::memory_order_relaxed));
     gRM->schedule.push({SwitchMetalScheduleChange::Encoded, cb});
 }
 
@@ -468,9 +479,10 @@ void gm20bPipelineSealed(SwitchMetalCommandBuffer *cb, size_t to)
 #if SWITCH_METAL_DIAGNOSTICS
     // each raw range of it sealed: the counts are the command buffer's
     const uint32_t encoders = encodersBefore(cb, to);
-    if (!cb->_pipelineEncoders)
-        gRM->stats.pipelinedEncoders += cb->_pipelinedEncoders;
-    gRM->stats.sealedEncoders += encoders - std::min(encoders, cb->_pipelineEncoders);
+    if (!cb->_pipelineEncoders && cb->_pipelinedEncoders)
+        gRM->stats.pipelinedEncoders.fetch_add(cb->_pipelinedEncoders, std::memory_order_relaxed);
+    if (const uint32_t newlySealed = encoders - std::min(encoders, cb->_pipelineEncoders))
+        gRM->stats.sealedEncoders.fetch_add(newlySealed, std::memory_order_relaxed);
     cb->_pipelineEncoders = encoders;
 #else
     (void)cb;

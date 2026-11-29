@@ -38,16 +38,20 @@ void writeIntMask(uint32_t clear, uint32_t set)
 // FRAME_END latching while it is masked, so the latched one is stale (a frame end long ago, not now) and goes first.
 void unmaskFrameEnd()
 {
+    bool woke = false;
     IOLockLock(intMaskLock);
     noteIntMaskLock();
     if (intMaskLive && !scanoutStopped && !hwSuspended) {
         if (!(dc[kDcIntMask] & kFrameEndInt)) {
             dc[kDcIntStatus] = kFrameEndInt;
             dc[kDcIntMask] = dc[kDcIntMask] | kFrameEndInt;
+            woke = true;
         }
         __atomic_store_n(&frameEndUnmasked, true, __ATOMIC_RELAXED);
     }
     IOLockUnlock(intMaskLock);
+    if (woke)
+        noteFrameEndWake();
 }
 
 // The kick's first step (under the gate): every display job starts there and some wait for a frame end.

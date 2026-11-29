@@ -243,4 +243,33 @@ TEST(EmitAmplify, NothingIsDrawnOfNoVerticesNoInstancesOrNoAmplifications)
     EXPECT_TRUE(draws(run(switch_gm20b_macro_amplify, scratch, {3, 1, 0, 0})).empty());
 }
 
+TEST(EmitAmplify, InstancedModeDrawsOnceAndDoublesInstancesForTwoViews)
+{
+    Scratch scratch;
+    scratch.barrier = SWITCH_GM20B_AMP_MODE_INSTANCED;
+    scratch.countWord = kCountWord;
+    scratch.id = 0;
+
+    scratch.count = 1;
+    const auto one = draws(run(switch_gm20b_macro_amplify, scratch, {6, 2, 10, 3}));
+    ASSERT_EQ(one.size(), 2u);
+    EXPECT_EQ(one[0].words.at(kCountWord), 1u);
+    EXPECT_EQ(one[0].first, 10u);
+    EXPECT_EQ(one[0].count, 6u);
+
+    scratch.count = 2;
+    const auto two = draws(run(switch_gm20b_macro_amplify, scratch, {6, 2, 10, 3}));
+    ASSERT_EQ(two.size(), 4u);
+    EXPECT_EQ(two[0].words.at(kCountWord), 2u);
+    EXPECT_EQ(two[0].first, 10u);
+    EXPECT_EQ(two[0].count, 6u);
+
+    const auto indexed = draws(run(switch_gm20b_macro_amplify_indexed, scratch, {9, 1, 4, 0xfffffff0u, 7}));
+    ASSERT_EQ(indexed.size(), 2u);
+    EXPECT_EQ(indexed[0].words.at(kCountWord), 2u);
+    EXPECT_EQ(indexed[0].firstMethod, uint32_t(NVB197_SET_INDEX_BUFFER_F));
+    EXPECT_EQ(indexed[0].first, 4u);
+    EXPECT_EQ(indexed[0].count, 9u);
+}
+
 }  // namespace

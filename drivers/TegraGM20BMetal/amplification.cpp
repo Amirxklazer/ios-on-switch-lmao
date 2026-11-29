@@ -111,6 +111,7 @@ void RenderEncoder::amplificationScratch(Push &p, const Pipeline &pl)
     };
     mme::AmplificationWords words;
     if (instancedAmplification(pl)) {
+        words.count = byte(r.amplificationCountWord);
         words.layer = SWITCH_GM20B_AMP_LAYER_FIRST;
         words.barrier = SWITCH_GM20B_AMP_MODE_INSTANCED;
     } else {
@@ -139,6 +140,11 @@ void RenderEncoder::amplifyCall(const Pipeline &pl, bool indexed, uint32_t first
 void RenderEncoder::heldAmplifyWords(const Pipeline &pl)
 {
     const PackPipeline &r = *pl.rec;
+    if (instancedAmplification(pl)) {
+        if (r.amplificationCountWord && r.amplificationCountWord <= 32)
+            cb_->rootPush_[r.amplificationCountWord - 1] = amplifications_;
+        return;
+    }
     const uint32_t last = std::min(amplifications_, kAmplificationMaps) - 1;
     const uint32_t layer = mme::mappedOffset(amplificationLayers_[last]),
                    viewport = mme::mappedOffset(amplificationViewports_[last]);

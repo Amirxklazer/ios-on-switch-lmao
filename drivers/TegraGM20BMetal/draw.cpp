@@ -135,7 +135,7 @@ bool RenderEncoder::drawnWhole(const Pipeline &pl) const
 void RenderEncoder::wholeDraw(const Pipeline &pl, bool indexed, uint32_t first, uint32_t count, uint32_t instances,
                               uint32_t baseVertex, uint32_t baseInstance)
 {
-    SWITCH_METAL_DIAGNOSTIC(if (drawUnits(instances) >= kMeasureUnits) dev_->stats.unpricedLarge++);
+    SWITCH_METAL_DIAGNOSTIC(if (drawUnits(instances) >= kMeasureUnits) cb_->counts_.unpricedLarge++);
     if (amplifies()) {
         if (instancedAmplification(pl)) {
             if (p_.room() < kInstanceWords)
@@ -301,10 +301,11 @@ void RenderEncoder::fetchDraw(uint32_t primitive, bool indexed, uint32_t first, 
     mme::fetchDraw(p_, params_, indexed, first, count, instances, root, baseInstance);
     finishDraw(count, instances);
 #if SWITCH_METAL_DIAGNOSTICS
-    dev_->stats.fetch.sequential++;
-    dev_->stats.fetch.sequentialTriangles += uint64_t(primitives(primitive, count)) * instances;
+    dev_->stats.fetch.sequential.fetch_add(1, std::memory_order_relaxed);
+    dev_->stats.fetch.sequentialTriangles.fetch_add(uint64_t(primitives(primitive, count)) * instances,
+                                                    std::memory_order_relaxed);
     if (drawUnits(instances) >= kMeasureUnits)
-        dev_->stats.unpricedLarge++;
+        cb_->counts_.unpricedLarge++;
 #endif
 }
 
@@ -673,8 +674,7 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
     } else if (amplifies()) {
         amplificationScratch(p_, pl);
         mme::amplifyHeader(p_, indexed);
-        if (!instancedAmplification(pl))
-            heldAmplifyWords(pl);
+        heldAmplifyWords(pl);
     } else {
         mme::indirectHeader(p_, indexed);
     }
@@ -805,15 +805,21 @@ bool RenderEncoder::executeSlots(const IcbExecute &x, const char **why)
     } else {
         mme::icbRange(p_, x.first, x.count);
     }
+    const bool instancedAmp = !ordered && !patches && instancedAmplification(*emitted_) && amplifications_ == 2;
     if (ordered) {
         if (p_.room() < mme::kFetchCommandsWords)
             reserve();
         mme::fetchCommands(p_, true);
         SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetch.sequential++);
+    } else if (instancedAmp) {
+        if (p_.room() < 4)
+            reserve();
+        mme::icbAmpInstanced(p_, true);
     }
     const auto commands = [&] {
-        for (uint32_t a = 0; a < amplifications_; a++) {
-            if (amplifications_ > 1)
+        const uint32_t passes = instancedAmp ? 1u : amplifications_;
+        for (uint32_t a = 0; a < passes; a++) {
+            if (passes > 1)
                 icbAmplification(a);
             if (p_.at > bodyStart_)
                 bodies_.push_back({bodyStart_, p_.at});
@@ -834,6 +840,11 @@ bool RenderEncoder::executeSlots(const IcbExecute &x, const char **why)
                 reserve();
             },
             cb_->sampleMaskHeld_, compatibleRasterMask_, emitted_->ctWrite, std::min(pass_.count, 8u), mixed, commands);
+    if (instancedAmp) {
+        if (p_.room() < 4)
+            reserve();
+        mme::icbAmpInstanced(p_, false);
+    }
     if (patches)
         icbPatchesDone();
     // the commands set the polygon offset of their own kinds (icb::polygonOffset)

@@ -229,7 +229,8 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     if (!cb->_directIneligible &&
         (!drawn || p->_caTransform || drawn->fetchBits || drawn->storageBits || drawn->writtenSlots ||
          drawn->writesMemory[0] || drawn->writesMemory[1] || drawn->rec->rootSlots[0] || drawn->rec->rootSlots[1] ||
-         drawn->rec->shaderTests.flags || drawn->split != nullptr || _hasForms))
+         drawn->rec->shaderTests.flags || __atomic_load_n(&drawn->splitSource, __ATOMIC_ACQUIRE) != nullptr ||
+         _hasForms))
         cb->_directIneligible = true;
     if (!cb->_commandLog) {
         gm20bRetainObject(cb, p);

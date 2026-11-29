@@ -302,3 +302,78 @@ fn sm53_dual_issue_rejects_rro_and_variable_latency_int_ops() {
         );
     }
 }
+
+#[test]
+fn sm53_dual_issue_rejects_cbuf_alu_with_bound_texture() {
+    let sm_info = ShaderModelInfo::new(53, 64);
+    let mut labels = LabelAllocator::new();
+
+    let fadd_cbuf = |dst, a| {
+        Instr::new(OpFAdd {
+            dst: reg(dst, 1).into(),
+            srcs: [
+                reg(a, 1).into(),
+                SrcRef::CBuf(CBufRef {
+                    buf: CBuf::Binding(2),
+                    offset: 8,
+                })
+                .into(),
+            ],
+            saturate: false,
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+        })
+    };
+    let texs_bound = || {
+        Instr::new(OpTex {
+            dsts: [reg(4, 1).into(), reg(5, 1).into()],
+            fault: Dst::None,
+            tex: TexRef::CBuf(TexCBufRef { idx: 1, offset: 48 }),
+            srcs: [reg(2, 1).into(), reg(3, 1).into()],
+            dim: TexDim::_2D,
+            lod_mode: TexLodMode::Zero,
+            deriv_mode: TexDerivMode::Auto,
+            z_cmpr: false,
+            offset_mode: TexOffsetMode::None,
+            mem_eviction_priority: MemEvictionPriority::Normal,
+            nodep: true,
+            channel_mask: ChannelMask::new(0xf),
+            scalar: true,
+            f16: true,
+        })
+    };
+
+    for (name, mut pair) in [
+        ("FADD_cbuf+TEXS", vec![fadd_cbuf(6, 1), texs_bound()]),
+        ("TEXS+FADD_cbuf", vec![texs_bound(), fadd_cbuf(6, 1)]),
+    ] {
+        pair.push(Instr::new(OpExit {}));
+        let mut s = shader(
+            &sm_info,
+            vec![BasicBlock {
+                label: labels.alloc(),
+                uniform: true,
+                instrs: pair,
+            }],
+        );
+        s.calc_instr_deps();
+        assert!(
+            s.functions[0].blocks[0].instrs[0].deps.delay >= 1,
+            "{name} must not dual-issue on SM53"
+        );
+    }
+
+    let mut allowed = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![fadd(6, 8, 9), texs_bound(), Instr::new(OpExit {})],
+        }],
+    );
+    allowed.calc_instr_deps();
+    assert_eq!(
+        allowed.functions[0].blocks[0].instrs[0].deps.delay, 0,
+        "register-only FADD + bound TEXS with disjoint banks should still dual-issue"
+    );
+}

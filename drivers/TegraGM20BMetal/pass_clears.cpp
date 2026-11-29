@@ -42,7 +42,7 @@ void RenderEncoder::continuePass(uint8_t stores, uint8_t discards)
     setDepthBias(0, 0, 0);
     const float blend[4] = {};
     setBlendColor(blend);
-    SWITCH_METAL_DIAGNOSTIC(dev_->stats.fusedPasses++);
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fusedPasses++);
 }
 
 bool RenderEncoder::continueClearPass(const PassDesc &next)
@@ -74,7 +74,7 @@ bool RenderEncoder::continueClearPass(const PassDesc &next)
         pass_.depthStencil.loaded = !pass_.depthStencil.clearDepth && !pass_.depthStencil.clearStencil &&
                                     (pass_.depthStencil.loaded || next.depthStencil.loaded);
     }
-    SWITCH_METAL_DIAGNOSTIC(dev_->stats.fusedPasses++);
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fusedPasses++);
     return true;
 }
 
@@ -164,9 +164,9 @@ void RenderEncoder::clears(std::vector<Clear> &out, bool fused)
             }
             Clear c{j, 0, 0, rw, rh, a.clear};
             c.own = rw != w || rh != h;
-            SWITCH_METAL_DIAGNOSTIC(dev_->stats.clears++);
+            SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clears++);
             if (!c.own && (covered_ >> j & 1)) {
-                SWITCH_METAL_DIAGNOSTIC(dev_->stats.clearsElided++);
+                SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clearsElided++);
                 continue;
             }
             if (clearSeenOnlyByDraws(a.store, samples_, fused, pass_.drawn) && drawnClear(j, a.clear, out))
@@ -216,8 +216,8 @@ bool RenderEncoder::drawnClear(uint32_t j, const float *value, std::vector<Clear
         return false;
     if (!b.empty())
         out.push_back({j, b.x0, b.y0, b.x1, b.y1, value});
-    SWITCH_METAL_DIAGNOSTIC(dev_->stats.clearsNarrowed++);
-    SWITCH_METAL_DIAGNOSTIC(dev_->stats.clearPixelsLeft +=
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clearsNarrowed++);
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clearPixelsLeft +=
                             uint64_t(areaW_) * areaH_ - (b.empty() ? 0 : uint64_t(b.x1 - b.x0) * (b.y1 - b.y0)));
     return true;
 }

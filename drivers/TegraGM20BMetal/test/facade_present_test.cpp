@@ -1371,6 +1371,8 @@ void clientSurfaceDrawablePresentsAtScheduledTimeWithWriterPromise()
     drawable.texture = frame;
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     drawInto(cb, frame, o.state);
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit endEncoding];
     [cb presentDrawable:drawable];
     [cb presentDrawable:drawable atTime:123.5];
     [cb presentDrawable:drawable afterMinimumDuration:0.032];
@@ -1403,6 +1405,58 @@ void clientSurfaceDrawablePresentsAtScheduledTimeWithWriterPromise()
         std::lock_guard<std::mutex> l(kernel_model::callLock);
         EXPECT_NE(m.jobs.back().flags & TegraGM20BJobFulfills, 0u);
     }
+}
+
+void clientSurfaceDrawableDirectCommitSubmitsBeforePresentingWithNoPromise()
+{
+    const Opened o = openPacked(false);
+    ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
+    id<MTLTexture> frame = surfaceTarget(o.device);
+    ASSERT_TRUE(frame != nil);
+    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+
+    kernel_model::Model &m = kernel_model::model;
+    FenceGate gate;
+    const kernel_model::HooksCleared cleared;
+    gate.install(m);
+
+    size_t jobsBefore = 0;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        jobsBefore = m.jobs.size();
+    }
+
+    SurfaceDrawable *drawable = [SurfaceDrawable new];
+    drawable.texture = frame;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    drawInto(cb, frame, o.state);
+    [cb presentDrawable:drawable];
+    [cb presentDrawable:drawable atTime:123.5];
+    [cb presentDrawable:drawable afterMinimumDuration:0.032];
+    [cb commit];
+
+    EXPECT_EQ(drawable.presents, 3) << "direct-committed client frame must present inline before commit returns";
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusScheduled);
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        EXPECT_EQ(m.jobs.size(), jobsBefore + 1u) << "direct commit must submit GPU job before presenting";
+        EXPECT_TRUE(m.promiseCalls.empty()) << "direct commit already submitted so it must not create writer promises";
+    }
+
+    const std::vector<RecordedPresent> events = [drawable recorded];
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_EQ(events[0].kind, RecordedPresent::Kind::Immediate);
+    EXPECT_EQ(events[1].kind, RecordedPresent::Kind::AtTime);
+    EXPECT_DOUBLE_EQ(events[1].value, 123.5);
+    EXPECT_EQ(events[2].kind, RecordedPresent::Kind::AfterMinimumDuration);
+    EXPECT_DOUBLE_EQ(events[2].value, 0.032);
+
+    ASSERT_TRUE(gate.waitKernelWait());
+    gate.completeAll(m);
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(drawable.presents, 3);
 }
 
 }  // namespace
@@ -1503,4 +1557,9 @@ TEST(GM20BFacadePresent, CompositorEarlyPromisesCoverSurfaceBufferAndTextureBuff
 TEST(GM20BFacadePresent, ClientSurfaceDrawablePresentsAtScheduledTimeWithWriterPromise)
 {
     switch_ios::test::ExpectPassesInFreshProcess(clientSurfaceDrawablePresentsAtScheduledTimeWithWriterPromise);
+}
+
+TEST(GM20BFacadePresent, ClientSurfaceDrawableDirectCommitSubmitsBeforePresentingWithNoPromise)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(clientSurfaceDrawableDirectCommitSubmitsBeforePresentingWithNoPromise);
 }

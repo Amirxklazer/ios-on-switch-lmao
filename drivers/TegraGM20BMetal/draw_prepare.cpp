@@ -231,7 +231,7 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
         if (pair) {
             for (const Texture *plane : {t->luma, t->chroma})
                 cb_->use(plane->sampled ? *plane->sampled : *plane, false);
-            SWITCH_METAL_DIAGNOSTIC(dev_->stats.xrPairBinds++);
+            SWITCH_METAL_DIAGNOSTIC(cb_->counts_.xrPairBinds++);
         } else if (image) {
             cb_->use(*image, true);
         } else if (t && written) {
@@ -514,8 +514,8 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         compatible_ = pl;
     }
     const MixedDraw mixed = mixedForm(*pl);
-    SWITCH_METAL_DIAGNOSTIC(if (mixed == MixedDraw::Covering) dev_->stats.mixedCovering++;
-                            if (mixed == MixedDraw::Split) dev_->stats.mixedStageOff++);
+    SWITCH_METAL_DIAGNOSTIC(if (mixed == MixedDraw::Covering) cb_->counts_.mixedCovering++;
+                            if (mixed == MixedDraw::Split) cb_->counts_.mixedStageOff++);
     if (!prepareShaderTests(*pl, why))
         return false;
     if (p_.room() < 1024 + pl->methodCount() + (cb_->extrasLive_ ? cb_->extrasLive_->restore.size() : 0) +
@@ -554,7 +554,11 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     if (zcull_.candidate && !zcull_.invalidated && (dsChanged || pl != zcullProgram_)) {
         zcullProgram_ = pl;
         const bool earlyTests = pl->writesMemory[1] && zcullEarlyFragmentTests(pl->methodWords(), pl->methodCount());
+#if SWITCH_METAL_DIAGNOSTICS
+        const bool openBounds = pl->fragmentDepth && !(probeZcullKeep_ & kZcullKeepFragmentDepth);
+#else
         const bool openBounds = pl->fragmentDepth;
+#endif
         uint32_t keep = 0;
         const bool depthOn = zeta && zetaHasDepth(zeta->format) && pass_.depthStencil.depthEnabled,
                    stencilOn = zeta && zetaHasStencil(zeta->format) && pass_.depthStencil.stencilEnabled;
@@ -571,11 +575,11 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         if (zcullInvalidates(zcull_, ds_, depthOn, stencilOn, pl->fragmentDepth && !openBounds, shaderTestsActive_ != 0,
                              pl->writesMemory[1], earlyTests, keep)) {
             p.m(kInvalidateZcull, 0);
-            SWITCH_METAL_DIAGNOSTIC(d.stats.zcullInvalidations++);
+            SWITCH_METAL_DIAGNOSTIC(cb_->counts_.zcullInvalidations++);
         } else if (openBounds != zcull_.boundsOpen) {
             p.m(NVB197_SET_ZCULL_BOUNDS, openBounds ? kZcullBoundsUnbounded : 0u);
             zcull_.boundsOpen = openBounds;
-            SWITCH_METAL_DIAGNOSTIC(d.stats.nvnBoundsOpened += openBounds);
+            SWITCH_METAL_DIAGNOSTIC(cb_->counts_.nvnBoundsOpened += openBounds);
         }
     }
     if (zcull_.candidate && !zcull_.invalidated && !zcull_.criterionConflict) {
@@ -962,7 +966,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         if (needed == AttachmentBarrier::Pixel &&
             !(fetchedCompressed ? written_.meetsTiles(*geometryAnalysis) : written_.meets(*geometryAnalysis))) {
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-            SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetchBarriersElided++);
+            SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fetchBarriersElided++);
 #endif
 #ifdef SWITCH_METAL_HARNESS_MARKS
             // the host frame harness's builds only (test/build.sh): nvdec names this mark ELIDED, and eqcheck takes a
@@ -971,10 +975,10 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
 #endif
         } else {
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-            SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetchBarriers++);
+            SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fetchBarriers++);
 #endif
             if (needed == AttachmentBarrier::Shader) {
-                SWITCH_METAL_DIAGNOSTIC(d.stats.storageBarriers++);
+                SWITCH_METAL_DIAGNOSTIC(cb_->counts_.storageBarriers++);
                 tiledCacheDrain(p, d.k_.info());
                 p.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
                 p.m(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
@@ -996,9 +1000,12 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.interlockDraws += pl->storageBits != 0);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.rasterOrderedDraws += pl->rec && (pl->rec->flags & PipelineRasterOrdered));
 #if SWITCH_METAL_DIAGNOSTICS
-    if (pl->rec && pl->storageBits)
+    if (pl->rec && pl->storageBits && !__atomic_load_n(&pl->interlockKeyNoted, __ATOMIC_RELAXED) &&
+        !__atomic_exchange_n(&pl->interlockKeyNoted, true, __ATOMIC_RELAXED))
         dev_->stats.fetch.interlockKeys.note(pl->rec->keyHash);
-    if (pl->rec && __atomic_load_n(&pl->genericState, __ATOMIC_RELAXED))
+    if (pl->rec && __atomic_load_n(&pl->genericState, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&pl->genericKeyNoted, __ATOMIC_RELAXED) &&
+        !__atomic_exchange_n(&pl->genericKeyNoted, true, __ATOMIC_RELAXED))
         dev_->stats.fetch.genericKeys.note(pl->rec->keyHash);
 #endif
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.interlocked += (pl->fetchBits & pl->storageBits) != 0);
@@ -1070,13 +1077,13 @@ void RenderEncoder::fetchBarrier(Push &p)
 void RenderEncoder::countRules(const Pipeline &pl)
 {
     if (pl.fetchBits && anyWritten_) {
-        dev_->stats.fetchBarriersAnyColor++;
+        cb_->counts_.fetchBarriersAnyColor++;
         anyWritten_ = false;
     }
     anyWritten_ |= pl.writeBits != 0;
     const uint8_t stored = pl.fetchBits & pl.writeBits, ropWrites = pl.writeBits & ~pl.fetchBits;
     if ((pl.fetchBits & ropWritten_) || (ropWrites & storageWritten_)) {
-        dev_->stats.fetchBarriersInterlocked++;
+        cb_->counts_.fetchBarriersInterlocked++;
         ropWritten_ = storageWritten_ = 0;
     }
     ropWritten_ |= ropWrites;

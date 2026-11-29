@@ -865,6 +865,30 @@ public:
         return __atomic_load_n(fence_.load(std::memory_order_acquire), __ATOMIC_ACQUIRE);
     }
 
+    bool canCommitDirect() const
+    {
+        if (!channelReady_.load(std::memory_order_acquire) || contextless_.load(std::memory_order_relaxed) ||
+            k_.lost(channel_.load(std::memory_order_acquire)))
+            return false;
+        const volatile uint32_t *fence = fence_.load(std::memory_order_acquire);
+        return fence == &kNoFence || uint32_t(lastSubmitted() - __atomic_load_n(fence, __ATOMIC_ACQUIRE)) < 8u;
+    }
+
+    bool directRingsReady() const
+    {
+        return ringHasDirectRoom(push_, 64 << 10) && ringHasDirectRoom(upload_, 32 << 10);
+    }
+
+    void setNonBlockingEncode(bool on)
+    {
+        nonBlockingEncode_ = on;
+    }
+
+    bool wouldBlock() const
+    {
+        return wouldBlock_;
+    }
+
     // 0 before the channel is made (it may be made on another thread: a client's first mipmapped texture)
     uint32_t submitted() const
     {
@@ -1638,7 +1662,23 @@ private:
     // rings replaced by larger ones, freed once the GPU passed the seqno
     std::vector<OutgrownRing> grownOut_;
     bool overflowing_ = false;  // the open command buffer outgrew a ring with no memory for a larger one
+    bool nonBlockingEncode_ = false;
+    bool wouldBlock_ = false;
     std::deque<std::vector<uint8_t>> overflow_;  // where it is written then (never submitted)
+
+    bool ringHasDirectRoom(const Ring &r, uint64_t bytes) const
+    {
+        if (!r.bo.bytes || bytes > r.bo.bytes)
+            return false;
+        uint64_t at = (r.head + 255u) & ~uint64_t(255u);
+        if (at + bytes > r.bo.bytes)
+            at = 0;
+        for (const Ring::Span &s : r.inflight)
+            if (s.submitted && !done(s.seqno) && s.begin < at + bytes && at < s.end)
+                return false;
+        return true;
+    }
+
     // Written by openChannel (under channelLock_) and reopen (submit thread); read unlocked by waitFence, promise,
     // eventWord, channelCurrent and captureCpuCompletion on other threads.
     std::atomic<uint32_t> channel_{0};

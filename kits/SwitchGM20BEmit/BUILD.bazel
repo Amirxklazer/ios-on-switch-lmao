@@ -118,7 +118,7 @@ cc_binary(
         ":push_headers_mesa",
         "//kits/SwitchGM20B:SwitchGM20BTegra.h",
     ],
-    copts = MESA_MME_COPTS,
+    copts = MESA_MME_COPTS + ["-UNDEBUG"],
     tags = ["no-lint"],
 )
 

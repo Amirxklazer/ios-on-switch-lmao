@@ -470,12 +470,19 @@ memorystatus_send_note(int event_code, void *data, uint32_t data_length)
 }
 
 boolean_t
-memorystatus_warn_process(const proc_t p, __unused boolean_t is_active, __unused boolean_t is_fatal, boolean_t limit_exceeded)
+memorystatus_warn_process(const proc_t p, boolean_t is_active, boolean_t is_fatal, boolean_t limit_exceeded)
 {
 	/*
 	 * This function doesn't take a reference to p or lock it. So it better be the current process.
 	 */
 	assert(p == current_proc());
+	return memorystatus_warn_process_ref(p, is_active, is_fatal, limit_exceeded);
+}
+
+/* Caller holds a proc_ref on p (or p == current_proc()) and must not hold proc_list_lock. */
+boolean_t
+memorystatus_warn_process_ref(const proc_t p, __unused boolean_t is_active, __unused boolean_t is_fatal, boolean_t limit_exceeded)
+{
 	pid_t pid = proc_getpid(p);
 	boolean_t ret = FALSE;
 	boolean_t found_knote = FALSE;

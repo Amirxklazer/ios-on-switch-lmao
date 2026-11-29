@@ -28,7 +28,8 @@ TEST(GM20BMemSource, OnlyTheRefillThreadMakesSparesOfUnits)
 		pool, "bool spareBuffer(SparePool *p, switch_gpu_spare_kind kind, uint64_t bytes,");
 	EXPECT_TRUE(make.before("switch_gpu_cached_buffer_units(bytes, buffer)",
 				"switch_gpu_cached_buffer_pages(bytes, buffer)"));
-	EXPECT_EQ(CodeText(pool).count("spareMake("), 2u) << "its definition and spareRefillWork's call";
+	EXPECT_EQ(CodeText(pool).count("spareMake("), 2u)
+		<< "its definition and spareRefillWork's call";
 	EXPECT_TRUE(Block(pool, "void spareRefillWork(SparePool *p)").has("spareMake(p, slot)"));
 	const CodeText alloc =
 		Block(unit("TegraGM20BUserClientBo.cpp"), "IOReturn AGXDeviceUserClient::boAlloc(");
@@ -42,8 +43,8 @@ TEST(GM20BMemSource, AUnitIsOneAlignedContiguousRun)
 {
 	const std::string buffer = unit("SwitchGpuCachedBuffer.cpp");
 	EXPECT_TRUE(Block(buffer, "bool switch_gpu_cached_buffer_units(")
-			    .has("switch_iokit_fresh_memory(SWITCH_GPU_SPARE_UNIT_BYTES, "
-				 "SWITCH_GPU_SPARE_UNIT_BYTES, SWITCH_IOKIT_FRESH_CACHED, &cpu)"));
+			    .has("freshBuffer(bytes, SWITCH_GPU_SPARE_UNIT_BYTES, "
+				 "SWITCH_IOKIT_FRESH_CACHED, out)"));
 	EXPECT_TRUE(Block(buffer, "bool switch_gpu_cached_buffer_alone(")
 			    .has("getRetainCount() == (buffer.map ? 2 : 1)"));
 }

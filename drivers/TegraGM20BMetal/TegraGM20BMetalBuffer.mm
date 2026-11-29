@@ -107,8 +107,7 @@
     if (_heap)
         return [(id<MTLHeap>)_heap setPurgeableState:MTLPurgeableStateKeepCurrent];
     if (gRM && !_raw.arena && !_raw.import && _raw.span.valid()) {
-        const bool idle = gRM->committed.load(std::memory_order_acquire) == 0;
-        const auto prev = gRM->raw->setBufferPurgeable(_raw, gm20b::Device::PurgeState(state), idle);
+        const auto prev = gRM->raw->setBufferPurgeable(_raw, gm20b::Device::PurgeState(state), false);
         if (state != MTLPurgeableStateKeepCurrent)
             _purgeable = state;
         return MTLPurgeableState(prev);

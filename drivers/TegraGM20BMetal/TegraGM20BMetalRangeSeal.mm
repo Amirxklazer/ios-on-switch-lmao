@@ -429,9 +429,9 @@ bool SwitchMetalRangeEncode::seal(size_t to)
         cb->_firstStamp = rc->stamp;
 #endif
     cb->_rangeLoopStamp = rc->loopsLaid ? rc->stamp : 0;
-    SWITCH_METAL_DIAGNOSTIC(d_->stats.levelPasses += levelPasses_);
-    SWITCH_METAL_DIAGNOSTIC(gRM->stats.draws += rc->draws);
-    SWITCH_METAL_DIAGNOSTIC(gRM->stats.passes += rc->passes);
-    SWITCH_METAL_DIAGNOSTIC(gRM->stats.copies += rc->blits);
+    SWITCH_METAL_DIAGNOSTIC(if (levelPasses_) d_->stats.levelPasses.fetch_add(levelPasses_, std::memory_order_relaxed));
+    SWITCH_METAL_DIAGNOSTIC(if (rc->draws) gRM->stats.draws.fetch_add(rc->draws, std::memory_order_relaxed));
+    SWITCH_METAL_DIAGNOSTIC(if (rc->passes) gRM->stats.passes.fetch_add(rc->passes, std::memory_order_relaxed));
+    SWITCH_METAL_DIAGNOSTIC(if (rc->blits) gRM->stats.copies.fetch_add(rc->blits, std::memory_order_relaxed));
     return true;
 }

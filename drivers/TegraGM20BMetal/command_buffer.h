@@ -510,9 +510,13 @@ private:
     // the encode's per-draw and per-bind counts, kept plainly and added to the device's at the next begin(): an atomic
     // add per draw for each was a measurable share of a debug build's draw
     struct DrawCounts {
-        uint64_t uploadBytes = 0, segmentBinds = 0, segmentWords = 0, segmentSkips = 0, segmentCopies = 0,
-                 blendKillBinds = 0, interlockDraws = 0, interlocked = 0, interlockedBlends = 0, twinRule = 0,
-                 rasterOrderedDraws = 0, amplifiedDraws = 0, guestHoleWrites = 0;
+        uint64_t uploadBytes = 0, pushBytes = 0, segmentBinds = 0, segmentWords = 0, segmentSkips = 0,
+                 segmentCopies = 0, blendKillBinds = 0, interlockDraws = 0, interlocked = 0, interlockedBlends = 0,
+                 twinRule = 0, rasterOrderedDraws = 0, amplifiedDraws = 0, guestHoleWrites = 0, fetchBarriers = 0,
+                 fetchBarriersElided = 0, storageBarriers = 0, fetchBarriersAnyColor = 0, fetchBarriersInterlocked = 0,
+                 pricedStatic = 0, pricedLearned = 0, unpricedLarge = 0, clears = 0, clearsElided = 0,
+                 clearsNarrowed = 0, clearPixelsLeft = 0, fusedPasses = 0, mixedCovering = 0, mixedStageOff = 0,
+                 xrPairBinds = 0, zcullInvalidations = 0, nvnBoundsOpened = 0, bandedDraws = 0, bands = 0;
         uint64_t splitTwins = 0, splitWhole[size_t(SplitWhole::Count)] = {};
     } counts_;
 

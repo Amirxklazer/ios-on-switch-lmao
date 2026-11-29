@@ -595,7 +595,7 @@ NSArray *gm20bTakeHandlers(SwitchMetalCommandBuffer *cb, NSMutableArray *__stron
 
 // TegraGM20BMetalFinish.mm
 extern GpuMemoryRelease &gRawRelease;
-void scheduled(SwitchMetalCommandBuffer *cb);
+void scheduled(SwitchMetalCommandBuffer *cb, bool inlinePresents = false);
 dispatch_queue_t followingRootQueue();
 dispatch_queue_t followingSerialQueue(const char *label);
 void finish(SwitchMetalCommandBuffer *cb, NSError *error);

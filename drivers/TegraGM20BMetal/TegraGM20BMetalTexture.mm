@@ -58,6 +58,9 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
 
 - (void)dealloc
 {
+#if SWITCH_METAL_DIAGNOSTICS
+    forgetFreshTrace(self);
+#endif
     if (_ownForm)
         gm20bForgetForm(self);
     if (_heap && !_raw.arena) {
@@ -241,8 +244,7 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
         return [(id<MTLHeap>)_heap setPurgeableState:MTLPurgeableStateKeepCurrent];
     if (gRM && _gm20bOk && !_raw.arena && !_raw.import && !_raw.view && !_raw.memoryless && !_buffer &&
         (_raw.span.valid() || _raw.zeta)) {
-        const bool idle = gRM->committed.load(std::memory_order_acquire) == 0;
-        const auto prev = gRM->raw->setTexturePurgeable(_raw, gm20b::Device::PurgeState(state), idle);
+        const auto prev = gRM->raw->setTexturePurgeable(_raw, gm20b::Device::PurgeState(state), false);
         if (state != MTLPurgeableStateKeepCurrent)
             _purgeable = state;
         return MTLPurgeableState(prev);

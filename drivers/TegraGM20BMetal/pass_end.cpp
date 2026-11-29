@@ -547,7 +547,7 @@ void RenderEncoder::end()
     [[maybe_unused]] const uint64_t bodyWords = appendBodies(cb_->segments_, bodies_, [&d](const uint32_t *word) {
         return d.pushVa(word);
     });
-    SWITCH_METAL_DIAGNOSTIC(d.stats.pushBytes += (bodyWords + prologueWords) * 4);
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.pushBytes += (bodyWords + prologueWords) * 4);
     bodies_.clear();
     // shadow targets the pass stores: their pool images back over what it rendered (the render area; a Clear's reach past it),
     // after the 3D engine is done with them
@@ -593,7 +593,7 @@ void RenderEncoder::end()
         cb_->lastEngine_ = BarrierEngine::Copy;
         cb_->passShaderFlushed_ = false;
         d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(q.at) - d.push_.bo.cpu);
-        SWITCH_METAL_DIAGNOSTIC(d.stats.pushBytes += uint64_t(q.at - at) * 4);
+        SWITCH_METAL_DIAGNOSTIC(cb_->counts_.pushBytes += uint64_t(q.at - at) * 4);
     }
     if (const uint8_t aspects =
             (separate_.storeDepth ? kShaderTestDepth : 0) | (separate_.storeStencil ? kShaderTestStencil : 0);
@@ -615,7 +615,7 @@ void RenderEncoder::end()
         cb_->lastEngine_ = BarrierEngine::Copy;
         cb_->passShaderFlushed_ = false;
         d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(q.at) - d.push_.bo.cpu);
-        SWITCH_METAL_DIAGNOSTIC(d.stats.pushBytes += uint64_t(q.at - at) * 4);
+        SWITCH_METAL_DIAGNOSTIC(cb_->counts_.pushBytes += uint64_t(q.at - at) * 4);
     }
 }
 

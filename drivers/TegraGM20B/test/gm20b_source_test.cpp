@@ -144,7 +144,8 @@ TEST(GM20BPoolPolicySource, SystemBosUseOnlyWriteCombinedSpares)
 				 "switch_gpu_cached_buffer_write_combined(bytes, buffer);"));
 	const CodeText wc = Block(SourceText("../SwitchGpuCachedBuffer.cpp"),
 				  "bool switch_gpu_cached_buffer_write_combined(");
-	EXPECT_TRUE(wc.has("return freshBuffer(bytes, SWITCH_IOKIT_FRESH_WRITE_COMBINED, out);"));
+	EXPECT_TRUE(
+		wc.has("return freshBuffer(bytes, 0, SWITCH_IOKIT_FRESH_WRITE_COMBINED, out);"));
 	const CodeText fresh = Block(SourceText("../../../kernel/switch/iokit/fresh_memory.cpp"),
 				     "IOMemoryDescriptor *switch_iokit_fresh_memory(");
 	EXPECT_TRUE(fresh.has("options |= kIOMemoryPersistent | (kIOWriteCombineCache << "
@@ -2002,10 +2003,13 @@ TEST(GM20BSparesSource, ARefilledSparesPagesComeFromItsDescriptor)
 	const CodeText units = Block(
 		SourceText("../SwitchGpuCachedBuffer.cpp"),
 		"bool switch_gpu_cached_buffer_units(uint64_t bytes, SwitchGpuCachedBuffer *out)");
-	EXPECT_TRUE(units.has("createMappingInTask(kernel_task, 0, kIOMapAnywhere)"));
+	EXPECT_TRUE(units.has("freshBuffer(bytes, SWITCH_GPU_SPARE_UNIT_BYTES, "
+			      "SWITCH_IOKIT_FRESH_CACHED, out)"));
+	EXPECT_FALSE(units.has("IOMultiMemoryDescriptor"));
 	EXPECT_FALSE(units.has("kIOMapPrefault"));
-	// the view's first touch is here, with no lock held, not the zeroing queue's cache maintenance under its lock
-	EXPECT_TRUE(units.has("(void)bytesOf[off];"));
+	const CodeText fresh = Block(SourceText("../../../kernel/switch/iokit/fresh_memory.cpp"),
+				     "IOMemoryDescriptor *switch_iokit_fresh_memory(");
+	EXPECT_TRUE(fresh.has("switch_kmem_alloc_runs("));
 }
 
 // Every sleep on the submit gate's event goes through the gate, whose sleeper count decides whether a mutation's end

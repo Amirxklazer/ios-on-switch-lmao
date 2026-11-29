@@ -3,6 +3,7 @@
 #include "follow.h"
 #include "handoff_queue.h"
 #include <pthread.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -56,8 +57,15 @@ public:
 
     void enqueue(std::function<void()> fn)
     {
-        if (fn)
+        if (fn) {
+            state_->pending.fetch_add(1, std::memory_order_acq_rel);
             state_->queue.push(std::move(fn));
+        }
+    }
+
+    bool idle() const
+    {
+        return !state_ || state_->pending.load(std::memory_order_acquire) == 0;
     }
 
     void stop()
@@ -70,6 +78,7 @@ public:
 private:
     struct State {
         HandoffQueue<std::function<void()>> queue;
+        std::atomic<uint32_t> pending{0};
     };
 
     static void *run(void *arg)
@@ -93,6 +102,8 @@ private:
                 fn();
             fn = nullptr;
             objc_autoreleasePoolPop(pool);
+            if (!stopped)
+                state->pending.fetch_sub(1, std::memory_order_release);
             if (stopped)
                 return nullptr;
         }

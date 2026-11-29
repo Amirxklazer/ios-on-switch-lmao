@@ -1007,6 +1007,18 @@ fn collect_instr_rw(instr: &Instr) -> (Vec<RegRef>, Vec<RegRef>, bool) {
             _ => {}
         }
     }
+    // Bound texture ops fetch their handle through the warp scheduler's single
+    // constant-buffer read port; dual-issuing with a cbuf ALU op silently
+    // corrupts the pair on GM20B.
+    reads_cbuf |= match &instr.op {
+        Op::Tex(op) => !matches!(op.tex, TexRef::Bindless),
+        Op::Tld(op) => !matches!(op.tex, TexRef::Bindless),
+        Op::Tld4(op) => !matches!(op.tex, TexRef::Bindless),
+        Op::Tmml(op) => !matches!(op.tex, TexRef::Bindless),
+        Op::Txd(op) => !matches!(op.tex, TexRef::Bindless),
+        Op::Txq(op) => !matches!(op.tex, TexRef::Bindless),
+        _ => false,
+    };
     for dst in instr.dsts() {
         if let Dst::Reg(r) = dst {
             writes.push(*r);

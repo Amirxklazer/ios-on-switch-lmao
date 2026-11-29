@@ -771,9 +771,30 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
                                                                                      const char **why)
 {
     gm20b::Device &d = *gRM->raw;
+    if (!d.directRingsReady())
+        return SwitchMetalDirectResult::Fallback;
+
+    struct NonBlockingGuard {
+        gm20b::Device &dev;
+
+        explicit NonBlockingGuard(gm20b::Device &device) : dev(device)
+        {
+            dev.setNonBlockingEncode(true);
+        }
+
+        ~NonBlockingGuard()
+        {
+            dev.setNonBlockingEncode(false);
+        }
+    } nonBlocking(d);
+
     gm20b::CommandBuffer *rc = d.begin();
     if (!rc)
         return SwitchMetalDirectResult::Fallback;
+    if (d.wouldBlock()) {
+        rc->abandon();
+        return SwitchMetalDirectResult::Fallback;
+    }
     const uint64_t generation = d.channelGeneration();
     rc->internalCompletion();
     rc->quietEnd = false;
@@ -798,10 +819,15 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
     for (size_t at = 0; at < total; ++at) {
         const SwitchMetalPlanOperation op = plan.ownOperation(at);
         if (op.op == OpDraw) {
+            if (!re) {
+                rc->abandon();
+                return SwitchMetalDirectResult::Fallback;
+            }
             const SwitchMetalPlanDraw &draw = plan.drawAt(op.payload, true);
             if (cursor.render != draw.state)
                 gm20b::applyRenderState(plan, draw.state, cursor, sink, true);
-            if (!re->draw(draw.primitive, draw.first, draw.count, draw.instances, draw.baseInstance, why)) {
+            if (!re->draw(draw.primitive, draw.first, draw.count, draw.instances, draw.baseInstance, why) ||
+                d.wouldBlock()) {
                 rc->abandon();
                 return SwitchMetalDirectResult::Fallback;
             }
@@ -815,9 +841,17 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
                 re = nullptr;
                 sink.render = nullptr;
             }
+            if (d.wouldBlock()) {
+                rc->abandon();
+                return SwitchMetalDirectResult::Fallback;
+            }
             continue;
         }
         if (op.op == OpRender) {
+            if (re) {
+                rc->abandon();
+                return SwitchMetalDirectResult::Fallback;
+            }
             cursor.reset();
             ++encoderCount;
             const SwitchMetalPass &pass = cb->_passes.own(plan.ownBegin(at).pass);
@@ -871,7 +905,7 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
             p.height = uint32_t(std::min<NSUInteger>(pass.height, UINT32_MAX));
             p.layers = 1;
             re = rc->render(p, why);
-            if (!re) {
+            if (!re || d.wouldBlock()) {
                 rc->abandon();
                 return SwitchMetalDirectResult::Fallback;
             }
@@ -881,6 +915,10 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
             continue;
         }
         if (op.op == OpDrawIndexed) {
+            if (!re) {
+                rc->abandon();
+                return SwitchMetalDirectResult::Fallback;
+            }
             const SwitchMetalPlanDraw &draw = plan.drawAt(op.payload, true);
             if (cursor.render != draw.state)
                 gm20b::applyRenderState(plan, draw.state, cursor, sink, true);
@@ -892,7 +930,8 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
             useBuffer(rc, indices, false);
             if (!re->drawIndexed(draw.primitive, draw.count, draw.indexType == MTLIndexTypeUInt16 ? 2 : 4,
                                  &indices->_raw, draw.indexOffset, draw.instances, draw.baseVertex, draw.baseInstance,
-                                 why)) {
+                                 why) ||
+                d.wouldBlock()) {
                 rc->abandon();
                 return SwitchMetalDirectResult::Fallback;
             }
@@ -906,6 +945,10 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
         re->plan(passUses);
         re->end();
         re = nullptr;
+    }
+    if (d.wouldBlock()) {
+        rc->abandon();
+        return SwitchMetalDirectResult::Fallback;
     }
     uint32_t seq = 0;
     const bool committed = rc->commit(seq);
@@ -983,10 +1026,12 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
     if (!cb->_firstStamp)
         cb->_firstStamp = rc->stamp;
     cb->_pipelineEncoders = encoderCount;
-    gRM->stats.sealedEncoders += encoderCount;
-    gRM->stats.raw++;
-    gRM->stats.draws += rc->draws;
-    gRM->stats.passes += rc->passes;
+    gRM->stats.sealedEncoders.fetch_add(encoderCount, std::memory_order_relaxed);
+    gRM->stats.raw.fetch_add(1, std::memory_order_relaxed);
+    if (rc->draws)
+        gRM->stats.draws.fetch_add(rc->draws, std::memory_order_relaxed);
+    if (rc->passes)
+        gRM->stats.passes.fetch_add(rc->passes, std::memory_order_relaxed);
 #endif
 #if SWITCH_METAL_STATS
     if (!cb->_kickedTicks)

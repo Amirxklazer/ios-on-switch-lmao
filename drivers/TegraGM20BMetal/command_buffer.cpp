@@ -178,6 +178,7 @@ CommandBuffer *Device::begin()
     cb.nativeSurfaces_.clear();
     cb.pitchImports_.clear();
     overflowing_ = false;
+    wouldBlock_ = false;
     overflow_.clear();
     cb.pushStart_ = push_.head;
     cb.uploadStart_ = upload_.head;
@@ -346,23 +347,48 @@ std::shared_ptr<ResourceReadyCompletion> CommandBuffer::resourceReadiness(std::f
 #if SWITCH_METAL_DIAGNOSTICS
 void CommandBuffer::foldCounts()
 {
+    const auto add = [](std::atomic<uint64_t> &dst, uint64_t v) {
+        if (v)
+            dst.fetch_add(v, std::memory_order_relaxed);
+    };
     Device::Stats &stats = dev_->stats;
-    stats.uploadBytes += counts_.uploadBytes;
-    stats.segmentBinds += counts_.segmentBinds;
-    stats.segmentWords += counts_.segmentWords;
-    stats.segmentSkips += counts_.segmentSkips;
-    stats.segmentCopies += counts_.segmentCopies;
-    stats.blendKillBinds += counts_.blendKillBinds;
-    stats.interlockDraws += counts_.interlockDraws;
-    stats.rasterOrderedDraws += counts_.rasterOrderedDraws;
-    stats.amplifiedDraws += counts_.amplifiedDraws;
-    stats.guestHoleWrites += counts_.guestHoleWrites;
-    stats.fetch.interlocked += counts_.interlocked;
-    stats.fetch.interlockedBlends += counts_.interlockedBlends;
-    stats.fetch.twinRule += counts_.twinRule;
-    stats.splitTwins += counts_.splitTwins;
+    add(stats.uploadBytes, counts_.uploadBytes);
+    add(stats.pushBytes, counts_.pushBytes);
+    add(stats.segmentBinds, counts_.segmentBinds);
+    add(stats.segmentWords, counts_.segmentWords);
+    add(stats.segmentSkips, counts_.segmentSkips);
+    add(stats.segmentCopies, counts_.segmentCopies);
+    add(stats.blendKillBinds, counts_.blendKillBinds);
+    add(stats.interlockDraws, counts_.interlockDraws);
+    add(stats.rasterOrderedDraws, counts_.rasterOrderedDraws);
+    add(stats.amplifiedDraws, counts_.amplifiedDraws);
+    add(stats.guestHoleWrites, counts_.guestHoleWrites);
+    add(stats.fetch.interlocked, counts_.interlocked);
+    add(stats.fetch.interlockedBlends, counts_.interlockedBlends);
+    add(stats.fetch.twinRule, counts_.twinRule);
+    add(stats.fetchBarriers, counts_.fetchBarriers);
+    add(stats.fetchBarriersElided, counts_.fetchBarriersElided);
+    add(stats.storageBarriers, counts_.storageBarriers);
+    add(stats.fetchBarriersAnyColor, counts_.fetchBarriersAnyColor);
+    add(stats.fetchBarriersInterlocked, counts_.fetchBarriersInterlocked);
+    add(stats.pricedStatic, counts_.pricedStatic);
+    add(stats.pricedLearned, counts_.pricedLearned);
+    add(stats.unpricedLarge, counts_.unpricedLarge);
+    add(stats.clears, counts_.clears);
+    add(stats.clearsElided, counts_.clearsElided);
+    add(stats.clearsNarrowed, counts_.clearsNarrowed);
+    add(stats.clearPixelsLeft, counts_.clearPixelsLeft);
+    add(stats.fusedPasses, counts_.fusedPasses);
+    add(stats.mixedCovering, counts_.mixedCovering);
+    add(stats.mixedStageOff, counts_.mixedStageOff);
+    add(stats.xrPairBinds, counts_.xrPairBinds);
+    add(stats.zcullInvalidations, counts_.zcullInvalidations);
+    add(stats.nvnBoundsOpened, counts_.nvnBoundsOpened);
+    add(stats.bandedDraws, counts_.bandedDraws);
+    add(stats.bands, counts_.bands);
+    add(stats.splitTwins, counts_.splitTwins);
     for (size_t k = 0; k < size_t(SplitWhole::Count); k++)
-        stats.splitWhole[k] += counts_.splitWhole[k];
+        add(stats.splitWhole[k], counts_.splitWhole[k]);
     counts_ = {};
 }
 #endif
@@ -815,8 +841,9 @@ bool CommandBuffer::commit(uint32_t &seqno)
     d.noteCommittedTimings(timings);
     SWITCH_METAL_DIAGNOSTIC(if (drawTimes_) d.committedDrawTimes(*this, seq));
     releaseNativeReads();
-    SWITCH_METAL_DIAGNOSTIC(d.stats.commits++);
-    SWITCH_METAL_DIAGNOSTIC(d.stats.passPixelOpenings.fetch_add(pixelOpenings_, std::memory_order_relaxed));
+    SWITCH_METAL_DIAGNOSTIC(d.stats.commits.fetch_add(1, std::memory_order_relaxed));
+    SWITCH_METAL_DIAGNOSTIC(if (pixelOpenings_)
+                                d.stats.passPixelOpenings.fetch_add(pixelOpenings_, std::memory_order_relaxed));
     notSubmittedLine.submitted = true;
     return true;
 }
@@ -843,10 +870,14 @@ void CommandBuffer::settleZcull()
 void CommandBuffer::parkZcull()
 {
     Device &d = *dev_;
-    SWITCH_METAL_DIAGNOSTIC(d.stats.zcullPasses += zcullCounts_.passes; d.stats.zcullLoads += zcullCounts_.loads;
-                            d.stats.zcullCarried += zcullCounts_.carried;
-                            d.stats.zcullStores += scratch_->zcullPlanes.stores();
-                            d.stats.zcullUnstored += scratch_->zcullPlanes.unstored());
+    SWITCH_METAL_DIAGNOSTIC(
+        if (zcullCounts_.passes) d.stats.zcullPasses.fetch_add(zcullCounts_.passes, std::memory_order_relaxed);
+        if (zcullCounts_.loads) d.stats.zcullLoads.fetch_add(zcullCounts_.loads, std::memory_order_relaxed);
+        if (zcullCounts_.carried) d.stats.zcullCarried.fetch_add(zcullCounts_.carried, std::memory_order_relaxed);
+        if (const uint64_t s = scratch_->zcullPlanes.stores())
+            d.stats.zcullStores.fetch_add(s, std::memory_order_relaxed);
+        if (const uint64_t u = scratch_->zcullPlanes.unstored())
+            d.stats.zcullUnstored.fetch_add(u, std::memory_order_relaxed));
     ZcullCarry &carry = d.zcullCarry_;
     if (zcullResumed_)
         carry.to = nullptr;
@@ -931,6 +962,7 @@ void CommandBuffer::abandon()
     d.scrubsReturned(*this);
     d.closedCount_.store(d.closedCount_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     d.overflowing_ = false;
+    d.wouldBlock_ = false;
     d.overflow_.clear();
     for (Device::Ring *r : {&d.push_, &d.upload_}) {
         // drop the open command buffer's spans and give back what it took (nothing else was allocated since: one encodes)
@@ -943,6 +975,7 @@ void CommandBuffer::abandon()
             r->outgrown.clear();
             r->head = r->since = 0;
         }
+        r->clear = r->head;
     }
     segments_.clear();
     scratch_->dirty.clear();

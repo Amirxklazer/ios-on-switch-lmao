@@ -305,6 +305,8 @@ void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t p
                      uint32_t count, uint32_t instances, uint32_t base, const gm20b::Pipeline *native,
                      bool hasResources)
 {
+    if (!cb->_encOpen)
+        cb->_directIneligible = true;
     const bool captures = cb->_plan.capturesRender();
     const bool resolves = captures && native && native->rec;
     if (!hasResources && resolves) {
@@ -349,12 +351,14 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         _directIneligible = true;
         gm20bPipelineStop(self, VetoVariant);
     }
-    if (!_directIneligible && cmd.op != OpDraw && cmd.op != OpDrawIndexed && cmd.op != OpRender && cmd.op != OpEnd &&
-        cmd.op != OpPipeline && cmd.op != OpScissor && cmd.op != OpViewport && cmd.op != OpCull &&
-        cmd.op != OpWinding && cmd.op != OpFillMode && cmd.op != OpBlendColor && cmd.op != OpStencilRef &&
-        cmd.op != OpDepthBias && cmd.op != OpDepthClip && cmd.op != OpDepthStencil && cmd.op != OpBuffer &&
-        cmd.op != OpBufferOffset && cmd.op != OpBytes && cmd.op != OpTexture && cmd.op != OpSampler &&
-        cmd.op != OpAmplification)
+    if (!_directIneligible &&
+        ((!_encOpen && cmd.op != OpRender) ||
+         (cmd.op != OpDraw && cmd.op != OpDrawIndexed && cmd.op != OpRender && cmd.op != OpEnd &&
+          cmd.op != OpPipeline && cmd.op != OpScissor && cmd.op != OpViewport && cmd.op != OpCull &&
+          cmd.op != OpWinding && cmd.op != OpFillMode && cmd.op != OpBlendColor && cmd.op != OpStencilRef &&
+          cmd.op != OpDepthBias && cmd.op != OpDepthClip && cmd.op != OpDepthStencil && cmd.op != OpBuffer &&
+          cmd.op != OpBufferOffset && cmd.op != OpBytes && cmd.op != OpTexture && cmd.op != OpSampler &&
+          cmd.op != OpAmplification)))
         _directIneligible = true;
     if (cmd.op == OpCompute)
         _predicates.computeEncoder(cmd.a);

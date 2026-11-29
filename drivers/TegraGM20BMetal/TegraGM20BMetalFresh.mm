@@ -19,6 +19,7 @@ gm20b::FreshQueue<FreshEntry> gFresh;
 std::atomic<uint64_t> gFilled{0}, gFilledBytes{0}, gCleared{0};
 std::mutex gTraceLock;
 NSMapTable<SwitchMetalTexture *, NSNumber *> *gUnwritten;
+std::atomic<uint32_t> gUnwrittenCount{0};
 std::atomic<uint64_t> gEarlyReads{0};
 #endif
 
@@ -188,7 +189,8 @@ void establishFresh(SwitchMetalTexture *t, MTLTextureDescriptor *d)
     if (!gUnwritten)
         gUnwritten = [NSMapTable weakToStrongObjectsMapTable];
     [gUnwritten setObject:@NO forKey:t];
-    t->_freshUnwritten.store(true, std::memory_order_relaxed);
+    if (!t->_freshUnwritten.exchange(true, std::memory_order_relaxed))
+        gUnwrittenCount.fetch_add(1, std::memory_order_relaxed);
 #endif
 }
 
@@ -315,8 +317,16 @@ bool freshBeforeTransfer(SwitchMetalTexture *t)
 }
 
 #if SWITCH_METAL_DIAGNOSTICS
+void forgetFreshTrace(SwitchMetalTexture *t)
+{
+    if (t->_freshUnwritten.exchange(false, std::memory_order_relaxed))
+        gUnwrittenCount.fetch_sub(1, std::memory_order_relaxed);
+}
+
 void traceFreshUses(SwitchMetalCommandBuffer *cb, size_t begin)
 {
+    if (gUnwrittenCount.load(std::memory_order_relaxed) == 0)
+        return;
     const size_t end = cb->_plan.encoderEnd(begin);
     // Each texture it names, read with no lock, no message and no retain: an encoder of textures already written (every
     // steady frame's) costs that alone
@@ -336,7 +346,8 @@ void traceFreshUses(SwitchMetalCommandBuffer *cb, size_t begin)
             return;
         if (t->_heap) {
             [gUnwritten removeObjectForKey:t];
-            t->_freshUnwritten.store(false, std::memory_order_relaxed);
+            if (t->_freshUnwritten.exchange(false, std::memory_order_relaxed))
+                gUnwrittenCount.fetch_sub(1, std::memory_order_relaxed);
             return;
         }
         const bool reads = (use.access & gm20b::ResourceUse::Sample) ||
@@ -348,7 +359,8 @@ void traceFreshUses(SwitchMetalCommandBuffer *cb, size_t begin)
         if (!(use.access & gm20b::ResourceUse::Write))
             return;
         [gUnwritten removeObjectForKey:t];
-        t->_freshUnwritten.store(false, std::memory_order_relaxed);
+        if (t->_freshUnwritten.exchange(false, std::memory_order_relaxed))
+            gUnwrittenCount.fetch_sub(1, std::memory_order_relaxed);
     });
 }
 #endif

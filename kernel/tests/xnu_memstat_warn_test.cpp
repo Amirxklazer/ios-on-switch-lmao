@@ -77,4 +77,16 @@ TEST(XnuMemstatWarnSource, BothTreesWarnThroughItAndClearItAtTheInactiveLimit)
     for (const char *path :
          {"../xnu-10063.141.1/bsd/sys/proc_internal.h", "../xnu-12377.121.6/bsd/sys/proc_internal.h"})
         EXPECT_THAT(SourceText(path), HasSubstr("p_memstat_inactive_warned;")) << path;
+    const std::string queueWarnBody =
+        Body(SourceText(k12377),
+             "_switch_memstat_queue_idle_warn_locked(proc_t p, struct switch_idle_demotion_warns *warns)");
+    EXPECT_THAT(queueWarnBody,
+                HasSubstr("switch_memstat_inactive_warn(footprint, limit, &p->p_memstat_inactive_warned)"));
+    const std::string demoteBody =
+        Body(SourceText(k12377), "_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band, struct "
+                                 "switch_idle_demotion_warns *warns)");
+    EXPECT_THAT(demoteBody, HasSubstr("_switch_memstat_queue_idle_warn_locked(p, warns);"));
+    EXPECT_THAT(
+        Body(SourceText(k12377), "memorystatus_perform_idle_demotion(__unused void *spare1, __unused void *spare2)\n{"),
+        HasSubstr("memorystatus_warn_process_ref("));
 }

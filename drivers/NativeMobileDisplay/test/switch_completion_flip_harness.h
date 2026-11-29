@@ -516,6 +516,13 @@ struct Display : OSObject {
         timelineVsyncs.emplace_back(stamp, interval);
     }
 
+    unsigned frameEndWakes = 0;
+
+    void noteFrameEndWake()
+    {
+        ++frameEndWakes;
+    }
+
     // The GPU's completion (SwitchGpuDoneDisplay.h) and the deadlines (SwitchFlipDeadlineDisplay.h).
     static constexpr unsigned kFlipDeadlineMS = 100, kGpuCopyDeadlineMS = 1000;
     IOInterruptEventSource gpuDoneStore;

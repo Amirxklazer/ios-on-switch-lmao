@@ -83,7 +83,7 @@ constexpr uint32_t kRunFirst[5] = {1, 2, 2, 3, 3}, kRunStep[5] = {1, 2, 1, 3, 1}
 // An indirect command buffer's: commands [0, 4) in range, `ordered` its execute's FETCH_ICB, `topology` the command's
 // SET_PRIMITIVE_TOPOLOGY, its scratch sizes left 0 as an execute leaves them
 struct Execute {
-    bool ordered;
+    uint32_t mode;
     uint32_t topology;
 };
 
@@ -96,7 +96,7 @@ std::vector<Method> run(const uint32_t (&words)[N], uint32_t primitive, const st
     if (execute) {
         s.scratch[SWITCH_GM20B_SCRATCH_ICB_LOCATION] = 0;
         s.scratch[SWITCH_GM20B_SCRATCH_ICB_LENGTH] = 4;
-        s.scratch[SWITCH_GM20B_SCRATCH_FETCH_ICB] = execute->ordered;
+        s.scratch[SWITCH_GM20B_SCRATCH_FETCH_ICB] = execute->mode;
         s.topology = execute->topology;
     }
     s.scratch[SWITCH_GM20B_SCRATCH_FETCH_FIRST] = execute ? 0 : kRunFirst[primitive];
@@ -286,7 +286,9 @@ TEST(EmitFetch, NothingIsDrawnOfNoVerticesOrNoInstances)
 // whole, as the plain indirect body draws them
 TEST(EmitFetch, AnOrderedExecutesCommandsTakeTheirSizesFromTheirTopology)
 {
-    const Execute strip = {true, 5}, list = {true, 4}, lines = {true, 3}, whole = {false, 5};
+    const Execute strip = {SWITCH_GM20B_FETCH_ICB_ORDERED, 5}, list = {SWITCH_GM20B_FETCH_ICB_ORDERED, 4},
+                  lines = {SWITCH_GM20B_FETCH_ICB_ORDERED, 3}, whole = {SWITCH_GM20B_FETCH_ICB_NONE, 5},
+                  ampInstanced = {SWITCH_GM20B_FETCH_ICB_AMP_INSTANCED, 4};
     EXPECT_EQ(begins(run(switch_gm20b_macro_icb_draw, 0, {0, 5, 1, 0, 0}, &strip)),
               (std::vector<Begin>{{kFirst, 0, 3, 0, true},
                                   {kContinued, 1, 3, 0, true},
@@ -298,6 +300,15 @@ TEST(EmitFetch, AnOrderedExecutesCommandsTakeTheirSizesFromTheirTopology)
               (std::vector<Begin>{{kFirst, 0, 2, 0, true}, {kContinued, 1, 2, 0, true}, {kLast, 2, 0, 0, false}}));
     EXPECT_EQ(begins(run(switch_gm20b_macro_icb_draw, 0, {0, 5, 1, 0, 0}, &whole)),
               (std::vector<Begin>{{0, 0, 5, 0, false}}));
+    EXPECT_EQ(begins(run(switch_gm20b_macro_icb_draw, 0, {0, 6, 1, 0, 0}, &ampInstanced)),
+              (std::vector<Begin>{{0, 0, 6, 0, false}, {0x4000000u, 0, 6, 0, false}}));
+    EXPECT_EQ(begins(run(switch_gm20b_macro_icb_draw_indexed, 0, {1, 6, 2, 0, 0, 0}, &ampInstanced)),
+              (std::vector<Begin>{{0, 0, 6, 0, false},
+                                  {0x4000000u, 0, 6, 0, false},
+                                  {0x4000000u, 0, 6, 0, false},
+                                  {0x4000000u, 0, 6, 0, false}}));
+    EXPECT_TRUE(begins(run(switch_gm20b_macro_icb_draw, 0, {7, 6, 1, 0, 0}, &ampInstanced)).empty())
+        << "outside the range";
     EXPECT_TRUE(begins(run(switch_gm20b_macro_icb_draw, 0, {7, 5, 1, 0, 0}, &strip)).empty()) << "outside the range";
 }
 

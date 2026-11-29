@@ -1104,6 +1104,49 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
 }
 
+TEST(GM20BFacadeCommit, DirectCommitNeverBlocksOnHeldGpu)
+{
+    ASSERT_TRUE(opened().device != nil);
+    timed_gpu::Gpu gpu;
+    id<MTLCommandQueue> queue = [opened().device newCommandQueue];
+    const scale_frames::Shape shape = {6, 48, 1};
+    const auto into = scale_frames::targets(opened().device, shape);
+    // Warm up channel opening before holding the GPU so direct commit is eligible.
+    @autoreleasepool {
+        id<MTLCommandBuffer> warm = [queue commandBuffer];
+        scale_frames::pass(warm, opened().state, into, shape, 0, 0);
+        [warm commit];
+        [warm waitUntilCompleted];
+        ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted);
+    }
+
+    constexpr int kBurst = 32;
+    gpu.hold(true);
+    NSMutableArray<id<MTLCommandBuffer>> *held = [NSMutableArray arrayWithCapacity:kBurst];
+    std::promise<void> committed;
+    std::future<void> committedFuture = committed.get_future();
+    std::thread committer([&] {
+        @autoreleasepool {
+            for (int i = 0; i < kBurst; ++i) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                for (int p = 0; p < shape.passes; ++p)
+                    scale_frames::pass(cb, opened().state, into, shape, p, uint32_t(i + 1));
+                [cb commit];
+                [held addObject:cb];
+            }
+        }
+        committed.set_value();
+    });
+    const bool returned = committedFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    gpu.hold(false);
+    committer.join();
+    ASSERT_TRUE(returned) << "direct commit blocked on held GPU";
+    for (id<MTLCommandBuffer> cb in held) {
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    }
+}
+
 TEST(GM20BFacadeCommit, CommitLatency)
 {
     ASSERT_TRUE(opened().device != nil);

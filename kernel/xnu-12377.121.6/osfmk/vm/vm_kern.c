@@ -1202,6 +1202,53 @@ kmem_alloc_contig_guard(
 	return kmem_alloc_guard_internal(map, size, mask, flags, guard, alloc_pages);
 }
 
+kern_return_t
+switch_kmem_alloc_runs(
+	vm_map_t                map,
+	vm_offset_t            *addrp,
+	vm_size_t               size,
+	vm_size_t               run,
+	kma_flags_t             flags,
+	vm_tag_t                tag)
+{
+	if (size == 0 || run < PAGE_SIZE || (run & (run - 1)) != 0 || (size % PAGE_SIZE) != 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	const ppnum_t pnum_mask = (ppnum_t)atop(run - 1);
+	__auto_type alloc_pages = ^(vm_size_t fill_size, kma_flags_t kma_flags, vm_page_t *pages) {
+		vm_page_t head = VM_PAGE_NULL;
+		vm_page_t *tail = &head;
+		vm_size_t remain = fill_size;
+		while (remain > 0) {
+			const bool full = remain >= run;
+			const vm_size_t chunk = full ? run : PAGE_SIZE;
+			vm_page_t part = VM_PAGE_NULL;
+			kern_return_t kr = cpm_allocate(chunk, &part, 0, full ? pnum_mask : 0, FALSE, kma_flags);
+			if (kr != KERN_SUCCESS) {
+				if (head != VM_PAGE_NULL) {
+					vm_page_free_list(head, FALSE);
+				}
+				return kr;
+			}
+			*tail = part;
+			while (*tail != VM_PAGE_NULL) {
+				tail = &(*tail)->vmp_snext;
+			}
+			remain -= chunk;
+		}
+		*pages = head;
+		return KERN_SUCCESS;
+	};
+	kmem_guard_t guard = {
+		.kmg_tag = tag,
+	};
+	kmem_return_t kmr = kmem_alloc_guard_internal(map, size, 0, flags, guard, alloc_pages);
+	if (kmr.kmr_return == KERN_SUCCESS) {
+		*addrp = kmr.kmr_address;
+	}
+	return kmr.kmr_return;
+}
+
 kmem_return_t
 kmem_suballoc(
 	vm_map_t                parent,

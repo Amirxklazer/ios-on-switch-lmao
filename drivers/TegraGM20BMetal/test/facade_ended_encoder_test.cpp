@@ -150,6 +150,16 @@ TEST(GM20BFacadeEndedEncoder, DrawsOnTheRenderEncoderThatEndedLastComplete)
     expectCompleted(cb);
 }
 
+TEST(GM20BFacadeEndedEncoder, RenderOnlyLateDrawAfterEndEncodingCompletes)
+{
+    ASSERT_TRUE(opened().device != nil && opened().state != nil);
+    id<MTLCommandBuffer> cb = [[opened().device newCommandQueue] commandBuffer];
+    id<MTLRenderCommandEncoder> e = drawnPass(cb);
+    [e endEncoding];
+    quad(e);
+    expectCompleted(cb);
+}
+
 // endprobe p_a_sub, p_b_sub: a late draw on a parallel encoder's ended sub-encoder runs in that sub-encoder's part,
 // also after the next sub-encoder began
 TEST(GM20BFacadeEndedEncoder, ADrawOnAnEndedParallelSubEncoderCompletes)

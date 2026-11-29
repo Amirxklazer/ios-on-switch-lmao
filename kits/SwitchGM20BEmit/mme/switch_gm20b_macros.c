@@ -268,6 +268,7 @@ static void build_amplify(struct mme_builder *b, bool indexed)
                 struct mme_value mode = mme_state(b, AMP_SCRATCH(BARRIER));
                 mme_if(b, ieq, mode, mme_imm(SWITCH_GM20B_AMP_MODE_INSTANCED))
                 {
+                    mme_free_reg(b, mode);
                     mme_if(b, ieq, amplifications, mme_imm(2))
                     {
                         mme_add_to(b, instances, instances, instances);
@@ -276,16 +277,18 @@ static void build_amplify(struct mme_builder *b, bool indexed)
                                             indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START);
                     mme_mov_to(b, amplifications, mme_zero());
                 }
-                mme_free_reg(b, mode);
-                mme_while(b, ine, amplifications, mme_zero())
+                mme_if(b, ine, amplifications, mme_zero())
                 {
-                    struct mme_value a = mme_state(b, AMP_SCRATCH(COUNT));
-                    mme_sub_to(b, a, a, amplifications);
-                    amplification_words(b, a);
-                    mme_free_reg(b, a);
-                    nvk_mme_build_draw_loop(b, instances, first, count,
-                                            indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START);
-                    mme_sub_to(b, amplifications, amplifications, mme_imm(1));
+                    mme_while(b, ine, amplifications, mme_zero())
+                    {
+                        struct mme_value a = mme_state(b, AMP_SCRATCH(COUNT));
+                        mme_sub_to(b, a, a, amplifications);
+                        amplification_words(b, a);
+                        mme_free_reg(b, a);
+                        nvk_mme_build_draw_loop(b, instances, first, count,
+                                                indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START);
+                        mme_sub_to(b, amplifications, amplifications, mme_imm(1));
+                    }
                 }
                 word = mme_state(b, AMP_SCRATCH(LAYER));
                 mme_if(b, ieq, word, mme_imm(SWITCH_GM20B_AMP_LAYER_RT))
@@ -615,19 +618,23 @@ static void build_icb_draw(struct mme_builder *b, bool indexed)
     mme_and_to(b, instances, instances, inside);
     mme_free_reg(b, inside);
     /* an execute of a state that fetches a colour it writes through the texture unit (FETCH_ICB): a primitive at a time */
-    struct mme_value ordered = mme_state(b, FETCH_SCRATCH(ICB));
-    mme_if(b, ine, ordered, mme_zero())
+    struct mme_value mode = mme_state(b, FETCH_SCRATCH(ICB));
+    mme_if(b, ieq, mode, mme_imm(SWITCH_GM20B_FETCH_ICB_ORDERED))
     {
-        mme_free_reg(b, ordered);
+        mme_free_reg(b, mode);
         build_fetch_body(b, indexed, count, instances, true);
     }
     /* the fetch body's registers are free after it as it is built, but hold the arguments where it did not run */
     mme_realloc_reg(b, count);
     mme_realloc_reg(b, instances);
-    ordered = mme_state(b, FETCH_SCRATCH(ICB));
-    mme_if(b, ieq, ordered, mme_zero())
+    mode = mme_state(b, FETCH_SCRATCH(ICB));
+    mme_if(b, ine, mode, mme_imm(SWITCH_GM20B_FETCH_ICB_ORDERED))
     {
-        mme_free_reg(b, ordered);
+        mme_if(b, ieq, mode, mme_imm(SWITCH_GM20B_FETCH_ICB_AMP_INSTANCED))
+        {
+            mme_add_to(b, instances, instances, instances);
+        }
+        mme_free_reg(b, mode);
         build_indirect_body(b, indexed, count, instances);
     }
 }

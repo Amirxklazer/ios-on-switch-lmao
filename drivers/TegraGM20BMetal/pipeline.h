@@ -178,6 +178,9 @@ struct Pipeline {
     SplitState *split = nullptr;
     const SplitState *splitOf = nullptr;
     bool genericState = false;  // DEVELOPMENT: Core Animation's generic merge state (..Xghfc), for the fetch keys line
+#if SWITCH_METAL_DIAGNOSTICS
+    mutable bool interlockKeyNoted = false, genericKeyNoted = false;
+#endif
     // its stages' program variants (variants.cpp; null: none): published once, whole, with release, and loaded by draws
     // with acquire, as a device-made state's may come after its first draws (Device::attachFullForm)
     const VariantTable *variantTable = nullptr;

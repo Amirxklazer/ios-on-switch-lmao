@@ -123,15 +123,16 @@ TEST(GM20BFetchRungs, IteratedBlendTakesTheProgramsWhosePassesBeatTheInterlockOn
     a.colourTargets = 2;
     EXPECT_FALSE(gm20b::iteratedBlendUsable(a)) << "the unit refuses a second colour target (0x59)";
     a.colourTargets = 1;
-    for (const char *slower : {"slt", "dso", "dlc", "vcm", "vcm.rows", "lum", "cli", "hue"}) {
+    for (const char *slower :
+         {"slt", "dso", "dlc", "vcm", "vcm.rows", "lum", "cli", "hue", "cdg.u", "dif", "dlc.u", "hlt", "ovl", "pin"}) {
         a.program = gm20b::iteratedProgramName(slower);
         EXPECT_FALSE(gm20b::iteratedBlendUsable(a)) << slower << " costs more passes than the interlock";
     }
     for (const auto &[fast, passes] :
-         std::initializer_list<std::pair<const char *, uint32_t>>{{"llt", 5}, {"sbt", 4}, {"hlt", 10}}) {
+         std::initializer_list<std::pair<const char *, uint32_t>>{{"llt", 5}, {"sbt", 4}, {"lbn", 2}}) {
         a.program = gm20b::iteratedProgramName(fast);
         a.programWords = passes;
-        EXPECT_TRUE(gm20b::iteratedBlendUsable(a)) << fast << " fits within the 10-pass bound";
+        EXPECT_TRUE(gm20b::iteratedBlendUsable(a)) << fast << " beats the interlock";
     }
     EXPECT_NE(gm20b::iteratedProgramName("dso"), gm20b::iteratedProgramName("pld"));
 }
