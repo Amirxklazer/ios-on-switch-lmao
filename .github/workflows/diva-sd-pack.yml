@@ -11,20 +11,19 @@ jobs:
           repository: brunostjohn/ios-on-switch-lmao
           ref: install/creator
 
-      - name: Install build tools & real Bazelisk binary
+      - name: Install build tools & verify preinstalled Bazelisk
         run: |
+          mkdir -p /tmp/diva-sd
+          touch /tmp/build.log
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libssl-dev curl p7zip-full parted dosfstools clang
-          curl -fL "https://github.com" -o /tmp/bazelisk
-          file /tmp/bazelisk
-          chmod +x /tmp/bazelisk
-          sudo mv /tmp/bazelisk /usr/local/bin/bazel
-          bazel --version
+          sudo apt-get install -y build-essential pkg-config libssl-dev p7zip-full parted dosfstools clang
+          which bazelisk || npm install -g @bazel/bazelisk
+          bazelisk --version
 
       - name: Build switch_installer CLI
         run: |
           set -o pipefail
-          bazel build --config=release --verbose_failures //install:switch_installer 2>&1 | tee /tmp/build.log
+          bazelisk build --config=release --verbose_failures //install:switch_installer 2>&1 | tee /tmp/build.log
 
       - name: Snatch iPadOS wig & inspect installer CLI
         run: |
@@ -33,13 +32,13 @@ jobs:
           chmod +x "$INSTALLER"
           echo "=== DIVA CLI HELP ==="
           "$INSTALLER" --help 2>&1 | tee -a /tmp/build.log || true
-          mkdir -p /tmp/diva-sd
           cp "$INSTALLER" /tmp/diva-sd/
 
       - name: Show errors (Tea Spill)
         if: failure()
         run: |
           echo "=== FULL ERROR TEA ==="
+          cp /tmp/build.log /tmp/diva-sd/build.log || true
           grep -E -A40 '^(ERROR|FAILED|error:|panicked)' /tmp/build.log | head -n 200 || tail -n 100 /tmp/build.log
 
       - name: Serve the Diva Artifact
