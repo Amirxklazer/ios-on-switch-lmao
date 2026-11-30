@@ -14,6 +14,12 @@ jobs:
             test -n "$ZIP_PASSWORD" || { echo "Add ZIP_PASSWORD in CircleCI Project Settings -> Environment Variables first."; exit 1; }
 
       - run:
+          name: Install Bazelisk
+          command: |
+            brew install bazelisk
+            bazelisk version
+
+      - run:
           name: Free disk space
           command: |
             set +e
@@ -45,19 +51,20 @@ jobs:
 
       - run:
           name: Test Sileo first
-          no_output_timeout: 90m
+          no_output_timeout: 30m
           command: |
             mkdir -p /tmp/sd
-            bazel build --spawn_strategy=sandboxed,local --verbose_failures --color=no \
+            bazelisk build --spawn_strategy=sandboxed,local --verbose_failures --color=no \
               --output_filter=DONT_MATCH_ANYTHING //bootstrap:payload
 
       - run:
           name: Build the image
-          no_output_timeout: 240m
+          no_output_timeout: 120m
           command: |
-            bazel run --spawn_strategy=sandboxed,local --keep_going --verbose_failures \
+            bazelisk run --spawn_strategy=sandboxed,local --keep_going --verbose_failures \
               --color=no --output_filter=DONT_MATCH_ANYTHING \
               //:image -- --out /tmp/sd
+            ls -lh /tmp/sd
 
       - run:
           name: Encrypt archive
