@@ -22,12 +22,13 @@ jobs:
       - name: Free disk space
         run: |
           set +e
+          sudo xcode-select -s "$DEVELOPER_DIR"
           keep="${DEVELOPER_DIR%/Contents/Developer}"
           for app in /Applications/Xcode*.app; do
             [ -L "$app" ] && continue
             [ "$(cd "$app" && pwd -P)" = "$keep" ] || sudo rm -rf "$app"
           done
-          sudo rm -rf /Library/Developer/CoreSimulator ~/Library/Android
+          sudo rm -rf ~/Library/Android
           df -h /
 
       - name: Skip files the scanner cannot open
@@ -46,7 +47,24 @@ jobs:
           PY
 
       - name: Build the image
-        run: bazel run //:image -- --out "$RUNNER_TEMP/sd"
+        timeout-minutes: 320
+        run: |
+          set -o pipefail
+          bazel run --spawn_strategy=sandboxed,local --keep_going --verbose_failures \
+            --color=no --output_filter=DONT_MATCH_ANYTHING \
+            //:image -- --out "$RUNNER_TEMP/sd" 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Show errors
+        if: failure()
+        run: |
+          grep -E -A12 '^(ERROR|FAILED)|REFUSED' "$RUNNER_TEMP/build.log" | cut -c1-300 | head -n 150
+
+      - name: Save progress for the next try
+        if: always()
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/Library/Caches/switch-ios-bazel/disk
+          key: bazel-disk-release-${{ github.run_id }}
 
       - name: Encrypt it
         env:
