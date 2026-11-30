@@ -1,4 +1,5 @@
-# UNTESTED experiment
+# UNTESTED experiment. Put in your fork as .github/workflows/build-ios-image.yml
+# Needs a repository secret ZIP_PASSWORD (long and random: the download is visible on a public fork).
 name: Build iOS image
 on: workflow_dispatch
 permissions:
@@ -46,8 +47,20 @@ jobs:
           p.write_text(s.replace(old, new))
           PY
 
+      - name: Show why signing fails
+        run: |
+          sed -i '' 's/subprocess.run(\[\*args, str(path)\], check=True, capture_output=True)/subprocess.run([*args, str(path)], check=True)/' bootstrap/signing.py
+          grep -n 'args, str(path)' bootstrap/signing.py
+
+      - name: Test Sileo first
+        timeout-minutes: 90
+        run: |
+          set -o pipefail
+          bazel build --spawn_strategy=sandboxed,local --verbose_failures --color=no \
+            --output_filter=DONT_MATCH_ANYTHING //bootstrap:payload 2>&1 | tee "$RUNNER_TEMP/build.log"
+
       - name: Build the image
-        timeout-minutes: 320
+        timeout-minutes: 240
         run: |
           set -o pipefail
           bazel run --spawn_strategy=sandboxed,local --keep_going --verbose_failures \
@@ -57,7 +70,11 @@ jobs:
       - name: Show errors
         if: failure()
         run: |
-          grep -E -A12 '^(ERROR|FAILED)|REFUSED' "$RUNNER_TEMP/build.log" | cut -c1-300 | head -n 150
+          grep -E -A80 '^(ERROR|FAILED)|REFUSED' "$RUNNER_TEMP/build.log" | cut -c1-600 | head -n 300
+
+      - name: Stop the build tool before saving
+        if: always()
+        run: bazel shutdown
 
       - name: Save progress for the next try
         if: always()
