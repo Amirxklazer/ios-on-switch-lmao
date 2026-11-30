@@ -1,9 +1,10 @@
-name: Diva iPadOS SD Pack (Correct Target Edition)
+name: Diva iPadOS SD Pack (macOS Edition)
 on: workflow_dispatch
 
 jobs:
   cook-diva-sd:
-    runs-on: ubuntu-latest
+    # This build step requires macOS because of the arm_none_eabi dependency.
+    runs-on: macos-latest
     steps:
       - name: Snatch the creator branch
         uses: actions/checkout@v4
@@ -15,26 +16,26 @@ jobs:
         run: |
           mkdir -p /tmp/diva-sd
           touch /tmp/build.log
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libssl-dev p7zip-full parted dosfstools clang
-          # Ubuntu-latest has Bazelisk preinstalled. Use it directly.
+          # On macOS, Homebrew is available to install any missing tools.
+          # Bazelisk is pre-installed on the GitHub macOS runners.
           bazelisk --version
 
       - name: Build the SD image target
         run: |
           set -o pipefail
-          # This is the correct target to generate the SD card files.
+          # The '//:image' target is the correct one to generate the SD files.
           bazelisk build --config=release --verbose_failures //:image 2>&1 | tee /tmp/build.log
 
       - name: Package the generated SD files
         run: |
           set -o pipefail
-          # The output is in bazel-bin/out/sd. Copy it for the artifact.
+          # The output is typically found in bazel-bin/out/sd
           mkdir -p /tmp/diva-sd
           if [ -d "bazel-bin/out/sd" ]; then
             cp -r bazel-bin/out/sd/* /tmp/diva-sd/
           else
             echo "::error::The expected output folder 'bazel-bin/out/sd' was not found."
+            # List the directory contents to help debug if the path is different.
             ls -R bazel-bin/out || true
             exit 1
           fi
