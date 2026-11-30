@@ -1,4 +1,4 @@
-name: Diva iPadOS SD Pack (Wig Snatched Edition)
+name: Diva iPadOS SD Pack (Correct Target Edition)
 on: workflow_dispatch
 
 jobs:
@@ -11,28 +11,35 @@ jobs:
           repository: brunostjohn/ios-on-switch-lmao
           ref: install/creator
 
-      - name: Install build tools & verify preinstalled Bazelisk
+      - name: Install build tools & verify Bazelisk
         run: |
           mkdir -p /tmp/diva-sd
           touch /tmp/build.log
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libssl-dev p7zip-full parted dosfstools clang
-          which bazelisk || npm install -g @bazel/bazelisk
+          # Ubuntu-latest has Bazelisk preinstalled. Use it directly.
           bazelisk --version
 
-      - name: Build switch_installer CLI
+      - name: Build the SD image target
         run: |
           set -o pipefail
-          bazelisk build --config=release --verbose_failures //install:switch_installer 2>&1 | tee /tmp/build.log
+          # This is the correct target to generate the SD card files.
+          bazelisk build --config=release --verbose_failures //:image 2>&1 | tee /tmp/build.log
 
-      - name: Snatch iPadOS wig & inspect installer CLI
+      - name: Package the generated SD files
         run: |
           set -o pipefail
-          INSTALLER=$(find bazel-bin/install -name "switch_installer" -type f | head -n 1)
-          chmod +x "$INSTALLER"
-          echo "=== DIVA CLI HELP ==="
-          "$INSTALLER" --help 2>&1 | tee -a /tmp/build.log || true
-          cp "$INSTALLER" /tmp/diva-sd/
+          # The output is in bazel-bin/out/sd. Copy it for the artifact.
+          mkdir -p /tmp/diva-sd
+          if [ -d "bazel-bin/out/sd" ]; then
+            cp -r bazel-bin/out/sd/* /tmp/diva-sd/
+          else
+            echo "::error::The expected output folder 'bazel-bin/out/sd' was not found."
+            ls -R bazel-bin/out || true
+            exit 1
+          fi
+          echo "=== Packaged files ==="
+          ls -lh /tmp/diva-sd/
 
       - name: Show errors (Tea Spill)
         if: failure()
