@@ -29,7 +29,7 @@ jobs:
       - run:
           name: Patch shader crawler and signing logs
           command: |
-            python3 - <<'PY'
+            python3 - \<<'PY'
             from pathlib import Path
             p = Path('tools/gpu/shaders/crawl.py')
             s = p.read_text()
