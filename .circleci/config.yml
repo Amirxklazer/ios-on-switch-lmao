@@ -3,8 +3,7 @@ version: 2.1
 jobs:
   build-ios-image:
     macos:
-      # 1. Use a more stable Xcode version instead of 27.1.0
-      xcode: 16.4.0 
+      xcode: 16.4.0
     resource_class: m4pro.medium
     steps:
       - checkout
@@ -15,31 +14,19 @@ jobs:
             test -n "$ZIP_PASSWORD" || { echo "Add ZIP_PASSWORD in CircleCI Project Settings -> Environment Variables first."; exit 1; }
 
       - run:
-          name: Install Bazelisk
+          name: Install Build Tools & Bazelisk
           command: |
-            brew install bazelisk
+            # Install cmake, ninja, and coreutils that the project needs
+            brew install bazelisk cmake ninja pkg-config coreutils gnu-sed
             bazelisk version
 
       - run:
           name: Force Xcode Path
           command: |
-            # 2. Explicitly switch to the full Xcode app
-            export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-            sudo xcode-select --switch "$DEVELOPER_DIR"
-            xcode-select --print-path
+            # Safely set to the default Xcode provided by CircleCI
+            export DEVELOPER_DIR="$(xcode-select -p)"
+            echo "Using Xcode at: $DEVELOPER_DIR"
             xcodebuild -version
-
-      - run:
-          name: Free disk space
-          command: |
-            set +e
-            keep="/Applications/Xcode.app"
-            for app in /Applications/Xcode*.app; do
-              [ -L "$app" ] && continue
-              [ "$(cd "$app" && pwd -P)" = "$keep" ] || sudo rm -rf "$app"
-            done
-            sudo rm -rf ~/Library/Android
-            df -h /
 
       - run:
           name: Patch shader crawler and signing logs
@@ -56,19 +43,19 @@ jobs:
             assert s.count(old) == 1, 'crawl.py changed'
             p.write_text(s.replace(old, new))
             PY
+            # macOS needs BSD sed, which is fine, but we use the patch from your repo
             sed -i '' 's/subprocess.run(\[\*args, str(path)\], check=True, capture_output=True)/subprocess.run([*args, str(path)], check=True)/' bootstrap/signing.py
 
       - run:
           name: Clean Bazel Cache
           command: |
-            # 3. Wipe any corrupted cache from previous runs
             bazelisk clean --expunge
 
       - run:
           name: Test Sileo first
           no_output_timeout: 30m
           command: |
-            export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+            export DEVELOPER_DIR="$(xcode-select -p)"
             mkdir -p /tmp/sd
             bazelisk build --spawn_strategy=sandboxed,local --verbose_failures --color=no \
               --output_filter=DONT_MATCH_ANYTHING //bootstrap:payload
@@ -77,7 +64,7 @@ jobs:
           name: Build the image
           no_output_timeout: 120m
           command: |
-            export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+            export DEVELOPER_DIR="$(xcode-select -p)"
             bazelisk run --spawn_strategy=sandboxed,local --keep_going --verbose_failures \
               --color=no --output_filter=DONT_MATCH_ANYTHING \
               //:image -- --out /tmp/sd
