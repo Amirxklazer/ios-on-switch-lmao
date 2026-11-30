@@ -3,7 +3,8 @@ version: 2.1
 jobs:
   build-ios-image:
     macos:
-      xcode: 27.1.0
+      # 1. Use a more stable Xcode version instead of 27.1.0
+      xcode: 16.4.0 
     resource_class: m4pro.medium
     steps:
       - checkout
@@ -20,13 +21,19 @@ jobs:
             bazelisk version
 
       - run:
+          name: Force Xcode Path
+          command: |
+            # 2. Explicitly switch to the full Xcode app
+            export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+            sudo xcode-select --switch "$DEVELOPER_DIR"
+            xcode-select --print-path
+            xcodebuild -version
+
+      - run:
           name: Free disk space
           command: |
             set +e
-            # Force Xcode path here too
-            export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-            sudo xcode-select -s "$DEVELOPER_DIR"
-            keep="${DEVELOPER_DIR%/Contents/Developer}"
+            keep="/Applications/Xcode.app"
             for app in /Applications/Xcode*.app; do
               [ -L "$app" ] && continue
               [ "$(cd "$app" && pwd -P)" = "$keep" ] || sudo rm -rf "$app"
@@ -52,12 +59,16 @@ jobs:
             sed -i '' 's/subprocess.run(\[\*args, str(path)\], check=True, capture_output=True)/subprocess.run([*args, str(path)], check=True)/' bootstrap/signing.py
 
       - run:
+          name: Clean Bazel Cache
+          command: |
+            # 3. Wipe any corrupted cache from previous runs
+            bazelisk clean --expunge
+
+      - run:
           name: Test Sileo first
           no_output_timeout: 30m
           command: |
-            # FIX: Tell Bazel exactly where Xcode is
             export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-            echo "Using DEVELOPER_DIR: $DEVELOPER_DIR"
             mkdir -p /tmp/sd
             bazelisk build --spawn_strategy=sandboxed,local --verbose_failures --color=no \
               --output_filter=DONT_MATCH_ANYTHING //bootstrap:payload
@@ -66,7 +77,6 @@ jobs:
           name: Build the image
           no_output_timeout: 120m
           command: |
-            # FIX: Tell Bazel exactly where Xcode is
             export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
             bazelisk run --spawn_strategy=sandboxed,local --keep_going --verbose_failures \
               --color=no --output_filter=DONT_MATCH_ANYTHING \
