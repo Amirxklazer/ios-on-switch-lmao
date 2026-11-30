@@ -1,0 +1,51 @@
+name: Diva iPadOS SD Pack (Wig Snatched Edition)
+on: workflow_dispatch
+
+jobs:
+  cook-diva-sd:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Snatch the creator branch
+        uses: actions/checkout@v4
+        with:
+          repository: brunostjohn/ios-on-switch-lmao
+          ref: install/creator
+
+      - name: Install build tools & 7zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev curl p7zip-full parted dosfstools
+          curl -fsSL https://github.com -o /tmp/bazelisk
+          chmod +x /tmp/bazelisk
+          sudo mv /tmp/bazelisk /usr/local/bin/bazel
+
+      - name: Build switch_installer CLI
+        run: |
+          set -o pipefail
+          bazel build --config=release --verbose_failures //install:switch_installer 2>&1 | tee /tmp/build.log
+
+      - name: Snatch iPadOS wig & inspect installer CLI
+        run: |
+          set -o pipefail
+          INSTALLER=$(find bazel-bin/install -name "switch_installer" -type f | head -n 1)
+          chmod +x "$INSTALLER"
+          echo "=== DIVA CLI HELP ==="
+          "$INSTALLER" --help 2>&1 | tee -a /tmp/build.log || true
+          echo "=== INSTALL TARGETS ==="
+          bazel query '//install/...' 2>&1 | tee -a /tmp/build.log || true
+          mkdir -p /tmp/diva-sd
+          cp "$INSTALLER" /tmp/diva-sd/
+
+      - name: Show errors (Tea Spill)
+        if: failure()
+        run: |
+          echo "=== FULL ERROR TEA ==="
+          grep -E -A40 '^(ERROR|FAILED|error:|panicked)' /tmp/build.log | head -n 200 || tail -n 100 /tmp/build.log
+
+      - name: Serve the Diva Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: divapados-pack
+          path: /tmp/diva-sd/*
+          if-no-files-found: warn
