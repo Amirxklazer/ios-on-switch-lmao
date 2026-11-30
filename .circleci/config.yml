@@ -1,0 +1,77 @@
+version: 2.1
+
+jobs:
+  build-ios-image:
+    macos:
+      xcode: 27.1.0
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+
+      - run:
+          name: Check the password exists
+          command: |
+            test -n "$ZIP_PASSWORD" || { echo "Add ZIP_PASSWORD in CircleCI Project Settings -> Environment Variables first."; exit 1; }
+
+      - run:
+          name: Free disk space
+          command: |
+            set +e
+            sudo xcode-select -s "$DEVELOPER_DIR"
+            keep="${DEVELOPER_DIR%/Contents/Developer}"
+            for app in /Applications/Xcode*.app; do
+              [ -L "$app" ] && continue
+              [ "$(cd "$app" && pwd -P)" = "$keep" ] || sudo rm -rf "$app"
+            done
+            sudo rm -rf ~/Library/Android
+            df -h /
+
+      - run:
+          name: Patch shader crawler and signing logs
+          command: |
+            python3 - <<'PY'
+            from pathlib import Path
+            p = Path('tools/gpu/shaders/crawl.py')
+            s = p.read_text()
+            old = "                self.file(path, str(path.relative_to(root)))\n"
+            new = ("                try:\n"
+                   "                    self.file(path, str(path.relative_to(root)))\n"
+                   "                except FileNotFoundError:\n"
+                   "                    print('skipped', path)\n")
+            assert s.count(old) == 1, 'crawl.py changed'
+            p.write_text(s.replace(old, new))
+            PY
+            sed -i '' 's/subprocess.run(\[\*args, str(path)\], check=True, capture_output=True)/subprocess.run([*args, str(path)], check=True)/' bootstrap/signing.py
+
+      - run:
+          name: Test Sileo first
+          no_output_timeout: 90m
+          command: |
+            mkdir -p /tmp/sd
+            bazel build --spawn_strategy=sandboxed,local --verbose_failures --color=no \
+              --output_filter=DONT_MATCH_ANYTHING //bootstrap:payload
+
+      - run:
+          name: Build the image
+          no_output_timeout: 240m
+          command: |
+            bazel run --spawn_strategy=sandboxed,local --keep_going --verbose_failures \
+              --color=no --output_filter=DONT_MATCH_ANYTHING \
+              //:image -- --out /tmp/sd
+
+      - run:
+          name: Encrypt archive
+          command: |
+            brew install sevenzip
+            cd /tmp/sd
+            7zz a -mx=1 -mhe=on -p"$ZIP_PASSWORD" /tmp/ios-sd.7z switchroot bootloader
+            ls -lh /tmp/ios-sd.7z
+
+      - store_artifacts:
+          path: /tmp/ios-sd.7z
+          destination: ios-sd.7z
+
+workflows:
+  build:
+    jobs:
+      - build-ios-image
