@@ -1,0 +1,41 @@
+name: Build iOS image
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space (builder needs ~35 GB)
+        run: |
+          sudo rm -rf /Applications/Xcode*.app
+          sudo rm -rf ~/Library/Android* ~/Library/Developer/CoreSimulator
+          df -h /
+
+      - name: Install bazelisk
+        run: brew install bazelisk
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build image (card not attached, size = your iOS partition)
+        run: bazelisk run //:image -- --size 88G --out out/sd
+
+      - name: Package and split (GitHub release files max 2 GB each)
+        run: |
+          cd out
+          tar -cf sd.tar sd
+          split -b 1900m sd.tar sd.tar.part-
+          shasum -a 256 sd.tar sd.tar.part-* > SHA256SUMS
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: image-${{ github.run_id }}
+          files: |
+            out/sd.tar.part-*
+            out/SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
